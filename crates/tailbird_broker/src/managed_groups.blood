@@ -14,6 +14,8 @@ const MANAGED_SESSION_MS: u64 = 45000
 const MANAGED_HEARTBEAT_MS: i32 = 5000
 /// Kafka's own code for a pattern the server can't use.
 pub const ERR_INVALID_REGULAR_EXPRESSION: i16 = 128
+/// Two versions of a Streams application in one group.
+pub const ERR_STREAMS_INVALID_TOPOLOGY: i16 = 130
 const LEAVES: i32 = -1
 /// The epoch of a member with an instance name that will be back soon.
 const AWAY: i32 = -2
@@ -291,6 +293,7 @@ priv fn KipGroup.beat(mut g: KipGroup, move b: ManagedBeat, now: u64) -> Consume
     let at: Option<u64> = if b.member_id.len() > 0 { g.place(b.member_id) } else { .None }
     if b.epoch == LEAVES || b.epoch == AWAY {
         let .Some(i) = at else { return hb_error(tailbird_types.ERR_UNKNOWN_MEMBER_ID) }
+        if b.streams is .Some(s) && s.shutdown { g.shutdown = true }
         if b.epoch == AWAY && g.members[i].instance is .Some(_) {
             g.members[i].epoch = AWAY
             g.members[i].seen = now
@@ -300,6 +303,11 @@ priv fn KipGroup.beat(mut g: KipGroup, move b: ManagedBeat, now: u64) -> Consume
     let changed = false
     let id = b.member_id.clone()
     if b.epoch == 0 {
+        if b.streams is .Some(s) && s.topology is .Some(t) && g.topology is .Some(old) && t.epoch == old.epoch && t != old {
+            // the others would get tasks they don't know
+            for m in g.members { if m.member_id != b.member_id { return hb_error(ERR_STREAMS_INVALID_TOPOLOGY) } }
+            g.topology = .None
+        }
         if g.members.len() == 0 {
             g.streams = b.streams is .Some(_)
             g.topology = .None

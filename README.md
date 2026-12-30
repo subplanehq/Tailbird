@@ -31,7 +31,7 @@ can't afford to lose. [Status](#status) lists the limits.
 
 | Capability | What it gives you |
 |---|---|
-| **Kafka protocol** | Produce, fetch, topics, configs and admin requests: 66 kinds of request in all. Existing clients connect without a plugin. |
+| **Kafka protocol** | Produce, fetch, topics, configs and admin requests: 68 kinds of request in all. Existing clients connect without a plugin. |
 | **Consumer groups** | Members share partitions and commit their offsets. Share groups are there too. |
 | **Transactions** | Idempotent producers, commit and abort, and reads that skip what was aborted. |
 | **Compression** | gzip, snappy, lz4 and zstd batches are stored and returned as they were sent. |

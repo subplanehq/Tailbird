@@ -276,3 +276,21 @@ test "messages that count after a cancelled transaction are read" {
     let last = e.fetch("t", 0, 7, 4096, 1)
     assert last.batches.len() == 1 && last.batches[0].is_control && last.high_watermark == 8
 }
+
+test "a transaction may start with offsets, and keeps their notes" {
+    let e = BrokerEngine.new()
+    let _ = e.create_topic(tailbird_types.TopicConfig { name: "t" })
+    let p = e.init_producer_id(.Some("x"), 60000, -1, -1)
+    assert e.txn_offset_commit("x", p.producer_id, p.producer_epoch, "g", "t", 0, 5, "a") == tailbird_types.ERR_INVALID_TXN_STATE
+    assert e.add_offsets_to_txn("x", p.producer_id, p.producer_epoch, "g", "", 0, -1) == 0
+    assert e.txn_offset_commit("x", p.producer_id, p.producer_epoch, "g", "t", 0, 5, "time 7") == 0
+    // it goes on after a restart
+    let out = std.bytes.Bytes.new()
+    e.save_state(mut out)
+    let f = BrokerEngine.new()
+    let r = StateReader.new(std.slice.to_vec(out.view_of()))
+    f.load_state(mut r)?
+    assert r.at_end() && !f.offset_fetch("g", "t", 0).found
+    assert f.end_txn("x", p.producer_id, p.producer_epoch, true).error_code == 0
+    assert f.offset_fetch("g", "t", 0).offset == 5 && f.offset_fetch("g", "t", 0).metadata == "time 7"
+}

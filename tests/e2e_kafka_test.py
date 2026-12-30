@@ -3338,8 +3338,8 @@ class E2ESuite:
             4,
         )
         self._expect_ok(error_code, "ApiVersions")
-        if len(api_keys) != 66:
-            raise CheckError(f"expected 66 API keys, got {len(api_keys)}")
+        if len(api_keys) != 68:
+            raise CheckError(f"expected 68 API keys, got {len(api_keys)}")
         ranges = {
             key: (min_version, max_version)
             for key, min_version, max_version in api_keys
@@ -3438,9 +3438,9 @@ class E2ESuite:
             ("v5 error response", v0_fallback_keys),
             ("v0 retry", v0_keys),
         ):
-            if len(keys) != 66:
+            if len(keys) != 68:
                 raise CheckError(
-                    f"ApiVersions {label} advertised {len(keys)} APIs (expected 66)"
+                    f"ApiVersions {label} advertised {len(keys)} APIs (expected 68)"
                 )
             present = {key for key, _, _ in keys}
             missing = sorted(required_keys - present)

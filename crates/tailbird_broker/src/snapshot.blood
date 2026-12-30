@@ -266,6 +266,9 @@ priv fn StateReader.partition(mut r: StateReader) -> PartitionState fails { std.
     p
 }
 
+/// Added to an offset in a transaction if a note follows. Older snapshots have none.
+const HAS_NOTE: i64 = 1 << 62
+
 priv fn put_txn(mut out: std.bytes.Bytes, t: TxnState) {
     put_str(mut out, t.transactional_id)
     put_i64(mut out, t.producer_id)
@@ -293,7 +296,9 @@ priv fn put_txn(mut out: std.bytes.Bytes, t: TxnState) {
             let k: u64 = 0
             for part in topics[n].keys_view() {
                 put_i64(mut out, part.to_i64())
-                put_i64(mut out, values[k])
+                let noted = values[k].metadata.len() > 0
+                put_i64(mut out, if noted { values[k].offset + HAS_NOTE } else { values[k].offset })
+                if noted { put_str(mut out, values[k].metadata) }
                 k += 1
             }
             n += 1
@@ -317,15 +322,16 @@ priv fn StateReader.txn(mut r: StateReader) -> TxnState fails { std.Malformed } 
     }
     for _ in 0..r.count()? {
         let group = r.str()?
-        let topics: Map<str, Map<i32, i64>> = Map.new()
+        let topics: Map<str, Map<i32, OffsetValue>> = Map.new()
         for _ in 0..r.count()? {
             let topic = r.str()?
-            let values: Map<i32, i64> = Map.new()
+            let values: Map<i32, OffsetValue> = Map.new()
             for _ in 0..r.count()? {
                 let part = r.i32()?
-                values.insert(part, r.i64()?)
+                let offset = r.i64()?
+                values.insert(part, if offset >= HAS_NOTE { OffsetValue { offset: offset - HAS_NOTE, metadata: r.str()? } } else { OffsetValue { offset: offset, metadata: "" } })
             }
-            topics.insert(topic, values)
+            topics.insert(topic, move values)
         }
         t.offsets.insert(group, topics)
     }
@@ -647,7 +653,7 @@ priv fn t_full() -> BrokerEngine {
         let _ = e.add_partitions_to_txn(name, p.producer_id, p.producer_epoch, [tailbird_types.TopicPartition { topic: "t", partition: 2 }])
         let _ = e.produce("t", 2, b"0123456789", 1, p.producer_id, p.producer_epoch, 0, 1, 1, true)
         let _ = e.add_offsets_to_txn(name, p.producer_id, p.producer_epoch, "g", "", 0, -1)
-        let _ = e.txn_offset_commit(name, p.producer_id, p.producer_epoch, "g", "t", 2, 1)
+        let _ = e.txn_offset_commit(name, p.producer_id, p.producer_epoch, "g", "t", 2, 1, "")
         if name != "open" { let _ = e.end_txn(name, p.producer_id, p.producer_epoch, name == "done") }
     }
     let _ = e.offset_commit("other", "t", 1, 2, "a note")

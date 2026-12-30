@@ -809,6 +809,13 @@ fn handle_metadata(mut state: ServerState, mreq: tailbird_proto.MetadataRequest,
     }
 }
 
+/// Tells everybody about a new topic.
+fn ServerState.topic_created(mut state: ServerState, cfg: tailbird_types.TopicConfig) {
+    let _ = register_topic_id(mut state, cfg.name)
+    refresh_admin_topic(mut state, cfg.name)
+    if state.log.durable { journal_persist(mut state, journal_create_topic_payload(cfg)) }
+}
+
 fn handle_create_topics(
     mut state: ServerState,
     creq: tailbird_proto.CreateTopicsRequest,
@@ -842,14 +849,7 @@ fn handle_create_topics(
         } else {
             state.broker.create_topic(cfg)
         }
-        if !creq.validate_only && err_code == tailbird_types.ERR_NONE {
-            let _ = register_topic_id(mut state, t.name)
-            refresh_admin_topic(mut state, t.name)
-            if state.log.durable {
-                let payload = journal_create_topic_payload(cfg)
-                journal_persist(mut state, payload)
-            }
-        }
+        if !creq.validate_only && err_code == tailbird_types.ERR_NONE { state.topic_created(cfg) }
         results.push(tailbird_proto.CreateTopicsTopicResult {
             name: t.name.clone()
             topic_id: topic_uuid(t.name)
@@ -2095,7 +2095,7 @@ fn handle_txn_offset_commit(mut state: ServerState, treq: tailbird_proto.TxnOffs
         let refused = first_error(first_error(state.txn_error(treq.transactional_id, "WRITE"), first_error(state.group_error(treq.group_id, "READ"), barred)), state.topic_error(t.name, "READ"))
         for p in t.partitions {
             let err_code = if refused != 0 { refused } else {
-                state.broker.txn_offset_commit(treq.transactional_id, treq.producer_id, treq.producer_epoch, treq.group_id, t.name, p.partition_index, p.committed_offset)
+                state.broker.txn_offset_commit(treq.transactional_id, treq.producer_id, treq.producer_epoch, treq.group_id, t.name, p.partition_index, p.committed_offset, p.committed_metadata ?? "")
             }
             if err_code == tailbird_types.ERR_NONE && state.log.durable {
                 journal_persist(mut state, journal_txn_offset_commit_payload(
@@ -2106,6 +2106,7 @@ fn handle_txn_offset_commit(mut state: ServerState, treq: tailbird_proto.TxnOffs
                     t.name,
                     p.partition_index,
                     p.committed_offset,
+                    p.committed_metadata ?? "",
                 ))
             }
             pres.push(tailbird_proto.TxnOffsetCommitResponsePartition {
@@ -5775,6 +5776,8 @@ fn execute_prepared_request_frame(
         .DescribeTopicPartitions(dreq) => .DescribeTopicPartitions(handle_describe_topic_partitions(state, dreq, client_zone(client_id)))
         .DescribeQuorum(qreq) => .DescribeQuorum(handle_describe_quorum(state, qreq))
         .ConsumerGroupDescribe(creq) => .ConsumerGroupDescribe(handle_consumer_group_describe(state, creq))
+        .StreamsGroupHeartbeat(sreq) => .StreamsGroupHeartbeat(handle_streams_heartbeat(mut state, client_id, sreq))
+        .StreamsGroupDescribe(sreq) => .StreamsGroupDescribe(handle_streams_describe(state, sreq))
         .GetTelemetrySubscriptions(treq) => .GetTelemetrySubscriptions(handle_get_telemetry_subscriptions(state, treq))
         .PushTelemetry(treq) => .PushTelemetry(handle_push_telemetry(treq))
         .ShareGroupDescribe(sreq) => .ShareGroupDescribe(handle_share_group_describe(mut state, sreq))
@@ -5853,6 +5856,8 @@ priv fn response_api_key(resp: tailbird_proto.KafkaResponse) -> i16 {
         .DescribeTopicPartitions(_) => tailbird_proto.API_DESCRIBE_TOPIC_PARTITIONS
         .DescribeQuorum(_) => tailbird_proto.API_DESCRIBE_QUORUM
         .ConsumerGroupDescribe(_) => tailbird_proto.API_CONSUMER_GROUP_DESCRIBE
+        .StreamsGroupHeartbeat(_) => tailbird_proto.API_STREAMS_GROUP_HEARTBEAT
+        .StreamsGroupDescribe(_) => tailbird_proto.API_STREAMS_GROUP_DESCRIBE
         .GetTelemetrySubscriptions(_) => tailbird_proto.API_GET_TELEMETRY_SUBSCRIPTIONS
         .PushTelemetry(_) => tailbird_proto.API_PUSH_TELEMETRY
         .ShareGroupDescribe(_) => tailbird_proto.API_SHARE_GROUP_DESCRIBE

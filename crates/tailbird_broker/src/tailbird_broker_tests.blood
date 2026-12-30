@@ -421,7 +421,7 @@ test "KIP-890 transactional commit abort and LSO" {
     assert off2.offset == 42
 
     assert e.add_partitions_to_txn("tid-1", pid, ep, tps) == tailbird_types.ERR_NONE
-    assert e.txn_offset_commit("tid-1", pid, ep, "group-txn", "txn", 0, 77) == tailbird_types.ERR_NONE
+    assert e.txn_offset_commit("tid-1", pid, ep, "group-txn", "txn", 0, 77, "") == tailbird_types.ERR_NONE
     let c2 = e.end_txn("tid-1", pid, ep, true)
     assert c2.error_code == tailbird_types.ERR_NONE
     assert e.offset_fetch("group-txn", "txn", 0).offset == 77
@@ -1073,17 +1073,17 @@ test "transaction init abort validations and offset maps" {
     assert e.add_partitions_to_txn("ta", i2.producer_id, i2.producer_epoch, tps) == tailbird_types.ERR_NONE
     assert e.produce("tv", 0, b, 1, i2.producer_id, i2.producer_epoch, 0, 10, 10, true).base_offset == 2
     assert e.add_offsets_to_txn("ta", i2.producer_id, i2.producer_epoch, "", "tv", 0, 5) == tailbird_types.ERR_INVALID_GROUP_ID
-    assert e.txn_offset_commit("ta", i2.producer_id, i2.producer_epoch, "txng", "nope", 0, 5) == tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
-    assert e.txn_offset_commit("ta", i2.producer_id, i2.producer_epoch, "txng", "tv", 5, 5) == tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
-    assert e.txn_offset_commit("ta", i2.producer_id, i2.producer_epoch, "", "tv", 0, 5) == tailbird_types.ERR_INVALID_GROUP_ID
-    assert e.txn_offset_commit("ta", i2.producer_id, i2.producer_epoch, "txng", "tv", 0, 55) == tailbird_types.ERR_NONE
+    assert e.txn_offset_commit("ta", i2.producer_id, i2.producer_epoch, "txng", "nope", 0, 5, "") == tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+    assert e.txn_offset_commit("ta", i2.producer_id, i2.producer_epoch, "txng", "tv", 5, 5, "") == tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+    assert e.txn_offset_commit("ta", i2.producer_id, i2.producer_epoch, "", "tv", 0, 5, "") == tailbird_types.ERR_INVALID_GROUP_ID
+    assert e.txn_offset_commit("ta", i2.producer_id, i2.producer_epoch, "txng", "tv", 0, 55, "") == tailbird_types.ERR_NONE
     let end = e.end_txn("ta", i2.producer_id, i2.producer_epoch, true)
     assert end.error_code == tailbird_types.ERR_NONE
     assert end.control_offset == 3
     assert e.offset_fetch("txng", "tv", 0).offset == 55
 
     let i3 = e.init_producer_id(.Some("tb"), 60000, -1, -1)
-    assert e.end_txn("tb", i3.producer_id, i3.producer_epoch, true).error_code == tailbird_types.ERR_NONE
+    assert e.end_txn("tb", i3.producer_id, i3.producer_epoch, true).error_code == tailbird_types.ERR_INVALID_TXN_STATE
     let i4 = e.init_producer_id(.Some("tb"), 60000, -1, -1)
     assert i4.error_code == tailbird_types.ERR_NONE
     assert i4.producer_id == i3.producer_id
@@ -1116,16 +1116,17 @@ test "transaction init abort validations and offset maps" {
     assert !e.offset_fetch("missing", "oa", 0).found
 
     let it = e.init_producer_id(.Some("tm"), 60000, -1, -1)
-    assert e.txn_offset_commit("tm", it.producer_id, it.producer_epoch, "g1", "oa", 0, 100) == tailbird_types.ERR_NONE
-    assert e.txn_offset_commit("tm", it.producer_id, it.producer_epoch, "g2", "ob", 0, 200) == tailbird_types.ERR_NONE
     assert e.add_offsets_to_txn("tm", it.producer_id, it.producer_epoch, "g1", "", 0, -1) == tailbird_types.ERR_NONE
+    assert e.txn_offset_commit("tm", it.producer_id, it.producer_epoch, "g1", "oa", 0, 100, "") == tailbird_types.ERR_NONE
+    assert e.txn_offset_commit("tm", it.producer_id, it.producer_epoch, "g2", "ob", 0, 200, "") == tailbird_types.ERR_NONE
     assert e.end_txn("tm", it.producer_id, it.producer_epoch, true).error_code == tailbird_types.ERR_NONE
     assert e.offset_fetch("g1", "oa", 0).offset == 100
     assert e.offset_fetch("g2", "ob", 0).offset == 200
     assert e.offset_fetch("g1", "oa", 1).offset == 30
     assert e.offset_fetch("g1", "ob", 0).offset == 50
     let inab = e.init_producer_id(.Some("tn"), 60000, -1, -1)
-    assert e.txn_offset_commit("tn", inab.producer_id, inab.producer_epoch, "g1", "oa", 0, 999) == tailbird_types.ERR_NONE
+    assert e.add_offsets_to_txn("tn", inab.producer_id, inab.producer_epoch, "g1", "", 0, -1) == tailbird_types.ERR_NONE
+    assert e.txn_offset_commit("tn", inab.producer_id, inab.producer_epoch, "g1", "oa", 0, 999, "") == tailbird_types.ERR_NONE
     assert e.end_txn("tn", inab.producer_id, inab.producer_epoch, false).error_code == tailbird_types.ERR_NONE
     assert e.offset_fetch("g1", "oa", 0).offset == 100
 }
@@ -1912,8 +1913,8 @@ test "transaction offset group lifecycle negative offsets and topic delete clean
     let i = e.init_producer_id(.Some("toxid"), 60000, -1, -1)
     let tps: Vec<tailbird_types.TopicPartition> = [t_partition("tox", 0)]
     assert e.add_partitions_to_txn("toxid", i.producer_id, i.producer_epoch, tps) == tailbird_types.ERR_NONE
-    assert e.txn_offset_commit("toxid", i.producer_id, i.producer_epoch, "tg", "tox", 0, -1) == tailbird_types.ERR_OFFSET_OUT_OF_RANGE
-    assert e.txn_offset_commit("toxid", i.producer_id, i.producer_epoch, "tg", "tox", 0, 25) == tailbird_types.ERR_NONE
+    assert e.txn_offset_commit("toxid", i.producer_id, i.producer_epoch, "tg", "tox", 0, -1, "") == tailbird_types.ERR_OFFSET_OUT_OF_RANGE
+    assert e.txn_offset_commit("toxid", i.producer_id, i.producer_epoch, "tg", "tox", 0, 25, "") == tailbird_types.ERR_NONE
     assert e.add_offsets_to_txn("toxid", i.producer_id, i.producer_epoch, "tneg", "tox", 0, -5) == tailbird_types.ERR_NONE
     assert e.produce("tox", 0, b, 1, i.producer_id, i.producer_epoch, 0, 10, 10, true).base_offset == 0
     let end = e.end_txn("toxid", i.producer_id, i.producer_epoch, true)
@@ -1934,7 +1935,7 @@ test "transaction offset group lifecycle negative offsets and topic delete clean
     let dtps: Vec<tailbird_types.TopicPartition> = [t_partition("dtx", 0)]
     assert e.add_partitions_to_txn("dtxt", j.producer_id, j.producer_epoch, dtps) == tailbird_types.ERR_NONE
     assert e.produce("dtx", 0, b, 1, j.producer_id, j.producer_epoch, 0, 10, 10, true).base_offset == 0
-    assert e.txn_offset_commit("dtxt", j.producer_id, j.producer_epoch, "deadg", "dtx", 0, 9) == tailbird_types.ERR_NONE
+    assert e.txn_offset_commit("dtxt", j.producer_id, j.producer_epoch, "deadg", "dtx", 0, 9, "") == tailbird_types.ERR_NONE
     assert e.delete_topic("dtx") == tailbird_types.ERR_NONE
     assert e.create_topic(tailbird_types.TopicConfig { name: "dtx", partitions: 1 }) == tailbird_types.ERR_NONE
     let de = e.end_txn("dtxt", j.producer_id, j.producer_epoch, true)
@@ -2151,6 +2152,8 @@ test "broker transaction describe and list" {
     assert ib.error_code == tailbird_types.ERR_NONE
     let parts: Vec<tailbird_types.TopicPartition> = [t_partition("txn", 0), t_partition("txn", 1)]
     assert e.add_partitions_to_txn("tid-a", ia.producer_id, ia.producer_epoch, parts) == tailbird_types.ERR_NONE
+    assert e.describe_transactions(["tid-b"])[0].state == "Empty"
+    assert e.add_offsets_to_txn("tid-b", ib.producer_id, ib.producer_epoch, "g", "", 0, -1) == tailbird_types.ERR_NONE
 
     let desc = e.describe_transactions(["tid-a", "tid-b", "missing"])
     assert desc.len() == 3

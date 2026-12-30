@@ -1,0 +1,645 @@
+namespace tailbird_proto
+
+// Kafka Streams with `group.protocol=streams` (KIP-1071): the application says what it consists of, and
+// the server hands out its tasks. Only version 0, all of it "flexible".
+
+@derive(Eq, Show)
+pub struct StreamsTopicInfo {
+    pub name: str
+    pub partitions: i32 = 0
+    pub replication_factor: i16 = 0
+    pub configs: Vec<(str, str)> = []
+}
+
+/// Topics that need the same number of partitions, by their places in the lists of the subtopology.
+@derive(Eq, Show)
+pub struct StreamsCopartition {
+    pub sources: Vec<i32> = []
+    pub patterns: Vec<i32> = []
+    pub repartitions: Vec<i32> = []
+}
+
+@derive(Eq, Show)
+pub struct StreamsSubtopology {
+    pub id: str
+    pub sources: Vec<str> = []
+    pub source_patterns: Vec<str> = []
+    pub changelogs: Vec<StreamsTopicInfo> = []
+    pub repartition_sinks: Vec<str> = []
+    pub repartition_sources: Vec<StreamsTopicInfo> = []
+    pub copartitions: Vec<StreamsCopartition> = []
+}
+
+@derive(Eq, Show)
+pub struct StreamsTopologyInfo {
+    pub epoch: i32
+    pub subtopologies: Vec<StreamsSubtopology> = []
+}
+
+/// Partitions of a topic, or tasks of a subtopology.
+@derive(Eq, Show)
+pub struct StreamsParts {
+    pub name: str
+    pub partitions: Vec<i32> = []
+}
+
+@derive(Eq, Show)
+pub struct StreamsEndpoint {
+    pub host: str
+    pub port: u16
+}
+
+@derive(Eq, Show)
+pub struct StreamsGroupHeartbeatRequest {
+    pub group_id: str
+    pub member_id: str
+    pub member_epoch: i32
+    pub endpoint_epoch: i32 = 0
+    pub instance_id: Option<str> = .None
+    pub rack_id: Option<str> = .None
+    pub rebalance_timeout_ms: i32 = -1
+    pub topology: Option<StreamsTopologyInfo> = .None
+    pub active_tasks: Option<Vec<StreamsParts>> = .None
+    pub standby_tasks: Option<Vec<StreamsParts>> = .None
+    pub warmup_tasks: Option<Vec<StreamsParts>> = .None
+    pub process_id: Option<str> = .None
+    pub endpoint: Option<StreamsEndpoint> = .None
+    pub client_tags: Option<Vec<(str, str)>> = .None
+    pub task_offsets: Option<Vec<(str, i32, i64)>> = .None
+    pub task_end_offsets: Option<Vec<(str, i32, i64)>> = .None
+    pub shutdown: bool = false
+}
+
+@derive(Eq, Show)
+pub struct StreamsEndpointPartitions {
+    pub endpoint: StreamsEndpoint
+    pub active: Vec<StreamsParts> = []
+    pub standby: Vec<StreamsParts> = []
+}
+
+@derive(Eq, Show)
+pub struct StreamsGroupHeartbeatResponse {
+    pub throttle_time_ms: i32 = 0
+    pub error_code: i16 = 0
+    pub error_message: Option<str> = .None
+    pub member_id: str = ""
+    pub member_epoch: i32 = 0
+    pub heartbeat_interval_ms: i32 = 0
+    pub acceptable_recovery_lag: i32 = 0
+    pub task_offset_interval_ms: i32 = 0
+    /// Numbers with explanations.
+    pub status: Option<Vec<(i8, str)>> = .None
+    pub active_tasks: Option<Vec<StreamsParts>> = .None
+    pub standby_tasks: Option<Vec<StreamsParts>> = .None
+    pub warmup_tasks: Option<Vec<StreamsParts>> = .None
+    pub endpoint_epoch: i32 = 0
+    pub endpoints: Option<Vec<StreamsEndpointPartitions>> = .None
+}
+
+@derive(Eq, Show)
+pub struct StreamsGroupDescribeRequest {
+    pub group_ids: Vec<str>
+    pub include_authorized_operations: bool = false
+}
+
+@derive(Eq, Show)
+pub struct StreamsAssignment {
+    pub active: Vec<StreamsParts> = []
+    pub standby: Vec<StreamsParts> = []
+    pub warmup: Vec<StreamsParts> = []
+}
+
+@derive(Eq, Show)
+pub struct StreamsGroupMember {
+    pub member_id: str
+    pub member_epoch: i32
+    pub instance_id: Option<str> = .None
+    pub rack_id: Option<str> = .None
+    pub client_id: str = ""
+    pub client_host: str = ""
+    pub topology_epoch: i32 = 0
+    pub process_id: str = ""
+    pub endpoint: Option<StreamsEndpoint> = .None
+    pub client_tags: Vec<(str, str)> = []
+    pub task_offsets: Vec<(str, i32, i64)> = []
+    pub task_end_offsets: Vec<(str, i32, i64)> = []
+    pub assignment: StreamsAssignment
+    pub target: StreamsAssignment
+    pub is_classic: bool = false
+}
+
+@derive(Eq, Show)
+pub struct StreamsDescribedTopology {
+    pub epoch: i32
+    /// Without what only the request has: patterns and copartitions.
+    pub subtopologies: Option<Vec<StreamsSubtopology>> = .None
+}
+
+@derive(Eq, Show)
+pub struct StreamsDescribedGroup {
+    pub error_code: i16 = 0
+    pub error_message: Option<str> = .None
+    pub group_id: str
+    pub state: str = ""
+    pub epoch: i32 = 0
+    pub assignment_epoch: i32 = 0
+    pub topology: Option<StreamsDescribedTopology> = .None
+    pub members: Vec<StreamsGroupMember> = []
+    pub authorized_operations: i32 = -2147483648
+}
+
+@derive(Eq, Show)
+pub struct StreamsGroupDescribeResponse {
+    pub throttle_time_ms: i32 = 0
+    pub groups: Vec<StreamsDescribedGroup> = []
+}
+
+priv fn read_pairs(mut r: WireReader, n: u32) -> Vec<(str, str)> fails { ProtoError } {
+    let out: Vec<(str, str)> = Vec.with_capacity(codec_vec_cap(n))
+    for _ in 0..n {
+        let key = r.read_compact_string()?
+        let value = r.read_compact_string()?
+        codec_skip_tags(mut r, true)?
+        out.push((key, value))
+    }
+    out
+}
+
+priv fn write_pairs(mut w: WireWriter, pairs: Vec<(str, str)>) {
+    codec_write_array_len(mut w, pairs.len(), true)
+    for p in pairs {
+        w.write_compact_string(p.0)
+        w.write_compact_string(p.1)
+        codec_write_tags(mut w, true)
+    }
+}
+
+priv fn read_offsets(mut r: WireReader, n: u32) -> Vec<(str, i32, i64)> fails { ProtoError } {
+    let out: Vec<(str, i32, i64)> = Vec.with_capacity(codec_vec_cap(n))
+    for _ in 0..n {
+        let id = r.read_compact_string()?
+        let partition = r.read_i32()?
+        let offset = r.read_i64()?
+        codec_skip_tags(mut r, true)?
+        out.push((id, partition, offset))
+    }
+    out
+}
+
+priv fn write_offsets(mut w: WireWriter, offsets: Vec<(str, i32, i64)>) {
+    codec_write_array_len(mut w, offsets.len(), true)
+    for o in offsets {
+        w.write_compact_string(o.0)
+        w.write_i32(o.1)
+        w.write_i64(o.2)
+        codec_write_tags(mut w, true)
+    }
+}
+
+priv fn read_nullable_offsets(mut r: WireReader) -> Option<Vec<(str, i32, i64)>> fails { ProtoError } {
+    let .Some(n) = codec_read_nullable_array_len(mut r, true)? else { return .None }
+    .Some(read_offsets(mut r, n)?)
+}
+
+priv fn write_nullable_offsets(mut w: WireWriter, offsets: Option<Vec<(str, i32, i64)>>) {
+    if offsets is .Some(o) { write_offsets(mut w, o) } else { codec_write_null_array(mut w, true) }
+}
+
+priv fn read_parts(mut r: WireReader, n: u32) -> Vec<StreamsParts> fails { ProtoError } {
+    let out: Vec<StreamsParts> = Vec.with_capacity(codec_vec_cap(n))
+    for _ in 0..n {
+        let name = r.read_compact_string()?
+        let partitions = codec_read_i32_vec(mut r, true)?
+        codec_skip_tags(mut r, true)?
+        out.push(StreamsParts { name, partitions })
+    }
+    out
+}
+
+priv fn write_parts(mut w: WireWriter, parts: Vec<StreamsParts>) {
+    codec_write_array_len(mut w, parts.len(), true)
+    for p in parts {
+        w.write_compact_string(p.name)
+        codec_write_i32_vec(mut w, p.partitions, true)
+        codec_write_tags(mut w, true)
+    }
+}
+
+priv fn read_nullable_parts(mut r: WireReader) -> Option<Vec<StreamsParts>> fails { ProtoError } {
+    let .Some(n) = codec_read_nullable_array_len(mut r, true)? else { return .None }
+    .Some(read_parts(mut r, n)?)
+}
+
+priv fn write_nullable_parts(mut w: WireWriter, parts: Option<Vec<StreamsParts>>) {
+    if parts is .Some(p) { write_parts(mut w, p) } else { codec_write_null_array(mut w, true) }
+}
+
+priv fn read_topics(mut r: WireReader) -> Vec<StreamsTopicInfo> fails { ProtoError } {
+    let n = codec_read_array_len(mut r, true)?
+    let out: Vec<StreamsTopicInfo> = Vec.with_capacity(codec_vec_cap(n))
+    for _ in 0..n {
+        let name = r.read_compact_string()?
+        let partitions = r.read_i32()?
+        let replication_factor = r.read_i16()?
+        let m = codec_read_array_len(mut r, true)?
+        let configs = read_pairs(mut r, m)?
+        codec_skip_tags(mut r, true)?
+        out.push(StreamsTopicInfo { name, partitions, replication_factor, configs })
+    }
+    out
+}
+
+priv fn write_topics(mut w: WireWriter, topics: Vec<StreamsTopicInfo>) {
+    codec_write_array_len(mut w, topics.len(), true)
+    for t in topics {
+        w.write_compact_string(t.name)
+        w.write_i32(t.partitions)
+        w.write_i16(t.replication_factor)
+        write_pairs(mut w, t.configs)
+        codec_write_tags(mut w, true)
+    }
+}
+
+/// Places in a list.
+priv fn read_places(mut r: WireReader) -> Vec<i32> fails { ProtoError } {
+    let n = codec_read_array_len(mut r, true)?
+    let out: Vec<i32> = Vec.with_capacity(codec_vec_cap(n))
+    for _ in 0..n { out.push(r.read_i16()?.to_i32()) }
+    out
+}
+
+priv fn write_places(mut w: WireWriter, places: Vec<i32>) {
+    codec_write_array_len(mut w, places.len(), true)
+    for p in places { w.write_i16(p.to_i16()) }
+}
+
+/// A struct that may be missing starts with a byte that says so.
+priv fn read_present(mut r: WireReader) -> bool fails { ProtoError } { r.read_i8()? >= 0 }
+
+priv fn write_present(mut w: WireWriter, there: bool) { w.write_i8(if there { 1 } else { -1 }) }
+
+priv fn read_endpoint(mut r: WireReader) -> StreamsEndpoint fails { ProtoError } {
+    let host = r.read_compact_string()?
+    let port = r.read_u16()?
+    codec_skip_tags(mut r, true)?
+    StreamsEndpoint { host, port }
+}
+
+priv fn write_endpoint(mut w: WireWriter, e: StreamsEndpoint) {
+    w.write_compact_string(e.host)
+    w.write_u16(e.port)
+    codec_write_tags(mut w, true)
+}
+
+priv fn read_nullable_endpoint(mut r: WireReader) -> Option<StreamsEndpoint> fails { ProtoError } {
+    if read_present(mut r)? { .Some(read_endpoint(mut r)?) } else { .None }
+}
+
+priv fn write_nullable_endpoint(mut w: WireWriter, e: Option<StreamsEndpoint>) {
+    write_present(mut w, e is .Some(_))
+    if e is .Some(there) { write_endpoint(mut w, there) }
+}
+
+priv fn read_topology(mut r: WireReader) -> StreamsTopologyInfo fails { ProtoError } {
+    let epoch = r.read_i32()?
+    let n = codec_read_array_len(mut r, true)?
+    let subtopologies: Vec<StreamsSubtopology> = Vec.with_capacity(codec_vec_cap(n))
+    for _ in 0..n {
+        let s = StreamsSubtopology { id: r.read_compact_string()? }
+        s.sources = codec_read_str_vec(mut r, true)?
+        s.source_patterns = codec_read_str_vec(mut r, true)?
+        s.changelogs = read_topics(mut r)?
+        s.repartition_sinks = codec_read_str_vec(mut r, true)?
+        s.repartition_sources = read_topics(mut r)?
+        let m = codec_read_array_len(mut r, true)?
+        for _ in 0..m {
+            let sources = read_places(mut r)?
+            let patterns = read_places(mut r)?
+            let repartitions = read_places(mut r)?
+            codec_skip_tags(mut r, true)?
+            s.copartitions.push(StreamsCopartition { sources, patterns, repartitions })
+        }
+        codec_skip_tags(mut r, true)?
+        subtopologies.push(s)
+    }
+    codec_skip_tags(mut r, true)?
+    StreamsTopologyInfo { epoch, subtopologies }
+}
+
+priv fn write_topology(mut w: WireWriter, t: StreamsTopologyInfo) {
+    w.write_i32(t.epoch)
+    codec_write_array_len(mut w, t.subtopologies.len(), true)
+    for s in t.subtopologies {
+        w.write_compact_string(s.id)
+        codec_write_str_vec(mut w, s.sources, true)
+        codec_write_str_vec(mut w, s.source_patterns, true)
+        write_topics(mut w, s.changelogs)
+        codec_write_str_vec(mut w, s.repartition_sinks, true)
+        write_topics(mut w, s.repartition_sources)
+        codec_write_array_len(mut w, s.copartitions.len(), true)
+        for c in s.copartitions {
+            write_places(mut w, c.sources)
+            write_places(mut w, c.patterns)
+            write_places(mut w, c.repartitions)
+            codec_write_tags(mut w, true)
+        }
+        codec_write_tags(mut w, true)
+    }
+    codec_write_tags(mut w, true)
+}
+
+pub fn StreamsGroupHeartbeatRequest.decode(mut r: WireReader, version: i16) -> StreamsGroupHeartbeatRequest fails { ProtoError } {
+    let q = StreamsGroupHeartbeatRequest { group_id: r.read_compact_string()?, member_id: r.read_compact_string()?, member_epoch: r.read_i32()? }
+    q.endpoint_epoch = r.read_i32()?
+    q.instance_id = r.read_compact_nullable_string()?
+    q.rack_id = r.read_compact_nullable_string()?
+    q.rebalance_timeout_ms = r.read_i32()?
+    if read_present(mut r)? { q.topology = .Some(read_topology(mut r)?) }
+    q.active_tasks = read_nullable_parts(mut r)?
+    q.standby_tasks = read_nullable_parts(mut r)?
+    q.warmup_tasks = read_nullable_parts(mut r)?
+    q.process_id = r.read_compact_nullable_string()?
+    q.endpoint = read_nullable_endpoint(mut r)?
+    if codec_read_nullable_array_len(mut r, true)? is .Some(n) { q.client_tags = .Some(read_pairs(mut r, n)?) }
+    q.task_offsets = read_nullable_offsets(mut r)?
+    q.task_end_offsets = read_nullable_offsets(mut r)?
+    q.shutdown = r.read_bool()?
+    codec_skip_tags(mut r, true)?
+    q
+}
+
+pub fn StreamsGroupHeartbeatRequest.encode(q: StreamsGroupHeartbeatRequest, mut w: WireWriter, version: i16) {
+    w.write_compact_string(q.group_id)
+    w.write_compact_string(q.member_id)
+    w.write_i32(q.member_epoch)
+    w.write_i32(q.endpoint_epoch)
+    w.write_compact_nullable_string(q.instance_id)
+    w.write_compact_nullable_string(q.rack_id)
+    w.write_i32(q.rebalance_timeout_ms)
+    write_present(mut w, q.topology is .Some(_))
+    if q.topology is .Some(t) { write_topology(mut w, t) }
+    write_nullable_parts(mut w, q.active_tasks)
+    write_nullable_parts(mut w, q.standby_tasks)
+    write_nullable_parts(mut w, q.warmup_tasks)
+    w.write_compact_nullable_string(q.process_id)
+    write_nullable_endpoint(mut w, q.endpoint)
+    if q.client_tags is .Some(t) { write_pairs(mut w, t) } else { codec_write_null_array(mut w, true) }
+    write_nullable_offsets(mut w, q.task_offsets)
+    write_nullable_offsets(mut w, q.task_end_offsets)
+    w.write_bool(q.shutdown)
+    codec_write_tags(mut w, true)
+}
+
+pub fn StreamsGroupHeartbeatResponse.decode(mut r: WireReader, version: i16) -> StreamsGroupHeartbeatResponse fails { ProtoError } {
+    let a = StreamsGroupHeartbeatResponse { throttle_time_ms: r.read_i32()?, error_code: r.read_i16()? }
+    a.error_message = r.read_compact_nullable_string()?
+    a.member_id = r.read_compact_string()?
+    a.member_epoch = r.read_i32()?
+    a.heartbeat_interval_ms = r.read_i32()?
+    a.acceptable_recovery_lag = r.read_i32()?
+    a.task_offset_interval_ms = r.read_i32()?
+    if codec_read_nullable_array_len(mut r, true)? is .Some(n) {
+        let all: Vec<(i8, str)> = Vec.with_capacity(codec_vec_cap(n))
+        for _ in 0..n {
+            let code = r.read_i8()?
+            let detail = r.read_compact_string()?
+            codec_skip_tags(mut r, true)?
+            all.push((code, detail))
+        }
+        a.status = .Some(all)
+    }
+    a.active_tasks = read_nullable_parts(mut r)?
+    a.standby_tasks = read_nullable_parts(mut r)?
+    a.warmup_tasks = read_nullable_parts(mut r)?
+    a.endpoint_epoch = r.read_i32()?
+    if codec_read_nullable_array_len(mut r, true)? is .Some(n) {
+        let all: Vec<StreamsEndpointPartitions> = Vec.with_capacity(codec_vec_cap(n))
+        for _ in 0..n {
+            let endpoint = read_endpoint(mut r)?
+            let k = codec_read_array_len(mut r, true)?
+            let active = read_parts(mut r, k)?
+            let m = codec_read_array_len(mut r, true)?
+            let standby = read_parts(mut r, m)?
+            codec_skip_tags(mut r, true)?
+            all.push(StreamsEndpointPartitions { endpoint, active, standby })
+        }
+        a.endpoints = .Some(all)
+    }
+    codec_skip_tags(mut r, true)?
+    a
+}
+
+pub fn StreamsGroupHeartbeatResponse.encode(a: StreamsGroupHeartbeatResponse, mut w: WireWriter, version: i16) {
+    w.write_i32(a.throttle_time_ms)
+    w.write_i16(a.error_code)
+    w.write_compact_nullable_string(a.error_message)
+    w.write_compact_string(a.member_id)
+    w.write_i32(a.member_epoch)
+    w.write_i32(a.heartbeat_interval_ms)
+    w.write_i32(a.acceptable_recovery_lag)
+    w.write_i32(a.task_offset_interval_ms)
+    if a.status is .Some(all) {
+        codec_write_array_len(mut w, all.len(), true)
+        for s in all {
+            w.write_i8(s.0)
+            w.write_compact_string(s.1)
+            codec_write_tags(mut w, true)
+        }
+    } else { codec_write_null_array(mut w, true) }
+    write_nullable_parts(mut w, a.active_tasks)
+    write_nullable_parts(mut w, a.standby_tasks)
+    write_nullable_parts(mut w, a.warmup_tasks)
+    w.write_i32(a.endpoint_epoch)
+    if a.endpoints is .Some(all) {
+        codec_write_array_len(mut w, all.len(), true)
+        for e in all {
+            write_endpoint(mut w, e.endpoint)
+            write_parts(mut w, e.active)
+            write_parts(mut w, e.standby)
+            codec_write_tags(mut w, true)
+        }
+    } else { codec_write_null_array(mut w, true) }
+    codec_write_tags(mut w, true)
+}
+
+pub fn StreamsGroupDescribeRequest.decode(mut r: WireReader, version: i16) -> StreamsGroupDescribeRequest fails { ProtoError } {
+    let group_ids = codec_read_str_vec(mut r, true)?
+    let include_authorized_operations = r.read_bool()?
+    codec_skip_tags(mut r, true)?
+    StreamsGroupDescribeRequest { group_ids, include_authorized_operations }
+}
+
+pub fn StreamsGroupDescribeRequest.encode(q: StreamsGroupDescribeRequest, mut w: WireWriter, version: i16) {
+    codec_write_str_vec(mut w, q.group_ids, true)
+    w.write_bool(q.include_authorized_operations)
+    codec_write_tags(mut w, true)
+}
+
+priv fn read_assignment(mut r: WireReader) -> StreamsAssignment fails { ProtoError } {
+    let a = StreamsAssignment {}
+    let n = codec_read_array_len(mut r, true)?
+    a.active = read_parts(mut r, n)?
+    n = codec_read_array_len(mut r, true)?
+    a.standby = read_parts(mut r, n)?
+    n = codec_read_array_len(mut r, true)?
+    a.warmup = read_parts(mut r, n)?
+    codec_skip_tags(mut r, true)?
+    a
+}
+
+priv fn write_assignment(mut w: WireWriter, a: StreamsAssignment) {
+    write_parts(mut w, a.active)
+    write_parts(mut w, a.standby)
+    write_parts(mut w, a.warmup)
+    codec_write_tags(mut w, true)
+}
+
+priv fn read_described_topology(mut r: WireReader) -> StreamsDescribedTopology fails { ProtoError } {
+    let t = StreamsDescribedTopology { epoch: r.read_i32()? }
+    if codec_read_nullable_array_len(mut r, true)? is .Some(n) {
+        let all: Vec<StreamsSubtopology> = Vec.with_capacity(codec_vec_cap(n))
+        for _ in 0..n {
+            let s = StreamsSubtopology { id: r.read_compact_string()? }
+            s.sources = codec_read_str_vec(mut r, true)?
+            s.repartition_sinks = codec_read_str_vec(mut r, true)?
+            s.changelogs = read_topics(mut r)?
+            s.repartition_sources = read_topics(mut r)?
+            codec_skip_tags(mut r, true)?
+            all.push(s)
+        }
+        t.subtopologies = .Some(all)
+    }
+    codec_skip_tags(mut r, true)?
+    t
+}
+
+priv fn write_described_topology(mut w: WireWriter, t: StreamsDescribedTopology) {
+    w.write_i32(t.epoch)
+    if t.subtopologies is .Some(all) {
+        codec_write_array_len(mut w, all.len(), true)
+        for s in all {
+            w.write_compact_string(s.id)
+            codec_write_str_vec(mut w, s.sources, true)
+            codec_write_str_vec(mut w, s.repartition_sinks, true)
+            write_topics(mut w, s.changelogs)
+            write_topics(mut w, s.repartition_sources)
+            codec_write_tags(mut w, true)
+        }
+    } else { codec_write_null_array(mut w, true) }
+    codec_write_tags(mut w, true)
+}
+
+priv fn read_member(mut r: WireReader) -> StreamsGroupMember fails { ProtoError } {
+    let m = StreamsGroupMember { member_id: r.read_compact_string()?, member_epoch: r.read_i32()?, assignment: StreamsAssignment {}, target: StreamsAssignment {} }
+    m.instance_id = r.read_compact_nullable_string()?
+    m.rack_id = r.read_compact_nullable_string()?
+    m.client_id = r.read_compact_string()?
+    m.client_host = r.read_compact_string()?
+    m.topology_epoch = r.read_i32()?
+    m.process_id = r.read_compact_string()?
+    m.endpoint = read_nullable_endpoint(mut r)?
+    let n = codec_read_array_len(mut r, true)?
+    m.client_tags = read_pairs(mut r, n)?
+    n = codec_read_array_len(mut r, true)?
+    m.task_offsets = read_offsets(mut r, n)?
+    n = codec_read_array_len(mut r, true)?
+    m.task_end_offsets = read_offsets(mut r, n)?
+    m.assignment = read_assignment(mut r)?
+    m.target = read_assignment(mut r)?
+    m.is_classic = r.read_bool()?
+    codec_skip_tags(mut r, true)?
+    m
+}
+
+priv fn write_member(mut w: WireWriter, m: StreamsGroupMember) {
+    w.write_compact_string(m.member_id)
+    w.write_i32(m.member_epoch)
+    w.write_compact_nullable_string(m.instance_id)
+    w.write_compact_nullable_string(m.rack_id)
+    w.write_compact_string(m.client_id)
+    w.write_compact_string(m.client_host)
+    w.write_i32(m.topology_epoch)
+    w.write_compact_string(m.process_id)
+    write_nullable_endpoint(mut w, m.endpoint)
+    write_pairs(mut w, m.client_tags)
+    write_offsets(mut w, m.task_offsets)
+    write_offsets(mut w, m.task_end_offsets)
+    write_assignment(mut w, m.assignment)
+    write_assignment(mut w, m.target)
+    w.write_bool(m.is_classic)
+    codec_write_tags(mut w, true)
+}
+
+pub fn StreamsGroupDescribeResponse.decode(mut r: WireReader, version: i16) -> StreamsGroupDescribeResponse fails { ProtoError } {
+    let a = StreamsGroupDescribeResponse { throttle_time_ms: r.read_i32()? }
+    let n = codec_read_array_len(mut r, true)?
+    for _ in 0..n {
+        let error_code = r.read_i16()?
+        let error_message = r.read_compact_nullable_string()?
+        let g = StreamsDescribedGroup { error_code, error_message, group_id: r.read_compact_string()? }
+        g.state = r.read_compact_string()?
+        g.epoch = r.read_i32()?
+        g.assignment_epoch = r.read_i32()?
+        if read_present(mut r)? { g.topology = .Some(read_described_topology(mut r)?) }
+        let k = codec_read_array_len(mut r, true)?
+        for _ in 0..k { g.members.push(read_member(mut r)?) }
+        g.authorized_operations = r.read_i32()?
+        codec_skip_tags(mut r, true)?
+        a.groups.push(g)
+    }
+    codec_skip_tags(mut r, true)?
+    a
+}
+
+pub fn StreamsGroupDescribeResponse.encode(a: StreamsGroupDescribeResponse, mut w: WireWriter, version: i16) {
+    w.write_i32(a.throttle_time_ms)
+    codec_write_array_len(mut w, a.groups.len(), true)
+    for g in a.groups {
+        w.write_i16(g.error_code)
+        w.write_compact_nullable_string(g.error_message)
+        w.write_compact_string(g.group_id)
+        w.write_compact_string(g.state)
+        w.write_i32(g.epoch)
+        w.write_i32(g.assignment_epoch)
+        write_present(mut w, g.topology is .Some(_))
+        if g.topology is .Some(t) { write_described_topology(mut w, t) }
+        codec_write_array_len(mut w, g.members.len(), true)
+        for m in g.members { write_member(mut w, m) }
+        w.write_i32(g.authorized_operations)
+        codec_write_tags(mut w, true)
+    }
+    codec_write_tags(mut w, true)
+}
+
+test "messages of Kafka Streams survive the wire" {
+    let topic = StreamsTopicInfo { name: "app-re", partitions: 3, replication_factor: 1, configs: [("cleanup.policy", "delete")] }
+    let part = StreamsSubtopology {
+        id: "1", sources: ["in", "side"], source_patterns: ["x.*"], changelogs: [topic.clone()], repartition_sinks: ["out"], repartition_sources: [topic.clone()]
+        copartitions: [StreamsCopartition { sources: [0, 1], patterns: [], repartitions: [0] }]
+    }
+    let tasks: Vec<StreamsParts> = [StreamsParts { name: "1", partitions: [0, 2] }]
+    let bare = StreamsGroupHeartbeatRequest { group_id: "g", member_id: "m", member_epoch: 0 }
+    assert req_ok(88, 0, .StreamsGroupHeartbeat(bare.clone()))?
+    assert req_ok(88, 0, .StreamsGroupHeartbeat(StreamsGroupHeartbeatRequest {
+        endpoint_epoch: 4, instance_id: .Some("i"), rack_id: .Some("r"), rebalance_timeout_ms: 9, topology: .Some(StreamsTopologyInfo { epoch: 2, subtopologies: [part.clone()] })
+        active_tasks: .Some(tasks.clone()), standby_tasks: .Some([]), warmup_tasks: .Some([]), process_id: .Some("p"), endpoint: .Some(StreamsEndpoint { host: "h", port: 65535 })
+        client_tags: .Some([("zone", "a")]), task_offsets: .Some([("1", 0, 77)]), task_end_offsets: .Some([("1", 0, 99)]), shutdown: true, ..bare
+    }))?
+    assert resp_ok(88, 0, .StreamsGroupHeartbeat(StreamsGroupHeartbeatResponse { error_code: 25, error_message: .Some("no") }))?
+    assert resp_ok(88, 0, .StreamsGroupHeartbeat(StreamsGroupHeartbeatResponse {
+        member_id: "m", member_epoch: 3, heartbeat_interval_ms: 5, acceptable_recovery_lag: 6, task_offset_interval_ms: 7, status: .Some([(1, "gone")]), active_tasks: .Some(tasks.clone())
+        standby_tasks: .Some([]), warmup_tasks: .Some([]), endpoint_epoch: 8
+        endpoints: .Some([StreamsEndpointPartitions { endpoint: StreamsEndpoint { host: "h", port: 1 }, active: [StreamsParts { name: "in", partitions: [0] }] }])
+    }))?
+    assert req_ok(89, 0, .StreamsGroupDescribe(StreamsGroupDescribeRequest { group_ids: ["g"], include_authorized_operations: true }))?
+    let shown = StreamsSubtopology { source_patterns: [], copartitions: [], ..part }
+    let member = StreamsGroupMember {
+        member_id: "m", member_epoch: 3, process_id: "p", endpoint: .Some(StreamsEndpoint { host: "h", port: 1 }), client_tags: [("a", "b")], task_offsets: [("1", 0, 1)]
+        assignment: StreamsAssignment { active: tasks.clone() }, target: StreamsAssignment { warmup: tasks }
+    }
+    assert resp_ok(89, 0, .StreamsGroupDescribe(StreamsGroupDescribeResponse { groups: [
+        StreamsDescribedGroup { error_code: 69, group_id: "x" },
+        StreamsDescribedGroup { group_id: "g", state: "Stable", epoch: 3, assignment_epoch: 3, topology: .Some(StreamsDescribedTopology { epoch: 2, subtopologies: .Some([shown]) }), members: [member] },
+        StreamsDescribedGroup { group_id: "h", topology: .Some(StreamsDescribedTopology { epoch: 2 }) },
+    ] }))?
+}

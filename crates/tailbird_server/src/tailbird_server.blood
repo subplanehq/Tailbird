@@ -404,12 +404,13 @@ fn journal_add_offsets_to_txn_payload(tid: str, pid: i64, epoch: i16, group_id: 
     w.into_vec()
 }
 
-fn journal_txn_offset_commit_payload(tid: str, pid: i64, epoch: i16, group_id: str, topic: str, partition: i32, offset: i64) -> Vec<u8> {
+fn journal_txn_offset_commit_payload(tid: str, pid: i64, epoch: i16, group_id: str, topic: str, partition: i32, offset: i64, metadata: str) -> Vec<u8> {
     let w = journal_txn_header(22, tid, pid, epoch)
     w.write_string(group_id)
     w.write_string(topic)
     w.write_i32(partition)
     w.write_i64(offset)
+    if metadata.len() > 0 { w.write_string(metadata) }
     w.into_vec()
 }
 
@@ -714,7 +715,9 @@ fn replay_journal_payload(mut state: ServerState, payload: [u8], at: u64) -> boo
             let group_id = r.read_string()?
             let topic = r.read_string()?
             let partition = r.read_i32()?
-            let _ = state.broker.txn_offset_commit(tid, pid, epoch, group_id, topic, partition, r.read_i64()?)
+            let offset = r.read_i64()?
+            let metadata = if r.remaining() == 0 { "" } else { r.read_string()? }
+            let _ = state.broker.txn_offset_commit(tid, pid, epoch, group_id, topic, partition, offset, metadata)
         } else {
             let _ = state.broker.end_txn(tid, pid, epoch, r.read_bool()?)
         }

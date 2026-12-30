@@ -186,6 +186,7 @@ fn cmd_start(args: Vec<str>) -> u8 needs { Kernel, std.sys.Stdio, std.sys.Env, s
             return 2
         }
     }
+    advertised = flag_str(args, 1, "--advertise", "", advertised)
     let kafka_port = flag_u64(args, 1, "--port", "--kafka-port", own_port.to_u64()).to_i32()
     let secret: Vec<u8> = []
     if nodes.len() > 0 {
@@ -205,7 +206,6 @@ fn cmd_start(args: Vec<str>) -> u8 needs { Kernel, std.sys.Stdio, std.sys.Env, s
             return 2
         }
         let .Some(place) = read_bucket(args) else { return 2 }
-        advertised = flag_str(args, 1, "--advertise", "", host)
         if !flag_present(args, 1, "--node-id") {
             // servers of one bucket need different numbers
             let some: Vec<u8> = try { std.sys.Random.bytes(4)? } catch { std.os.Errno { .. } => [0, 0, 0, 1] }
@@ -254,9 +254,10 @@ fn cmd_start(args: Vec<str>) -> u8 needs { Kernel, std.sys.Stdio, std.sys.Env, s
         let part: Option<Cluster> = .None
         let bucket: Option<BucketLog> = .None
         let ports: Option<Ports> = .None
+        // clients are told this place, which may differ from the one to listen at
+        let known = config.clone()
+        known.host = advertised
         let state = if nodes.len() > 0 {
-            let known = config.clone()
-            known.host = advertised
             known.kafka_port = own_port
             let opened = open_cluster(known, ClusterOptions { nodes: nodes, secret: secret })?
             part = .Some(move opened.1)
@@ -274,9 +275,9 @@ fn cmd_start(args: Vec<str>) -> u8 needs { Kernel, std.sys.Stdio, std.sys.Env, s
             bucket = .Some(move opened.1)
             move opened.0
         } else if durable {
-            ServerState.open_durable(config)?
+            ServerState.open_durable(known)?
         } else {
-            let fresh = ServerState.new(config)
+            let fresh = ServerState.new(known)
             fresh.broker.token_secret = std.sys.Random.bytes(32)?
             fresh.open_message_files()?
             fresh

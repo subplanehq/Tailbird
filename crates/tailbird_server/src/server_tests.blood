@@ -512,7 +512,7 @@ test "kafka api versions metadata create and delete topics" {
     }))? {
         .ApiVersions(r) => {
             assert r.error_code == tailbird_types.ERR_NONE
-            assert r.api_keys.len() == 66
+            assert r.api_keys.len() == 68
         }
         _ => { assert false }
     }
@@ -1029,7 +1029,7 @@ test "KIP-35 api versions unsupported version falls back to v0 with full api key
             assert r.error_code == 35
             assert r.throttle_time_ms == 0
             assert r.api_keys == tailbird_proto.supported_api_versions()
-            assert r.api_keys.len() == 66
+            assert r.api_keys.len() == 68
         }
         _ => { assert false }
     }
@@ -1039,7 +1039,7 @@ test "KIP-35 api versions unsupported version falls back to v0 with full api key
     match framed_decoded {
         .ApiVersions(r) => {
             assert r.error_code == tailbird_types.ERR_UNSUPPORTED_VERSION
-            assert r.api_keys.len() == 66
+            assert r.api_keys.len() == 68
         }
         _ => { assert false }
     }
@@ -3931,6 +3931,7 @@ test "DescribeTransactions and ListTransactions wire lifecycle" {
     let (pid_c, epoch_c) = t_init_producer(mut state, .Some("tid-wire-c"), 45000)?
     assert t_add_partitions_to_txn(mut state, "tid-wire-a", pid_a, epoch_a, "txn-wire", [0, 1])? == tailbird_types.ERR_NONE
     assert t_add_partitions_to_txn(mut state, "tid-wire-a", pid_a, epoch_a, "txn-other", [0])? == tailbird_types.ERR_NONE
+    for x in [("tid-wire-b", pid_b, epoch_b), ("tid-wire-c", pid_c, epoch_c)] { assert state.broker.add_offsets_to_txn(x.0, x.1, x.2, "g", "", 0, -1) == tailbird_types.ERR_NONE }
     assert t_end_txn(mut state, "tid-wire-c", pid_c, epoch_c, true)? == tailbird_types.ERR_NONE
     let ids: Vec<str> = ["tid-wire-a", "tid-wire-b", "tid-wire-c", "missing-tid"]
     match t_send(mut state, tailbird_proto.API_DESCRIBE_TRANSACTIONS, 0, .DescribeTransactions(tailbird_proto.DescribeTransactionsRequest {

@@ -359,7 +359,7 @@ priv struct TxnState {
     active: bool,
     partitions: Vec<TxnPartition>,
     partition_index: Map<str, Map<i32, bool>>,
-    offsets: Map<str, Map<str, Map<i32, i64>>>,
+    offsets: Map<str, Map<str, Map<i32, OffsetValue>>>,
 }
 
 priv struct OffsetValue {
@@ -3164,7 +3164,7 @@ pub fn BrokerEngine.init_producer_id(
             producer_epoch: ep,
             timeout_ms: txn_timeout_ms,
             start_time_ms: current_time_ms(),
-            active: true,
+            active: false,
             partitions: [],
             partition_index: Map.new(),
             offsets: Map.new(),
@@ -3222,6 +3222,16 @@ pub fn BrokerEngine.init_producer_id(
     }
 }
 
+/// The first thing added to a transaction starts it.
+priv fn TxnState.begin(mut txn: TxnState) {
+    if txn.active { return }
+    txn.active = true
+    txn.start_time_ms = current_time_ms()
+    txn.partitions = []
+    txn.partition_index = Map.new()
+    txn.offsets = Map.new()
+}
+
 pub fn BrokerEngine.add_partitions_to_txn(
     mut e: BrokerEngine,
     transactional_id: str,
@@ -3247,13 +3257,7 @@ pub fn BrokerEngine.add_partitions_to_txn(
         return tailbird_types.ERR_INVALID_PRODUCER_ID_MAPPING
     }
     e.txn_by_id.with_value_mut(txn_idx, |mut txn| {
-        if !txn.active {
-            txn.active = true
-            txn.start_time_ms = current_time_ms()
-            txn.partitions = []
-            txn.partition_index = Map.new()
-            txn.offsets = Map.new()
-        }
+        txn.begin()
         for i in 0..partitions.len() {
             let tp = partitions[i]
             let _ = txn_add_partition(mut txn, tp.topic, tp.partition)
@@ -3269,16 +3273,18 @@ priv fn txn_put_offset(
     topic: str,
     partition: i32,
     offset: i64,
+    metadata: str,
 ) -> i16 {
     let .Some(txn_idx) = txn_by_id.index_of_str_opt(transactional_id) else {
         return tailbird_types.ERR_INVALID_PRODUCER_ID_MAPPING
     }
     txn_by_id.with_value_mut(txn_idx, |mut txn| {
+        txn.begin()
         let gi = txn.offsets.ensure_str(group_id, Map.new())
         txn.offsets.with_value_mut(gi, |mut topics| {
             let ti = topics.ensure_str(topic, Map.new())
             topics.with_value_mut(ti, |mut parts| {
-                parts.insert(partition, offset)
+                parts.insert(partition, OffsetValue { offset, metadata: metadata.clone() })
             })
         })
     })
@@ -3295,7 +3301,7 @@ pub fn BrokerEngine.add_offsets_to_txn(
     partition: i32,
     offset: i64,
 ) -> i16 {
-    let err = validate_txn(e.txn_by_id, transactional_id, producer_id, producer_epoch, true)
+    let err = validate_txn(e.txn_by_id, transactional_id, producer_id, producer_epoch, false)
     if err != tailbird_types.ERR_NONE {
         return err
     }
@@ -3309,6 +3315,7 @@ pub fn BrokerEngine.add_offsets_to_txn(
         topic,
         partition,
         offset,
+        "",
     )
 }
 
@@ -3321,6 +3328,7 @@ pub fn BrokerEngine.txn_offset_commit(
     topic: str,
     partition: i32,
     offset: i64,
+    metadata: str,
 ) -> i16 {
     let err = validate_txn(e.txn_by_id, transactional_id, producer_id, producer_epoch, true)
     if err != tailbird_types.ERR_NONE {
@@ -3346,6 +3354,7 @@ pub fn BrokerEngine.txn_offset_commit(
         topic,
         partition,
         offset,
+        metadata,
     )
 }
 
@@ -3411,14 +3420,14 @@ pub fn BrokerEngine.end_txn(
                         let pvals = pmap.values_view()
                         for pi in 0..pkeys.len() {
                             let off = pvals[pi]
-                            if off >= 0 {
+                            if off.offset >= 0 {
                                 group_offset_put(
                                     mut group_offsets,
                                     gid,
                                     topic_name,
                                     pkeys[pi],
-                                    off,
-                                    "",
+                                    off.offset,
+                                    off.metadata,
                                 )
                                 group_committed = true
                             }

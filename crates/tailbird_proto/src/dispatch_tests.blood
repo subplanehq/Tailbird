@@ -151,7 +151,7 @@ test "is_flexible_version thresholds for all APIs" {
 
 test "supported api versions lists all APIs and ranges" {
     let all = supported_api_versions()
-    assert all.len() == 66
+    assert all.len() == 68
     assert find_api_version(API_DESCRIBE_QUORUM) == .Some(ApiVersionEntry { api_key: API_DESCRIBE_QUORUM, min_version: 0, max_version: 2 })
     assert find_api_version(API_CONSUMER_GROUP_DESCRIBE) == .Some(ApiVersionEntry { api_key: API_CONSUMER_GROUP_DESCRIBE, min_version: 0, max_version: 1 })
     assert find_api_version(API_GET_TELEMETRY_SUBSCRIPTIONS) == .Some(ApiVersionEntry { api_key: API_GET_TELEMETRY_SUBSCRIPTIONS, min_version: 0, max_version: 0 })
