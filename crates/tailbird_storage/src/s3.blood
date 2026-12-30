@@ -1,0 +1,671 @@
+namespace tailbird_storage
+
+// A client for S3 and everything that speaks its protocol. Each one keeps one connection open and
+// waits for each answer, so a thread that wants several at once uses several clients.
+
+const CONNECT_NS: u64 = 5000000000
+/// A request fails if nothing moves for this long.
+const IDLE_NS: u64 = 10000000000
+const MAX_HEAD: u64 = 65536
+const MAX_TEXT: u64 = 1048576
+const MAX_BODY: u64 = 1073741824
+const UNSIGNED: str = "UNSIGNED-PAYLOAD"
+
+/// Where the objects are.
+pub struct BucketPlace {
+    pub secure: bool
+    pub host: str
+    pub port: u16
+    pub bucket: str
+    /// Goes before every key. Empty, or ends with a slash.
+    pub prefix: str
+    /// Whether the bucket is the first part of the path, not of the host.
+    pub in_path: bool
+    /// Certificates to trust in PEM, instead of the system's.
+    pub roots: Vec<u8> = []
+    pub creds: S3Credentials
+}
+
+pub enum S3Error {
+    /// The store couldn't be reached, or the connection broke before the whole answer was there. Nobody
+    /// knows whether it did what was asked.
+    Lost { why: str }
+    Refused { status: u16, code: str, message: str }
+}
+
+impl std.Show for S3Error {
+    fn show(e: S3Error, mut out: str) {
+        match e {
+            .Lost { why } => out.push(why)
+            .Refused { status, code, message } => out.push("the store answered with status $status: $code $message")
+        }
+    }
+}
+
+/// Whether trying again may help.
+pub fn S3Error.passes(e: S3Error) -> bool {
+    match e {
+        .Lost { .. } => true
+        .Refused { status, code, .. } => status >= 500 || status == 429 || status == 408 || code == "RequestTimeout" || code == "ConditionalRequestConflict"
+    }
+}
+
+pub enum PutTurn { Done, Exists }
+
+@derive(Eq, Show)
+pub struct ListedObject {
+    pub key: str
+    pub size: u64
+}
+
+/// Reads `s3://bucket/prefix`. Without an endpoint that is Amazon's store.
+pub fn bucket_place(url: str, endpoint: str, creds: S3Credentials) -> Option<BucketPlace> {
+    if !url.starts_with("s3://") { return .None }
+    let rest = url[5..url.len()].clone()
+    let slash = rest.find("/") ?? rest.len()
+    let bucket = rest[0..slash].clone()
+    let prefix = if slash < rest.len() { rest[slash + 1..rest.len()].clone() } else { "" }
+    if bucket.len() < 3 || bucket.len() > 63 || prefix.contains("//") || prefix.starts_with("/") { return .None }
+    for c in std.bytes.of_str(bucket) { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.') { return .None } }
+    for c in std.bytes.of_str(prefix) { if !uri_byte_plain(c) && c != '/' { return .None } }
+    if !prefix.is_empty() && !prefix.ends_with("/") { prefix.push("/") }
+    if endpoint.is_empty() {
+        // Amazon's certificates cover no dots before the region
+        let in_path = bucket.contains(".")
+        let base = "s3.${creds.zone}.amazonaws.com"
+        return .Some(BucketPlace { secure: true, host: if in_path { base } else { "$bucket.$base" }, port: 443, bucket, prefix, in_path, creds: creds.clone() })
+    }
+    let secure = endpoint.starts_with("https://")
+    if !secure && !endpoint.starts_with("http://") { return .None }
+    let host = endpoint[(if secure { 8 } else { 7 })..endpoint.len()].clone()
+    if host.ends_with("/") { host = host[0..host.len() - 1].clone() }
+    let port: u16 = if secure { 443 } else { 80 }
+    let at = host.rfind(":") ?? 0
+    if at > 0 {
+        let n = std.num.parse_u64(host[at + 1..host.len()]) ?? 0
+        if n == 0 || n > 65535 { return .None }
+        port = n.to_u16()
+        host = host[0..at].clone()
+    }
+    if host.is_empty() || host.contains("/") { return .None }
+    .Some(BucketPlace { secure, host, port, bucket, prefix, in_path: true, creds: creds.clone() })
+}
+
+pub linear struct S3Client {
+    place: BucketPlace
+    /// -1 while there is no connection.
+    fd: i32
+    session: Option<tls.Session>
+    poller: Option<std.sys.Poller>
+    waits_for: u8
+    /// What came from the network and isn't a whole record yet.
+    sealed: std.bytes.Bytes
+    out: std.bytes.Bytes
+    rx: std.bytes.Bytes
+}
+
+priv struct ReplyHead {
+    status: u16
+    length: Option<u64>
+    chunked: bool
+    close: bool
+    /// Where the body starts.
+    end: u64
+}
+
+pub fn S3Client.new(place: BucketPlace) -> S3Client {
+    S3Client {
+        place: place.clone(), fd: -1, session: .None, poller: .None, waits_for: 0
+        sealed: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), rx: std.bytes.Bytes.new()
+    }
+}
+
+pub fn S3Client.close(move c: S3Client) needs { std.sys.Net, std.sys.Poll } {
+    c.hang_up()
+    let S3Client { session, poller, .. } = move c
+    if move session is .Some(s) { s.abort() }
+    if move poller is .Some(p) { std.sys.Poll.close(mut p) ?? () }
+}
+
+priv fn S3Client.hang_up(mut c: S3Client) needs { std.sys.Net, std.sys.Poll } {
+    if c.fd < 0 { return }
+    if std.mem.take(mut c.session) is .Some(s) { s.abort() }
+    if c.waits_for != 0 { if std.mem.take(mut c.poller) is .Some(p) {
+        std.sys.Poll.deregister(mut p, c.fd) ?? ()
+        c.poller = .Some(p)
+    } }
+    c.waits_for = 0
+    std.sys.Net.close_quiet(std.os.from_raw(c.fd))
+    c.fd = -1
+    c.sealed.clear()
+    c.out.clear()
+    c.rx.clear()
+}
+
+priv fn S3Client.keep_session(mut c: S3Client, move s: tls.Session) {
+    if std.mem.replace(mut c.session, .Some(move s)) is .Some(old) { old.abort() }
+}
+
+priv fn lost(why: str) -> S3Error { .Lost { why: why.clone() } }
+
+/// Waits until the socket can be read, or written if `write`.
+priv fn S3Client.wait(mut c: S3Client, write: bool) needs { std.sys.Poll } fails { S3Error } {
+    let want: u8 = if write { 2 } else { 1 }
+    let ok = try {
+        let p = std.mem.take(mut c.poller) ?? std.sys.Poll.open()?
+        defer { c.poller = .Some(move p) }
+        if want != c.waits_for {
+            let token = std.sys.Token { raw: 1 }
+            let interest = std.sys.Interest.of(if write { .Writable } else { .Readable })
+            if c.waits_for == 0 { std.sys.Poll.register(mut p, c.fd, token, interest)? } else { std.sys.Poll.modify(mut p, c.fd, token, interest)? }
+            c.waits_for = want
+        }
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+        let until = std.perf.now_ns() + IDLE_NS
+        let found = false
+        while !found {
+            let now = std.perf.now_ns()
+            if now >= until { break }
+            found = std.sys.Poll.wait(mut p, mut events, .Some(until - now))? > 0
+        }
+        found
+    } catch { std.sys.IoError { .. } => false }
+    if !ok { fail lost("the store at ${c.place.host} doesn't answer") }
+}
+
+priv fn S3Client.send_raw(mut c: S3Client, data: [u8]) needs { std.sys.Net, std.sys.Poll } fails { S3Error } {
+    let at: u64 = 0
+    while at < data.len() {
+        let fd = std.os.from_raw(c.fd)
+        defer { let _ = std.os.into_raw(move fd) }
+        let end = std.num.min(at + 1048576, data.len())
+        let n: Option<u64> = try { .Some(std.sys.Net.send_vectored2(fd, data[at..end], [])?) } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None
+            std.sys.IoError { kind, .. } => { fail lost("the connection to ${c.place.host} broke: ${kind}") }
+        }
+        if n is .Some(took) { at += took } else { c.wait(true)? }
+    }
+}
+
+/// Reads what is there into `rx`, waiting for the first of it.
+priv fn S3Client.receive(mut c: S3Client, want: u64) needs { std.sys.Net, std.sys.Poll } fails { S3Error } {
+    let before = c.rx.len()
+    while c.rx.len() == before {
+        let fd = std.os.from_raw(c.fd)
+        defer { let _ = std.os.into_raw(move fd) }
+        let secure = c.session is .Some(_)
+        let got: Option<u64> = try {
+            .Some(if secure { std.sys.Net.recv_upto(fd, mut c.sealed, 262144)? } else { std.sys.Net.recv_upto(fd, mut c.rx, std.num.clamp(want, 16384, 4194304))? })
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None
+            std.sys.IoError { kind, .. } => { fail lost("the connection to ${c.place.host} broke: ${kind}") }
+        }
+        let .Some(n) = got else {
+            c.wait(false)?
+            continue
+        }
+        if n == 0 { fail lost("${c.place.host} closed the connection") }
+        if secure { c.open_records()? }
+    }
+}
+
+priv fn S3Client.open_records(mut c: S3Client) needs { std.sys.Net, std.sys.Poll } fails { S3Error } {
+    let .Some(s) = std.mem.take(mut c.session) else { return }
+    let ended = false
+    let failed: Option<str> = .None
+    while true {
+        let turn: Option<tls.Opened> = try { .Some(s.open(mut c.sealed, mut c.rx, mut c.out)?) } catch {
+            err => {
+                failed = .Some("${err}")
+                .None
+            }
+        }
+        match turn {
+            .Some(.Data) | .Some(.Handled) => {}
+            .Some(.NeedMore) => break
+            .Some(.PeerClosed) => {
+                ended = true
+                break
+            }
+            .None => break
+        }
+    }
+    c.keep_session(move s)
+    if failed is .Some(why) { fail lost("TLS with ${c.place.host} failed: $why") }
+    if c.out.len() > 0 {
+        let answer = std.mem.take(mut c.out)
+        c.send_raw(answer.view_of())?
+    }
+    if ended && c.rx.len() == 0 { fail lost("${c.place.host} closed the connection") }
+}
+
+priv fn S3Client.send(mut c: S3Client, data: [u8]) needs { std.sys.Net, std.sys.Poll } fails { S3Error } {
+    if c.session is .None { return c.send_raw(data)? }
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.num.min(at + 262144, data.len())
+        let out = std.mem.take(mut c.out)
+        out.clear()
+        out.reserve(tls.sealed_len(end - at))
+        let .Some(s) = std.mem.take(mut c.session) else { return }
+        let ok = s.seal(data[at..end], mut out).is_ok()
+        c.keep_session(move s)
+        if !ok { fail lost("TLS with ${c.place.host} failed") }
+        c.send_raw(out.view_of())?
+        out.clear()
+        c.out = out
+        at = end
+    }
+}
+
+priv fn S3Client.dial(mut c: S3Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { S3Error } {
+    let host = c.place.host.clone()
+    let raw: Option<i32> = .None
+    let why = "the name doesn't resolve"
+    let addrs: Vec<str> = try { std.sys.Dns.resolve(host)? } catch { _ => [] }
+    for a in addrs {
+        raw = try {
+            let addr = std.sys.SocketAddr.parse_ip(a, c.place.port)?
+            let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: (CONNECT_NS / 1000000000).to_i64(), nsec: 0 }))?
+            errdefer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.set_nonblocking(fd, true)?
+            .Some(std.os.into_raw(move fd))
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                why = "${kind}"
+                .None
+            }
+            std.Malformed => .None
+        }
+        if raw is .Some(_) { break }
+    }
+    let .Some(fd) = raw else { fail lost("can't connect to $host:${c.place.port}: $why") }
+    c.fd = fd
+    if c.place.secure { c.shake_hands()? }
+}
+
+priv fn S3Client.shake_hands(mut c: S3Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { S3Error } {
+    let host = c.place.host.clone()
+    let hs = try {
+        let roots = if c.place.roots.len() > 0 { tls.TrustStore.from_pem(c.place.roots)? } else { tls.TrustStore.system()? }
+        let random = std.sys.Random.bytes(32)?
+        let seed: [u8; 32] = [0; 32]
+        for i in 0..32 { seed[i] = random[i] }
+        let name = tls.ServerName.parse(host)?
+        tls.TlsHandshake.client(tls.ClientConfig { server_name: name, roots, alpn: ["http/1.1"] }, seed, std.sys.Clock.wall())
+    } catch {
+        std.os.Errno { .. } => { fail lost("the system gave no random bytes") }
+        tls.BadServerName => { fail lost("$host is no name for a certificate") }
+        _ => { fail lost("the certificates to trust can't be read") }
+    }
+    loop (h: tls.TlsHandshake = move hs) {
+        let step = try { h.step(mut c.sealed, mut c.out)? } catch { err => { fail lost("TLS with $host failed: ${err}") } }
+        match move step {
+            .Established { session, .. } => {
+                c.keep_session(move session)
+                let last = std.mem.take(mut c.out)
+                return c.send_raw(last.view_of())?
+            }
+            .NeedMore { hs: waiting } => {
+                let flight = std.mem.take(mut c.out)
+                let ok = try {
+                    c.send_raw(flight.view_of())?
+                    c.receive_sealed()?
+                    true
+                } catch { _ => false }
+                if !ok {
+                    let _ = waiting.abort()
+                    fail lost("$host broke off the TLS handshake")
+                }
+                continue(move waiting)
+            }
+        }
+    }
+}
+
+priv fn S3Client.receive_sealed(mut c: S3Client) needs { std.sys.Net, std.sys.Poll } fails { S3Error } {
+    while true {
+        let fd = std.os.from_raw(c.fd)
+        defer { let _ = std.os.into_raw(move fd) }
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut c.sealed, 65536)?) } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None
+            std.sys.IoError { .. } => .Some(0)
+        }
+        if got is .Some(n) {
+            if n == 0 { fail lost("${c.place.host} closed the connection") }
+            return
+        }
+        c.wait(false)?
+    }
+}
+
+/// Reads the status line and the headers at the start of `rx`, if all of them are there.
+priv fn reply_head(rx: [u8]) -> Option<ReplyHead> fails { std.Malformed } {
+    let end: u64 = 0
+    while end + 4 <= rx.len() && !(rx[end] == 13 && rx[end + 1] == 10 && rx[end + 2] == 13 && rx[end + 3] == 10) { end += 1 }
+    if end + 4 > rx.len() {
+        if rx.len() > MAX_HEAD { fail std.Malformed { at: 0 } }
+        return .None
+    }
+    let head: str = std.text.from_utf8_lossy(rx[0..end])
+    let out = ReplyHead { status: 0, length: .None, chunked: false, close: false, end: end + 4 }
+    let first = true
+    for line in head.split("\r\n") {
+        if first {
+            first = false
+            if !line.starts_with("HTTP/1.") || line.len() < 12 { fail std.Malformed { at: 0 } }
+            out.status = (std.num.parse_u64(line[9..12]) ?? fail std.Malformed { at: 9 }).to_u16()
+            out.close = line.starts_with("HTTP/1.0")
+            continue
+        }
+        let colon = line.find(":") ?? continue
+        let name = std.text.ascii_lower_str(line[0..colon].clone())
+        let value = line[colon + 1..line.len()].trim().clone()
+        if name == "content-length" { out.length = .Some(std.num.parse_u64(value) ?? fail std.Malformed { at: 0 }) }
+        if name == "transfer-encoding" { out.chunked = std.text.ascii_lower_str(value).contains("chunked") }
+        if name == "connection" { out.close = out.close || std.text.ascii_lower_str(value).contains("close") }
+    }
+    .Some(out)
+}
+
+/// The content of a chunked body that starts at `at`, and where it ends, if all of it is there.
+priv fn unchunk(rx: [u8], at: u64, mut body: std.bytes.Bytes) -> Option<u64> fails { std.Malformed } {
+    let i = at
+    loop {
+        let eol = i
+        while eol + 1 < rx.len() && !(rx[eol] == 13 && rx[eol + 1] == 10) { eol += 1 }
+        if eol + 1 >= rx.len() { return .None }
+        let size: u64 = 0
+        let digits: u64 = 0
+        for n in i..eol {
+            let .Some(d) = hex_value(rx[n]) else { break }
+            if digits == 8 { fail std.Malformed { at: n } }
+            size = size * 16 + d.to_u64()
+            digits += 1
+        }
+        if digits == 0 { fail std.Malformed { at: i } }
+        i = eol + 2
+        if size == 0 {
+            // trailers end with an empty line
+            while true {
+                let e = i
+                while e + 1 < rx.len() && !(rx[e] == 13 && rx[e + 1] == 10) { e += 1 }
+                if e + 1 >= rx.len() { return .None }
+                let empty = e == i
+                i = e + 2
+                if empty { return .Some(i) }
+            }
+        }
+        if i + size + 2 > rx.len() { return .None }
+        body.push_bytes(rx[i..i + size])
+        i += size + 2
+    }
+}
+
+priv fn iso_stamp(t: std.time.Timestamp) -> str {
+    let s = std.time.format_rfc3339(t)
+    "${s[0..4]}${s[5..7]}${s[8..13]}${s[14..16]}${s[17..19]}Z"
+}
+
+priv fn base64_u32(v: u32) -> str {
+    let set: [u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = std.bytes.Bytes.with_capacity(8)
+    let bits = v.to_u64() << 4
+    for i in 0u64..6u64 { out.push_byte(set[(bits >> (30 - i * 6)) & 63]) }
+    out.push_str("==")
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// One request and its answer. `body` gets the content.
+priv fn S3Client.ask(mut c: S3Client, method: str, key: str, query: str, move headers: Vec<S3Header>, a: [u8], b: [u8], mut body: std.bytes.Bytes) -> u16
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { S3Error }
+{
+    // the port that belongs to the scheme isn't part of the signed host
+    let usual: u16 = if c.place.secure { 443 } else { 80 }
+    let host = if c.place.port == usual { c.place.host.clone() } else { "${c.place.host}:${c.place.port}" }
+    let path = if c.place.in_path { "/${c.place.bucket}" } else { "" }
+    if !key.is_empty() { path.push("/${c.place.prefix}$key") }
+    if path.is_empty() { path = "/" }
+    let empty = a.len() + b.len() == 0
+    let signed = sign_s3_request(c.place.creds, method, std.bytes.of_str(host), path, query, headers, if empty { EMPTY_SHA256 } else { UNSIGNED }, iso_stamp(std.sys.Clock.wall()))
+    let head = std.bytes.Bytes.with_capacity(1024)
+    head.push_str("$method $path")
+    if !query.is_empty() { head.push_str("?$query") }
+    head.push_str(" HTTP/1.1\r\n")
+    for h in signed.headers { head.push_str("${h.name}: ${h.value}\r\n") }
+    head.push_str("authorization: ${signed.authorization}\r\n")
+    if !empty || method == "PUT" { head.push_str("content-length: ${a.len() + b.len()}\r\n") }
+    head.push_str("\r\n")
+    errdefer c.hang_up()
+    let used = c.fd >= 0
+    if !used { c.dial()? }
+    // small bodies go along with the head
+    if a.len() <= 65536 { head.push_bytes(a) }
+    let begun = try {
+        c.send(head.view_of())?
+        if a.len() > 65536 { c.send(a)? }
+        c.send(b)?
+        if c.rx.len() == 0 { c.receive(0)? }
+        true
+    } catch {
+        // the store may refuse a request before it has read all of it
+        err => {
+            if !used { fail err }
+            false
+        }
+    }
+    if !begun {
+        // The store had closed the connection, which was open but idle. Sending again is safe: a write with
+        // a condition that went through the first time is refused now, and whoever asked for it checks that.
+        c.hang_up()
+        c.dial()?
+        c.send(head.view_of())?
+        if a.len() > 65536 { c.send(a)? }
+        c.send(b)?
+    }
+    let reply: Option<ReplyHead> = .None
+    while reply is .None {
+        reply = try { reply_head(c.rx.view_of())? } catch { std.Malformed { .. } => { fail lost("${c.place.host} sent something that isn't HTTP") } }
+        if reply is .Some(r) && r.status == 100 {
+            c.rx.consume(r.end)
+            reply = .None
+            continue
+        }
+        if reply is .None { c.receive(0)? }
+    }
+    let .Some(r) = reply else { return 0 }
+    body.clear()
+    let none = method == "HEAD" || r.status == 204 || r.status == 304
+    if r.chunked && !none {
+        let done = false
+        while !done {
+            body.clear()
+            let end = try { unchunk(c.rx.view_of(), r.end, mut body)? } catch { std.Malformed { .. } => { fail lost("${c.place.host} sent something that isn't HTTP") } }
+            if end is .Some(at) {
+                c.rx.consume(at)
+                done = true
+            } else {
+                if c.rx.len() > MAX_BODY { fail lost("the answer of ${c.place.host} is too long") }
+                c.receive(65536)?
+            }
+        }
+    } else if !none {
+        let .Some(length) = r.length else { fail lost("${c.place.host} didn't say how long its answer is") }
+        if length > MAX_BODY { fail lost("the answer of ${c.place.host} is too long") }
+        body.reserve(length)
+        let have = std.num.min(c.rx.len() - r.end, length)
+        body.push_bytes(c.rx.view_range(r.end, r.end + have))
+        c.rx.consume(r.end + have)
+        while body.len() < length {
+            if c.session is .None {
+                // straight to where it belongs
+                std.mem.swap(mut c.rx, mut body)
+                let got = try { c.receive(length - c.rx.len())?; true } catch { err => {
+                    std.mem.swap(mut c.rx, mut body)
+                    fail err
+                } }
+                std.mem.swap(mut c.rx, mut body)
+                if got && body.len() > length { fail lost("${c.place.host} sent more than it said") }
+                continue
+            }
+            c.receive(length - body.len())?
+            let n = std.num.min(c.rx.len(), length - body.len())
+            body.push_bytes(c.rx.view_range(0, n))
+            c.rx.consume(n)
+        }
+    } else {
+        c.rx.consume(r.end)
+    }
+    if r.close { c.hang_up() }
+    r.status
+}
+
+priv fn xml_field(text: str, name: str) -> str {
+    let open = "<$name>"
+    let from = text.find(open) ?? (return "")
+    let end = text.find_from("</$name>", from) ?? (return "")
+    text[from + open.len()..end].clone()
+}
+
+priv fn refused(status: u16, body: std.bytes.Bytes) -> S3Error {
+    let text = std.text.from_utf8_lossy(body.view_range(0, std.num.min(body.len(), 4096)))
+    .Refused { status, code: xml_field(text, "Code"), message: xml_field(text, "Message") }
+}
+
+/// Stores `a` followed by `b`. With `fresh`, only if there is no object with this key yet.
+pub fn S3Client.put(mut c: S3Client, key: str, a: [u8], b: [u8], fresh: bool) -> PutTurn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { S3Error }
+{
+    let sum = std.hash.crc32c_from(std.hash.crc32c(a), b)
+    let headers: Vec<S3Header> = [S3Header.new("x-amz-checksum-crc32c", base64_u32(sum))]
+    if fresh { headers.push(S3Header.new("if-none-match", "*")) }
+    let body = std.bytes.Bytes.new()
+    let status = c.ask("PUT", key, "", headers, a, b, mut body)?
+    if status == 412 && fresh { return .Exists }
+    if status != 200 { fail refused(status, body) }
+    .Done
+}
+
+/// Reads an object, or `len` bytes of it from `at` if `len` isn't 0. False if there is none with this key.
+pub fn S3Client.get(mut c: S3Client, key: str, at: u64, len: u64, mut body: std.bytes.Bytes) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { S3Error }
+{
+    let headers: Vec<S3Header> = if len > 0 { [S3Header.new("range", "bytes=$at-${at + len - 1}")] } else { [] }
+    let status = c.ask("GET", key, "", headers, [], [], mut body)?
+    if status == 404 {
+        let e = refused(status, body)
+        if e is .Refused { code: "NoSuchBucket", .. } { fail e }
+        return false
+    }
+    if status != 200 && status != 206 { fail refused(status, body) }
+    if len > 0 && status == 200 {
+        // a store may ignore the range
+        body.consume(std.num.min(at, body.len()))
+        body.truncate(std.num.min(len, body.len()))
+    }
+    if len > 0 && body.len() != len { fail lost("the store sent ${body.len()} bytes of $key instead of $len") }
+    true
+}
+
+pub fn S3Client.delete(mut c: S3Client, key: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { S3Error } {
+    let body = std.bytes.Bytes.new()
+    let status = c.ask("DELETE", key, "", [], [], [], mut body)?
+    if status != 204 && status != 200 && status != 404 { fail refused(status, body) }
+}
+
+/// Up to 1,000 objects whose keys start with `start` and come after `after`, in order. Empty at the end.
+pub fn S3Client.list(mut c: S3Client, start: str, after: str) -> Vec<ListedObject>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { S3Error }
+{
+    let query = "list-type=2&prefix=${uri_encode("${c.place.prefix}$start", false)}"
+    if !after.is_empty() { query.push("&start-after=${uri_encode("${c.place.prefix}$after", false)}") }
+    let body = std.bytes.Bytes.new()
+    let status = c.ask("GET", "", query, [], [], [], mut body)?
+    if status != 200 { fail refused(status, body) }
+    read_listing(std.text.from_utf8_lossy(body.view_of()), c.place.prefix.len())
+}
+
+priv fn unsuitable(what: str) -> S3Error { .Refused { status: 200, code: "Unsuitable", message: what.clone() } }
+
+/// Tries what the log depends on: that of two writes to one key with `fresh` only one goes through, and
+/// that a write can be read back and listed at once. The result is how long a small write takes, in
+/// nanoseconds.
+pub fn check_store(mut c: S3Client) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { S3Error }
+{
+    let random: Vec<u8> = try { std.sys.Random.bytes(16)? } catch { std.os.Errno { .. } => { fail lost("the system gave no random bytes") } }
+    let key = "check/${hex(random)}"
+    let _ = c.put(key, b"first", [], true)?
+    let start = std.perf.now_ns()
+    let again = c.put(key, b"second", [], true)?
+    let took = std.perf.now_ns() - start
+    let body = std.bytes.Bytes.new()
+    let found = c.get(key, 0, 0, mut body)?
+    let listed = c.list("check/", "")?
+    let part = std.bytes.Bytes.new()
+    let _ = c.get(key, 1, 3, mut part)?
+    c.delete(key)?
+    if again is .Done { fail unsuitable("it ignores If-None-Match, so two servers could overwrite each other's log") }
+    if !found || !std.bytes.eq(body.view_of(), b"first") || !std.bytes.eq(part.view_of(), b"irs") { fail unsuitable("it doesn't give back what was just written") }
+    if listed.len() < 1000 && !listed.any({ o => o.key == key }) { fail unsuitable("it doesn't list what was just written") }
+    took
+}
+
+priv fn read_listing(text: str, prefix_len: u64) -> Vec<ListedObject> {
+    let out: Vec<ListedObject> = []
+    let at: u64 = 0
+    loop {
+        let from = text.find_from("<Contents>", at) ?? break
+        let end = text.find_from("</Contents>", from) ?? break
+        let one = text[from..end].clone()
+        let key = xml_field(one, "Key")
+        if key.len() > prefix_len { out.push(ListedObject { key: key[prefix_len..key.len()].clone(), size: std.num.parse_u64(xml_field(one, "Size")) ?? 0 }) }
+        at = end
+    }
+    out
+}
+
+test "places are read, and wrong ones refused" {
+    let creds = S3Credentials { access_key: "a", secret_key: "b", zone: "eu-west-1" }
+    let .Some(aws) = bucket_place("s3://my-bucket/some/where", "", creds) else { return assert false }
+    assert aws.secure && aws.host == "my-bucket.s3.eu-west-1.amazonaws.com" && aws.port == 443 && aws.prefix == "some/where/" && !aws.in_path
+    let .Some(dots) = bucket_place("s3://my.bucket", "", creds) else { return assert false }
+    assert dots.in_path && dots.host == "s3.eu-west-1.amazonaws.com" && dots.prefix == ""
+    let .Some(own) = bucket_place("s3://box/", "http://127.0.0.1:9000/", creds) else { return assert false }
+    assert !own.secure && own.host == "127.0.0.1" && own.port == 9000 && own.in_path && own.prefix == ""
+    assert bucket_place("s3://box", "https://s3.example", creds) is .Some(b) && b.port == 443
+    for bad in ["", "box", "s3://", "s3://a", "s3://Box", "s3://box//a", "s3://box/a b"] { assert bucket_place(bad, "http://h", creds) is .None }
+    for bad in ["h:9000", "http://", "http://h:0", "http://h:99999", "http://h/path"] { assert bucket_place("s3://box", bad, creds) is .None }
+}
+
+test "answers are read in one piece or in many" {
+    let head = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 12\r\nConnection: Close\r\n\r\nbody"
+    for n in 0..head.len() - 4 { assert reply_head(head[0..n])? is .None }
+    let .Some(r) = reply_head(head)? else { return assert false }
+    assert r.status == 206 && r.length == .Some(12) && r.close && !r.chunked && r.end == head.len() - 4
+    let chunks = b"5;x=y\r\nhello\r\n7\r\n, world\r\n0\r\nA: b\r\n\r\nrest"
+    let out = std.bytes.Bytes.new()
+    for n in 0..chunks.len() - 4 {
+        out.clear()
+        assert unchunk(chunks[0..n], 0, mut out)? is .None
+    }
+    out.clear()
+    assert unchunk(chunks, 0, mut out)? == .Some(chunks.len() - 4)
+    assert std.bytes.eq(out.view_of(), b"hello, world")
+    for bad in ["x\r\n", "\r\n\r\n", "fffffffff\r\n"] { assert try { let _ = unchunk(std.bytes.of_str(bad), 0, mut out)?; false } catch { std.Malformed { .. } => true } }
+    for bad in ["SMTP ready 220\r\n\r\n", "HTTP/1.1 abc\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n"] {
+        assert try { let _ = reply_head(std.bytes.of_str(bad))?; false } catch { std.Malformed { .. } => true }
+    }
+}
+
+test "listings, errors, checksums and times are in the store's form" {
+    let text = "<ListBucketResult><Contents><Key>p/log/1</Key><Size>7</Size></Contents><Contents><Key>p/log/2</Key><Size>0</Size></Contents></ListBucketResult>"
+    assert read_listing(text, 2) == [ListedObject { key: "log/1", size: 7 }, ListedObject { key: "log/2", size: 0 }]
+    let body = std.bytes.Bytes.new()
+    body.push_str("<Error><Code>SlowDown</Code><Message>wait</Message></Error>")
+    let e = refused(503, body)
+    assert e is .Refused { code: "SlowDown", .. } && e.passes() && !refused(403, body).passes()
+    // the check value of CRC-32C, 0xe3069283
+    assert base64_u32(std.hash.crc32c(b"123456789")) == "4waSgw=="
+    assert iso_stamp(std.time.parse_rfc3339("2026-12-30T09:08:07.5Z")?) == "20261230T090807Z"
+}

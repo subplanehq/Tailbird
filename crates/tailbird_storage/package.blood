@@ -1,5 +1,8 @@
 Package {
     name: "tailbird_storage"
     version: "0.1.0"
-    deps: [Dep { name: "tailbird_types", source: .Path { path: "../tailbird_types" } }]
+    deps: [
+        Dep { name: "tailbird_types", source: .Path { path: "../tailbird_types" } }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
 }
