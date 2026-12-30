@@ -1,0 +1,353 @@
+namespace tailbird_server
+
+// Keeps the bucket small. In every round this thread
+//
+//   1. forgets messages that are older than their topic keeps them,
+//   2. copies what is left in many small or mostly forgotten segments into one large segment,
+//   3. drops segments that nobody needs any more, and
+//   4. deletes objects that the state doesn't mention.
+//
+// 1 to 3 are entries in the log like any other change. An object goes away only if it was unused for
+// many rounds: a server that is just starting may still read it.
+
+/// Segments below this size are worth copying together.
+const SMALL_SEGMENT: u64 = 4194304
+/// How much goes into one new segment, and how much is read for it at most.
+const MERGE_BYTES: u64 = 33554432
+const MERGE_READ: u64 = 67108864
+/// It isn't worth it for fewer segments than this, unless they are large.
+const MERGE_COUNT: u64 = 64
+/// How many rounds an object stays after its last use.
+pub const GRACE_ROUNDS: u64 = 10
+/// Segments made by copying have numbers from here on. The others count up from 0.
+const MERGED: u32 = 1073741824
+
+/// What a janitor remembers from round to round.
+priv struct Janitor {
+    author: LogAuthor
+    every_ns: u64
+    /// The segments that nothing was in when it last looked.
+    empty: Map<u32, bool>
+    /// The objects that nothing needs, and since which round.
+    unused: Map<str, u64>
+    round: u64
+    copies: u64
+}
+
+fn run_janitor(
+    move shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    move board: std.sync.Shared<std.sync.Mutex<SaveBoard>>,
+    place: tailbird_storage.BucketPlace,
+    author: LogAuthor,
+    every_ns: u64,
+    wakers: Vec<std.sys.Waker>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    defer std.sync.Shared.release_mutex(move shared)
+    defer std.sync.Shared.release_mutex(move board)
+    let c = tailbird_storage.S3Client.new(place)
+    defer c.close()
+    let j = Janitor { author: author.clone(), every_ns: every_ns, empty: Map.new(), unused: Map.new(), round: 0, copies: 0 }
+    let told = false
+    while true {
+        let slept = try { std.tasks.sleep(std.time.millis((every_ns / 1000000).to_i64()))?; true } catch { std.tasks.Cancelled { .. } => false }
+        if !slept { return }
+        j.round += 1
+        let now_ms = std.time.wall_ns() / 1000000
+        let changed = std.sync.Shared.with_mutex(shared, {
+            mut st => {
+                let before = st.log.queued
+                st.forget_old(now_ms)
+                st.drop_empty(mut j.empty)
+                st.log.queued != before
+            }
+        })
+        if changed { save_soon(board, wakers) }
+        try {
+            while true {
+                let plan = std.sync.Shared.with_mutex(shared, { mut st => st.plan_merge() })
+                if plan.pieces.len() == 0 { break }
+                let body = collect(mut c, plan)?
+                j.copies += 1
+                let key = "data/${tailbird_storage.hex(author.nonce)}-m${padded(j.copies)}"
+                let _ = c.put(key, body, [], false)?
+                std.sync.Shared.with_mutex(shared, { mut st => st.merge(key, plan.pieces) })
+                save_soon(board, wakers)
+            }
+            if !j.sweep(mut c, shared)? {
+                std.sys.Stdio.eprintln("tailbird stopped: another server took over the bucket")
+                std.sys.Process.exit(1)
+            }
+            told = false
+        } catch {
+            e => {
+                // nothing is lost by trying again in the next round
+                if !told { std.sys.Stdio.eprintln("cleaning up the bucket has to wait: ${e}") }
+                told = true
+            }
+        }
+    }
+}
+
+/// Has what is queued written, though no client waits for it.
+priv fn save_soon(board: std.sync.Shared<std.sync.Mutex<SaveBoard>>, wakers: Vec<std.sys.Waker>) {
+    std.sync.Shared.with_mutex(board, { mut b => b.waiting += 1 })
+    wakers[wakers.len() - 1].wake()
+}
+
+/// Changes the state as the log will say.
+priv fn ServerState.apply_and_persist(mut state: ServerState, payload: Vec<u8>) {
+    let _ = try { replay_journal_payload(mut state, payload, 0)? } catch { tailbird_proto.ProtoError { .. } => false }
+    journal_persist(mut state, payload)
+}
+
+fn ServerState.forget_old(mut state: ServerState, now_ms: i64) {
+    for e in state.broker.expired(now_ms) { state.apply_and_persist(journal_delete_records_payload(e.0, e.1, e.2)) }
+}
+
+/// Whether what is in this segment is safely in the bucket.
+priv fn MessageLog.is_saved(log: MessageLog, segment: u32) -> bool { segment >= MERGED || segment < log.saved_segment }
+
+/// Drops the segments that were empty in the last round and still are. In between, the answers that were
+/// being read from them have gone out.
+fn ServerState.drop_empty(mut state: ServerState, mut empty: Map<u32, bool>) {
+    let used = state.broker.segment_use()
+    let now: Map<u32, bool> = Map.new()
+    let gone: Vec<u32> = []
+    for id in state.log.segments.keys_view() {
+        if used.contains(id) || !state.log.is_saved(id) { continue }
+        if empty.contains(id) { gone.push(id) } else { now.insert(id, true) }
+    }
+    empty = now
+    if gone.len() == 0 { return }
+    let ids = std.bytes.Bytes.new()
+    tailbird_broker.put_u64(mut ids, gone.len())
+    for id in gone { tailbird_broker.put_u64(mut ids, id.to_u64()) }
+    let w = journal_header(26, 16 + ids.len())
+    w.write_bytes(ids.view_of())
+    state.apply_and_persist(w.into_vec())
+}
+
+fn MessageLog.drop_segments(mut log: MessageLog, ids: Vec<u8>) fails { std.Malformed } {
+    let r = tailbird_broker.StateReader.new(ids.clone())
+    for _ in 0..r.count()? { let _ = log.segments.remove(r.u64()?.to_u32()) }
+}
+
+/// What goes into a new segment, in this order, and the homes of the segments it comes from.
+pub struct MergePlan {
+    pieces: Vec<tailbird_types.BatchPlace>
+    from: Map<u32, SegmentHome>
+}
+
+/// Picks segments to copy together, or none if it isn't worth it.
+fn ServerState.plan_merge(state: ServerState) -> MergePlan {
+    let none = MergePlan { pieces: [], from: Map.new() }
+    let used = state.broker.segment_use()
+    let ids: Vec<u32> = []
+    let homes = state.log.segments.values_view()
+    let n: u64 = 0
+    for id in state.log.segments.keys_view() {
+        let len = homes[n].len
+        n += 1
+        let live = used.get_cloned(id) ?? 0
+        if live > 0 && state.log.is_saved(id) && (len < SMALL_SEGMENT || live * 2 < len) { ids.push(id) }
+    }
+    ids.sort()
+    let files: Map<u32, bool> = Map.new()
+    let live: u64 = 0
+    let len: u64 = 0
+    for id in ids {
+        if live >= MERGE_BYTES || len >= MERGE_READ { break }
+        files.insert(id, true)
+        live += used.get_cloned(id) ?? 0
+        if state.log.segments.get_cloned(id) is .Some(h) { len += h.len }
+    }
+    if files.len() < 2 && live * 2 >= len { return none }
+    if files.len() < MERGE_COUNT && live < MERGE_BYTES / 2 && len - std.num.min(live, len) < MERGE_BYTES / 2 { return none }
+    let from: Map<u32, SegmentHome> = Map.new()
+    for id in files.keys_view() { if state.log.segments.get_cloned(id) is .Some(h) { from.insert(id, h) } }
+    MergePlan { pieces: state.broker.places_in(files), from: from }
+}
+
+/// The bytes of all pieces of a plan, one after the other.
+priv fn collect(mut c: tailbird_storage.S3Client, plan: MergePlan) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { tailbird_storage.S3Error }
+{
+    // of each segment, what is between its first and its last piece
+    let spans: Map<u32, (u64, u64)> = Map.new()
+    let total: u64 = 0
+    for p in plan.pieces {
+        let s = spans.get_cloned(p.file) ?? (p.at, p.at + p.len)
+        spans.insert(p.file, (std.num.min(s.0, p.at), std.num.max(s.1, p.at + p.len)))
+        total += p.len
+    }
+    let bodies: Map<u32, Vec<u8>> = Map.new()
+    for file in spans.keys_view() {
+        let .Some(s) = spans.get_cloned(file) else { continue }
+        let .Some(home) = plan.from.get_cloned(file) else { continue }
+        let body = std.bytes.Bytes.new()
+        if !c.get(home.key, home.at + s.0, s.1 - s.0, mut body)? {
+            fail tailbird_storage.S3Error.Lost { why: "${home.key} is gone though messages are in it" }
+        }
+        bodies.insert(file, std.bytes.Bytes.into_vec(move body))
+    }
+    let out: Vec<u8> = Vec.with_capacity(total)
+    for p in plan.pieces {
+        let first = (spans.get_cloned(p.file) ?? (0u64, 0u64)).0
+        if bodies.get_view(p.file) is .Some(body) { out.push_bytes(body[p.at - first..p.at - first + p.len]) }
+    }
+    out
+}
+
+/// Moves these pieces to a new segment, which is all of object `key`.
+fn ServerState.merge(mut state: ServerState, key: str, pieces: Vec<tailbird_types.BatchPlace>) {
+    let list = std.bytes.Bytes.new()
+    tailbird_broker.put_u64(mut list, pieces.len())
+    let len: u64 = 0
+    for p in pieces {
+        tailbird_broker.put_u64(mut list, p.file.to_u64())
+        tailbird_broker.put_u64(mut list, p.at)
+        tailbird_broker.put_u64(mut list, p.len)
+        len += p.len
+    }
+    let w = journal_header(25, 64 + key.len() + list.len())
+    w.write_u32(state.log.merged)
+    w.write_string(key)
+    w.write_u64(len)
+    w.write_bytes(list.view_of())
+    state.apply_and_persist(w.into_vec())
+}
+
+fn ServerState.apply_merge(mut state: ServerState, number: u32, key: str, len: u64, list: Vec<u8>) fails { std.Malformed } {
+    let r = tailbird_broker.StateReader.new(list.clone())
+    let pieces: Vec<tailbird_types.BatchPlace> = []
+    for _ in 0..r.count()? { pieces.push(tailbird_types.BatchPlace { file: r.u64()?.to_u32(), at: r.u64()?, len: r.u64()? }) }
+    state.log.merged = number + 1
+    state.log.segments.insert(MERGED + number, SegmentHome { key: key.clone(), at: 0, len: len })
+    state.broker.move_batches(pieces, MERGED + number)
+}
+
+/// Deletes what nothing has needed for long. False if another server has taken over: then this one
+/// doesn't know what is needed.
+priv fn Janitor.sweep(mut j: Janitor, mut c: tailbird_storage.S3Client, shared: std.sync.Shared<std.sync.Mutex<ServerState>>) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { tailbird_storage.S3Error }
+{
+    // the log up to the older of two snapshots serves nobody who starts from now on
+    let snapshots: Vec<u64> = []
+    for o in c.list("snapshots/", "")? { if snapshot_number(o.key) is .Some(n) { snapshots.push(n) } }
+    let done: u64 = if snapshots.len() < 2 { 0 } else { snapshots[snapshots.len() - 2] }
+    let found = c.list_all("data/", "")?
+    if done > 0 { found.append_move(c.list_all("log/", log_key(done + 1))?) }
+    // whatever another server writes from here on isn't in `found`
+    let from = std.sync.Shared.with_mutex(shared, { mut st => st.log.saved_number + 1 })
+    if !log_is_ours(mut c, from, j.author)? { return false }
+    let needed: Map<str, bool> = Map.new()
+    std.sync.Shared.with_mutex(shared, { mut st => { for h in st.log.segments.values_view() { needed.insert(h.key.clone(), true) } } })
+    let unused: Map<str, u64> = Map.new()
+    for key in found {
+        if needed.contains(key) { continue }
+        let since = j.unused.get_cloned(key) ?? j.round
+        if j.round - since >= GRACE_ROUNDS { c.delete(key)? } else { unused.insert(key.clone(), since) }
+    }
+    j.unused = unused
+    true
+}
+
+/// All keys that start with `start`, and come before `end` unless that is empty.
+priv fn tailbird_storage.S3Client.list_all(mut c: tailbird_storage.S3Client, start: str, end: str) -> Vec<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { tailbird_storage.S3Error }
+{
+    let out: Vec<str> = []
+    let after = ""
+    while true {
+        let some = c.list(start, after)?
+        if some.len() == 0 { return out }
+        for o in some {
+            if !end.is_empty() && o.key >= end { return out }
+            out.push(o.key.clone())
+        }
+        after = some[some.len() - 1].key.clone()
+    }
+    out
+}
+
+/// Whether the log ends with what `author` wrote. It has written everything before object `from`, and
+/// may be writing more.
+fn log_is_ours(mut c: tailbird_storage.S3Client, from: u64, author: LogAuthor) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { tailbird_storage.S3Error }
+{
+    let n = from
+    let body = std.bytes.Bytes.new()
+    while c.get(log_key(n), 0, 0, mut body)? {
+        if !(decode_log_object(n, body.view_of()) is .Some(o) && o.author == author) { return false }
+        n += 1
+    }
+    log_ends_at(mut c, n)?
+}
+
+/// Whether log object `n`, which isn't there, was never there. Another server may have gone far beyond it
+/// and deleted it, but not without a snapshot.
+fn log_ends_at(mut c: tailbird_storage.S3Client, n: u64) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { tailbird_storage.S3Error }
+{
+    for o in c.list("snapshots/", "")? { if snapshot_number(o.key) is .Some(s) && s >= n { return false } }
+    true
+}
+
+priv fn t_flight(mut st: ServerState, number: u64) -> Option<LogObject> {
+    let .Some(f) = st.log.take_flight(number, t_log_author()) else { return .None }
+    st.log.saved_segment = st.log.segment
+    decode_log_object(number, f.object)
+}
+
+test "small segments are copied together, and then dropped" {
+    let a = t_bucket_state()
+    let b = t_bucket_state()
+    for n in 1u64..MERGE_COUNT + 1 {
+        assert a.plan_merge().pieces.len() == 0
+        for topic in ["x", "y"] { let _ = t_fill(mut a, topic, 100, 1, n.to_u8()) }
+        let .Some(o) = t_flight(mut a, n) else { return assert false }
+        assert b.apply_log_object(o)
+    }
+    let plan = a.plan_merge()
+    assert plan.pieces.len() == MERGE_COUNT * 2 && plan.from.len() == MERGE_COUNT
+    a.merge("data/new", plan.pieces)
+    assert a.plan_merge().pieces.len() == 0
+    let empty: Map<u32, bool> = Map.new()
+    a.drop_empty(mut empty)
+    assert empty.len() == MERGE_COUNT && a.log.segments.len() == MERGE_COUNT + 1
+    a.drop_empty(mut empty)
+    assert a.log.segments.len() == 1 && empty.len() == 0
+    let .Some(y) = a.broker.topics.get_view_str("y") else { return assert false }
+    assert y.partitions[0].batches[1].place.file == MERGED && y.partitions[0].batches[1].place.at == (MERGE_COUNT + 1) * 100
+    // whoever reads the log, or a snapshot, sees the same
+    let .Some(o) = t_flight(mut a, MERGE_COUNT + 1) else { return assert false }
+    assert b.apply_log_object(o)
+    let data = a.snapshot(9, 9)
+    assert b.snapshot(9, 9) == data
+    let c = ServerState.new(tailbird_types.ClusterConfig {})
+    c.log = MessageLog.in_bucket()
+    assert c.load_snapshot(9, data) is .Some(_) && c.log.merged == 1 && c.snapshot(9, 9) == data
+}
+
+test "messages that are not saved yet stay where they are" {
+    let a = t_bucket_state()
+    for n in 1u64..MERGE_COUNT + 10 {
+        let _ = t_fill(mut a, "x", 100, 1, 1)
+        assert a.log.take_flight(n, t_log_author()) is .Some(_)
+    }
+    let empty: Map<u32, bool> = Map.new()
+    let _ = a.broker.delete_topic("x")
+    for _ in 0..3 { a.drop_empty(mut empty) }
+    assert a.plan_merge().pieces.len() == 0 && a.log.segments.len() == MERGE_COUNT + 9
+}
+
+test "a large segment is copied once most of it is forgotten" {
+    let a = t_bucket_state()
+    for n in 0i64..40 { assert t_fill(mut a, "x", 1000000, 1, 1) == n }
+    let _ = t_flight(mut a, 1)
+    assert a.plan_merge().pieces.len() == 0
+    let _ = a.broker.delete_records("x", 0, 3)
+    assert a.plan_merge().pieces.len() == 0
+    let _ = a.broker.delete_records("x", 0, 39)
+    assert a.plan_merge().pieces.len() == 1
+}

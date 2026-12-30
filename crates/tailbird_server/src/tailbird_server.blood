@@ -112,7 +112,7 @@ priv fn journal_read_topic_config(mut r: tailbird_proto.WireReader) -> tailbird_
     }
 }
 
-priv fn journal_header(tag: u8, cap: u64) -> tailbird_proto.WireWriter {
+fn journal_header(tag: u8, cap: u64) -> tailbird_proto.WireWriter {
     let w = tailbird_proto.WireWriter.with_capacity(cap)
     w.write_raw(JOURNAL_MAGIC)
     w.write_u8(tag)
@@ -423,7 +423,7 @@ priv fn journal_refresh_produced_topic(mut state: ServerState, topic: str) {
 }
 
 @inline(never)
-priv fn replay_journal_payload(mut state: ServerState, payload: [u8], at: u64) -> bool fails { tailbird_proto.ProtoError } {
+fn replay_journal_payload(mut state: ServerState, payload: [u8], at: u64) -> bool fails { tailbird_proto.ProtoError } {
     let r = tailbird_proto.WireReader.new(payload)
     let magic = r.read_raw_vec(4)?
     if !std.bytes.eq(magic, JOURNAL_MAGIC) {
@@ -664,6 +664,20 @@ priv fn replay_journal_payload(mut state: ServerState, payload: [u8], at: u64) -
             let _ = state.broker.txn_offset_commit(tid, pid, epoch, group_id, topic, partition, r.read_i64()?)
         } else {
             let _ = state.broker.end_txn(tid, pid, epoch, r.read_bool()?)
+        }
+    } else if tag == 25 || tag == 26 {
+        try {
+            if tag == 25 {
+                let number = r.read_u32()?
+                let key = r.read_string()?
+                let len = r.read_u64()?
+                state.apply_merge(number, key, len, r.read_bytes()?)?
+            } else {
+                state.log.drop_segments(r.read_bytes()?)?
+            }
+        } catch {
+            std.Malformed { .. } => { return false }
+            e => { fail e }
         }
     }
     true

@@ -879,6 +879,7 @@ def encode_create_topics_request(
     topics: Sequence[Tuple[str, int, int]],
     timeout_ms: int = 5000,
     validate_only: bool = False,
+    settings: Optional[Dict[str, str]] = None,
 ) -> bytes:
     writer = Writer().compact_array_len(len(topics))
     for name, num_partitions, rf in topics:
@@ -887,9 +888,11 @@ def encode_create_topics_request(
             .i32(num_partitions)
             .i16(rf)
             .compact_array_len(0)
-            .compact_array_len(0)
-            .tags()
+            .compact_array_len(len(settings or {}))
         )
+        for key, value in (settings or {}).items():
+            writer.compact_string(key).compact_string(value).tags()
+        writer.tags()
     return writer.i32(timeout_ms).boolean(validate_only).tags().to_bytes()
 
 

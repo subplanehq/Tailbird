@@ -65,3 +65,33 @@ pub fn bench_broker_share_fetch_ack(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
+/// A million batches in a thousand partitions. The state is locked while it is saved.
+priv fn bench_large_state() -> BrokerEngine {
+    let e = BrokerEngine.new()
+    let _ = e.create_topic(tailbird_types.TopicConfig { name: "bench-save", partitions: 1000 })
+    for i in 0u64..1000000 {
+        e.next_place = tailbird_types.BatchPlace { file: (i / 5000).to_u32(), at: (i % 5000) * 800, len: 800 }
+        let _ = e.produce("bench-save", (i % 1000).to_i32(), [], 10, -1, -1, -1, i.to_i64(), i.to_i64(), false)
+    }
+    e.next_place = tailbird_types.BatchPlace {}
+    e
+}
+
+pub fn bench_broker_save_state(mut b: std.perf.Bencher) -> u64 {
+    let e = bench_large_state()
+    let acc: u64 = 0
+    while b.step() {
+        let out = std.bytes.Bytes.new()
+        e.save_state(mut out)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+pub fn bench_broker_unconfirmed(mut b: std.perf.Bencher) -> u64 {
+    let e = bench_large_state()
+    e.confirm(e.unconfirmed())
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(e.unconfirmed().len()) }
+    acc
+}

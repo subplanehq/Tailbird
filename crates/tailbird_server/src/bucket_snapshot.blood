@@ -30,6 +30,7 @@ fn ServerState.snapshot(state: ServerState, number: u64, term: u64) -> Vec<u8> {
     tailbird_broker.put_u64(mut out, number)
     tailbird_broker.put_u64(mut out, term)
     tailbird_broker.put_u64(mut out, state.log.segment.to_u64())
+    tailbird_broker.put_u64(mut out, state.log.merged.to_u64())
     tailbird_broker.put_u64(mut out, state.log.segments.len())
     let homes = state.log.segments.values_view()
     let n: u64 = 0
@@ -60,6 +61,7 @@ fn ServerState.load_snapshot(mut state: ServerState, number: u64, data: [u8]) ->
         if r.u64()? != number { return .None }
         let term = r.u64()?
         state.log.segment = r.u64()?.to_u32()
+        state.log.merged = r.u64()?.to_u32()
         for _ in 0..r.count()? {
             let id = r.u64()?.to_u32()
             let inline = r.u64()?

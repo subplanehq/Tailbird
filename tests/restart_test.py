@@ -35,10 +35,19 @@ class Server:
     def ask(self, key, version, body, parse):
         return parse(self.client.request(key, version, body))
 
-    def create(self, topic):
-        (result,) = self.ask(API_CREATE_TOPICS, 5, encode_create_topics_request([(topic, 1, 1)]), parse_create_topics_response)[1]
+    def create(self, topic, **settings):
+        (result,) = self.ask(API_CREATE_TOPICS, 5, encode_create_topics_request([(topic, 1, 1)], settings=settings), parse_create_topics_response)[1]
         assert result["error_code"] == 0, result
         return result
+
+    def delete(self, topic):
+        (result,) = self.ask(API_DELETE_TOPICS, 5, encode_delete_topics_request([topic]), parse_delete_topics_response)["responses"]
+        assert result["error_code"] == 0, result
+
+    def first_offset(self, topic):
+        (part,) = self.ask(API_LIST_OFFSETS, 5, encode_list_offsets_request(topic, 0, -2), parse_list_offsets_response)[1]
+        assert part["error_code"] == 0, part
+        return part["offset"]
 
     def send(self, topic, value, **batch):
         body = encode_produce_request(topic, 0, build_record_batch([(None, value)], **batch))
@@ -46,11 +55,11 @@ class Server:
         assert part["error_code"] == 0, part
         return part["base_offset"]
 
-    def read(self, topic, limit=1 << 30):
-        """Every (offset, value) until `limit`, and the producers of cancelled transactions."""
+    def read(self, topic, limit=1 << 30, start=0):
+        """Every (offset, value) from `start` on until `limit`, and the producers of cancelled transactions."""
         out, cancelled = [], set()
         while True:
-            body = encode_fetch_request(topic, 0, out[-1][0] + 1 if out else 0, max_wait_ms=0, max_bytes=8 << 20, partition_max_bytes=8 << 20)
+            body = encode_fetch_request(topic, 0, out[-1][0] + 1 if out else start, max_wait_ms=0, max_bytes=8 << 20, partition_max_bytes=8 << 20)
             body = body[:17] + b"\1" + body[18:]  # read only what was committed
             (part,) = self.ask(API_FETCH, 12, body, parse_fetch_response)["responses"][0]["partitions"]
             assert part["error_code"] == 0, part

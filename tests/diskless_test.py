@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """diskless_test.py KAFKA_PORT HTTP_PORT FOLDER [SERVER]: servers that keep everything in a bucket, with a store that fails on purpose."""
-import os
+import os, signal
 from bucket import Bucket
 from restart_test import *
 
@@ -214,6 +214,94 @@ def a_long_log_is_not_read_twice():
     refused(store, "snapshots/")
 
 
+def the_bucket_stays_small():
+    store = Bucket()
+    s = start(store, "clean", "--cleanup-ms", "50", flush=0)
+    s.create("a")
+    s.create("b")
+    sent = {"a": [], "b": []}
+    for i in range(1300):
+        name = "ab"[i % 2]
+        sent[name].append(b"%d " % i * 50)
+        s.send(name, sent[name][-1])
+    # what is left of the log is what came after the older snapshot, and a few segments
+    wait_for(lambda: len(store.keys("here/log/")) < 900 and not store.keys("here/log/")[0].endswith("0001"), "the log wasn't cleaned up")
+    wait_for(lambda: len(store.keys("here/data/")) >= 1, "nothing was put together")
+    read = lambda s: {name: [v for _, v in s.read(name)[0]] for name in sent}
+    assert read(s) == sent
+    s.stop()
+    s = start(store, "clean2", "--cleanup-ms", "50", flush=0)
+    assert read(s) == sent, "putting objects together lost messages"
+    # nothing of a deleted topic stays, but the other one does
+    s.create("large")
+    for _ in range(5):
+        s.send("large", os.urandom(900_000))
+    size = lambda: sum(len(store.objects[k]) for k in store.keys("here/data/"))
+    assert size() > 4_500_000
+    s.delete("large")
+    wait_for(lambda: size() < 1_000_000, "a deleted topic still takes space")
+    assert read(s) == sent
+    s.stop()
+
+
+def old_messages_expire():
+    store = Bucket()
+    s = start(store, "expire", "--cleanup-ms", "50")
+    s.create("t", **{"retention.ms": "1500"})
+    s.create("forever")
+    for name in ("t", "forever"):
+        s.send(name, b"old")
+        s.send(name, b"old too")
+    time.sleep(1.6)
+    s.send("t", b"new")
+    wait_for(lambda: s.first_offset("t") == 2, "old messages stay for ever")
+    assert s.read("t", start=2)[0] == [(2, b"new")] and s.first_offset("forever") == 0
+    s.stop()
+    s = start(store, "expire2")
+    assert s.first_offset("t") == 2 and [v for _, v in s.read("forever")[0]] == [b"old", b"old too"]
+    s.stop()
+
+
+def a_server_that_slept_through_everything_confirms_nothing():
+    """Its next log object was written by another server, and deleted again."""
+    store = Bucket()
+    s = start(store, "sleeper", "--cleanup-ms", "50", flush=0)
+    s.create("t")
+    s.send("t", b"one")
+    last = store.keys("here/log/")[-1]
+    s.process.send_signal(signal.SIGSTOP)
+    ports = free_ports(2)
+    log = (folder / "awake.log").open("w")
+    new = subprocess.Popen([binary, "start", "--port", str(ports[0]), "--http-port", str(ports[1]), "--bucket", "s3://box/here", "--s3-endpoint", store.url,
+                            "--flush-ms", "0", "--cleanup-ms", "50"], stdout=log, stderr=log)
+    started.append(new)
+    wait_for(lambda: store.keys("here/log/")[-1] > last, "the new server didn't take over")
+    c = KafkaClient("127.0.0.1", ports[0], 20)
+    wait_for(lambda: connects(c), "the new server doesn't answer")
+    for i in range(1200):
+        c.request(API_PRODUCE, 9, encode_produce_request("t", 0, build_record_batch([(None, b"%d" % i)])))
+    wait_for(lambda: store.keys("here/log/")[0] > last[:-1] + chr(ord(last[-1]) + 1), "the log wasn't cleaned up")
+    s.process.send_signal(signal.SIGCONT)
+    try:
+        s.send("t", b"two")
+        raise AssertionError("the old server confirmed a message that the new one doesn't know")
+    except (KafkaTransportError, OSError):
+        pass
+    assert s.process.wait(10) == 1 and "another server took over" in s.log.read_text()
+    c.request(API_PRODUCE, 9, encode_produce_request("t", 0, build_record_batch([(None, b"still here")])))
+    c.close()
+    new.kill()
+    new.wait()
+
+
+def connects(client):
+    try:
+        client.connect()
+        return True
+    except (KafkaTransportError, OSError):
+        return False
+
+
 def refused(store, why):
     before = dict(store.objects)
     s = Server("refused", "--bucket", "s3://box/here", "--s3-endpoint", store.url)
@@ -242,7 +330,8 @@ if __name__ == "__main__":
     failed = run_tests(a_new_server_finds_everything_in_the_bucket, a_lost_answer_neither_loses_nor_repeats, nothing_is_confirmed_while_the_bucket_is_down,
                        readers_never_wait_and_see_only_what_is_confirmed,
                        an_old_server_cannot_go_on, a_server_without_its_port_leaves_the_bucket_alone, damage_in_the_bucket_is_refused,
-                       a_long_log_is_not_read_twice)
+                       a_long_log_is_not_read_twice, the_bucket_stays_small, old_messages_expire,
+                       a_server_that_slept_through_everything_confirms_nothing)
     for process in started:
         if process.poll() is None:
             process.kill()

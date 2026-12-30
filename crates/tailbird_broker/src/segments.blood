@@ -1,0 +1,149 @@
+namespace tailbird_broker
+
+// What cleaning up a bucket needs to know about the messages in it. A place there names a segment, which
+// is what one server saved at once, and an offset in it.
+
+/// Up to which offset each partition can forget its messages, because they are older than its topic
+/// keeps them. Messages of a transaction that is still open stay, and so does the last batch.
+pub fn BrokerEngine.expired(e: BrokerEngine, now_ms: i64) -> Vec<(str, i32, i64)> {
+    let out: Vec<(str, i32, i64)> = []
+    for ts in e.topics.values_view() {
+        if ts.config.retention_ms < 0 || ts.config.cleanup_policy is .Compact { continue }
+        let cutoff = now_ms.saturating_sub(ts.config.retention_ms)
+        for i in 0..ts.partitions.len() {
+            let p = ts.partitions[i]
+            let lso = partition_lso(p)
+            let n: u64 = 0
+            while n + 1 < p.batches.len() && p.batches[n].max_timestamp < cutoff && p.batches[n + 1].base_offset <= lso { n += 1 }
+            if n > 0 { out.push((ts.config.name.clone(), i.to_i32(), p.batches[n].base_offset)) }
+        }
+    }
+    out
+}
+
+/// How many bytes of each segment are still in use.
+pub fn BrokerEngine.segment_use(e: BrokerEngine) -> Map<u32, u64> {
+    let out: Map<u32, u64> = Map.new()
+    // batches next to each other are often in the same segment
+    let last: u32 = 0
+    let sum: u64 = 0
+    for ts in e.topics.values_view() {
+        for p in ts.partitions {
+            for b in p.batches {
+                if b.place.len == 0 { continue }
+                if b.place.file != last {
+                    add_use(mut out, last, sum)
+                    last = b.place.file
+                    sum = 0
+                }
+                sum += b.place.len
+            }
+        }
+    }
+    // a share group may still hand out messages that the partition has forgotten
+    for sg in e.share_groups.values_view() {
+        for entry in sg.partitions {
+            for b in entry.state.payloads { add_use(mut out, b.place.file, b.place.len) }
+        }
+    }
+    add_use(mut out, last, sum)
+    out
+}
+
+priv fn add_use(mut out: Map<u32, u64>, file: u32, len: u64) {
+    if len > 0 { out.insert(file, (out.get_cloned(file) ?? 0) + len) }
+}
+
+/// The places of everything in these segments, partition by partition, so that who reads one later
+/// finds its messages next to each other.
+pub fn BrokerEngine.places_in(e: BrokerEngine, files: Map<u32, bool>) -> Vec<tailbird_types.BatchPlace> {
+    let out: Vec<tailbird_types.BatchPlace> = []
+    for ts in e.topics.values_view() {
+        for p in ts.partitions {
+            for b in p.batches { if b.place.len > 0 && files.contains(b.place.file) { out.push(b.place) } }
+        }
+    }
+    out
+}
+
+/// Notes that what was at these places is now in segment `file`, one after the other.
+pub fn BrokerEngine.move_batches(mut e: BrokerEngine, from: Vec<tailbird_types.BatchPlace>, file: u32) {
+    let files: Map<u32, bool> = Map.new()
+    let moved: Map<u64, u64> = Map.new()
+    let at: u64 = 0
+    for p in from {
+        if !files.contains(p.file) { files.insert(p.file, true) }
+        moved.insert(place_key(p), at)
+        at += p.len
+    }
+    let topics = e.topics.values_view_mut()
+    for t in 0..topics.len() {
+        for i in 0..topics[t].partitions.len() {
+            for n in 0..topics[t].partitions[i].batches.len() {
+                let place = topics[t].partitions[i].batches[n].place
+                if place.len > 0 && files.contains(place.file) && moved.get_cloned(place_key(place)) is .Some(to) {
+                    topics[t].partitions[i].batches[n].place.file = file
+                    topics[t].partitions[i].batches[n].place.at = to
+                }
+            }
+        }
+    }
+    let groups = e.share_groups.values_view_mut()
+    for g in 0..groups.len() {
+        for i in 0..groups[g].partitions.len() {
+            for n in 0..groups[g].partitions[i].state.payloads.len() {
+                let place = groups[g].partitions[i].state.payloads[n].place
+                if place.len > 0 && moved.get_cloned(place_key(place)) is .Some(to) {
+                    groups[g].partitions[i].state.payloads[n].place.file = file
+                    groups[g].partitions[i].state.payloads[n].place.at = to
+                }
+            }
+        }
+    }
+}
+
+/// Segments are far smaller than 4 GiB.
+priv fn place_key(p: tailbird_types.BatchPlace) -> u64 { (p.file.to_u64() << 32) | p.at }
+
+test "messages expire by age, but not the last batch or an open transaction" {
+    let e = BrokerEngine.new()
+    let _ = e.create_topic(tailbird_types.TopicConfig { name: "t", retention_ms: 100 })
+    let _ = e.create_topic(tailbird_types.TopicConfig { name: "kept", retention_ms: -1 })
+    let _ = e.create_topic(tailbird_types.TopicConfig { name: "keys", retention_ms: 100, cleanup_policy: .Compact })
+    for name in ["t", "kept", "keys"] {
+        for time in [10i64, 20, 300] { let _ = e.produce(name, 0, b"0123456789", 2, -1, -1, -1, time, time, false) }
+    }
+    assert e.expired(110).len() == 0
+    assert e.expired(111) == [("t".clone(), 0i32, 2i64)]
+    assert e.expired(1000) == [("t".clone(), 0i32, 4i64)]
+    let p = e.init_producer_id(.Some("x"), 60000, -1, -1)
+    let _ = e.add_partitions_to_txn("x", p.producer_id, p.producer_epoch, [tailbird_types.TopicPartition { topic: "t", partition: 0 }])
+    for n in 0i32..3 { let _ = e.produce("t", 0, b"0123456789", 1, p.producer_id, p.producer_epoch, n, 300, 300, true) }
+    assert e.expired(100000) == [("t".clone(), 0i32, 6i64)]
+}
+
+test "batches that move are found at their new place" {
+    let e = BrokerEngine.new()
+    let _ = e.create_topic(tailbird_types.TopicConfig { name: "t", partitions: 2 })
+    // two segments with a batch for each partition, and a third one
+    for file in 0u32..3 {
+        for part in 0i32..2 {
+            e.next_place = tailbird_types.BatchPlace { file: file, at: part.to_u64() * 10, len: 10 }
+            let _ = e.produce("t", part, [], 1, -1, -1, -1, 1, 1, false)
+        }
+    }
+    let files: Map<u32, bool> = Map.new()
+    files.insert(0, true)
+    files.insert(1, true)
+    assert e.segment_use().get_cloned(1) == .Some(20)
+    let from = e.places_in(files)
+    assert from.len() == 4 && from[1].file == 1 && from[1].at == 0 && from[2].file == 0 && from[2].at == 10
+    // one of them goes away meanwhile
+    let _ = e.delete_records("t", 0, 1)
+    e.move_batches(from, 77)
+    let after = e.segment_use()
+    assert after.len() == 2 && after.get_cloned(77) == .Some(30) && after.get_cloned(2) == .Some(20)
+    let one = e.fetch("t", 1, 0, 1000, 0)
+    assert one.batches[0].place.at == 20 && one.batches[1].place.at == 30 && one.batches[1].place.file == 77 && one.batches[2].place.file == 2
+    assert e.fetch("t", 0, 1, 1000, 0).batches[0].place.at == 10
+}

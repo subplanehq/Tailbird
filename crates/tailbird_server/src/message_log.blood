@@ -26,6 +26,11 @@ pub struct MessageLog {
     /// The segment that the next messages go to, and `at` is the offset in it.
     segment: u32 = 0
     segments: Map<u32, SegmentHome> = Map.new()
+    /// How many segments were made by copying others together.
+    merged: u32 = 0
+    /// The log up to this object is in the bucket, and with it all segments before this one.
+    saved_number: u64 = 0
+    saved_segment: u32 = 0
 }
 
 priv struct QueuedEntry {
