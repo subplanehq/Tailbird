@@ -1,33 +1,82 @@
 {
   "date": "2026-12-30",
   "rounds": 3,
-  "system": "Darwin arm64",
-  "cores": 10,
-  "program_mb": 2.13,
-  "memory": {
-    "ready_ms": 4.407,
-    "idle_mb": 2.884,
-    "single-1_per_s": 20050.0,
-    "single-1_p50_ms": 0.045,
-    "single-1_p99_ms": 0.1,
-    "single-64_per_s": 84090.0,
-    "single-64_p50_ms": 0.673,
-    "single-64_p99_ms": 2.898,
-    "batched_per_s": 775700.0,
-    "read_per_s": 1684000.0,
-    "loaded_mb": 154.9
+  "kafka": "apache/kafka:4.4.0",
+  "redpanda": "redpandadata/redpanda:v26.2.2",
+  "fast": {
+    "tailbird": {
+      "idle_mb": 4.239,
+      "loaded_mb": 131.8,
+      "single-1_per_s": 14230.0,
+      "single-1_p50_ms": 0.067,
+      "single-1_p99_ms": 0.124,
+      "single-64_per_s": 96440.0,
+      "single-64_p50_ms": 0.383,
+      "single-64_p99_ms": 5.128,
+      "batched_per_s": 421100.0,
+      "read_per_s": 1352000.0
+    },
+    "kafka": {
+      "idle_mb": 353.5,
+      "loaded_mb": 411.9,
+      "single-1_per_s": 8500.0,
+      "single-1_p50_ms": 0.109,
+      "single-1_p99_ms": 0.239,
+      "single-64_per_s": 74690.0,
+      "single-64_p50_ms": 0.599,
+      "single-64_p99_ms": 3.963,
+      "batched_per_s": 480900.0,
+      "read_per_s": 1207000.0
+    },
+    "redpanda": {
+      "idle_mb": 257.6,
+      "loaded_mb": 302.2,
+      "single-1_per_s": 17670.0,
+      "single-1_p50_ms": 0.044,
+      "single-1_p99_ms": 0.166,
+      "single-64_per_s": 73860.0,
+      "single-64_p50_ms": 0.696,
+      "single-64_p99_ms": 3.114,
+      "batched_per_s": 429300.0,
+      "read_per_s": 1319000.0
+    }
   },
-  "durable": {
-    "ready_ms": 75.01,
-    "idle_mb": 5.226,
-    "single-1_per_s": 140.5,
-    "single-1_p50_ms": 6.959,
-    "single-1_p99_ms": 12.07,
-    "single-64_per_s": 165.9,
-    "single-64_p50_ms": 18.87,
-    "single-64_p99_ms": 2824.0,
-    "batched_per_s": 15850.0,
-    "read_per_s": 823200.0,
-    "loaded_mb": 160.6
+  "synced": {
+    "tailbird": {
+      "idle_mb": 6.472,
+      "loaded_mb": 136.1,
+      "single-1_per_s": 399.9,
+      "single-1_p50_ms": 2.205,
+      "single-1_p99_ms": 6.186,
+      "single-64_per_s": 473.8,
+      "single-64_p50_ms": 134.2,
+      "single-64_p99_ms": 149.9,
+      "batched_per_s": 29350.0,
+      "read_per_s": 866300.0
+    },
+    "kafka": {
+      "idle_mb": 352.8,
+      "loaded_mb": 413.7,
+      "single-1_per_s": 523.4,
+      "single-1_p50_ms": 1.318,
+      "single-1_p99_ms": 6.813,
+      "single-64_per_s": 1270.0,
+      "single-64_p50_ms": 45.67,
+      "single-64_p99_ms": 89.1,
+      "batched_per_s": 25000.0,
+      "read_per_s": 982300.0
+    },
+    "redpanda": {
+      "idle_mb": 257.7,
+      "loaded_mb": 295.4,
+      "single-1_per_s": 342.4,
+      "single-1_p50_ms": 2.657,
+      "single-1_p99_ms": 6.809,
+      "single-64_per_s": 5846.0,
+      "single-64_p50_ms": 10.62,
+      "single-64_p99_ms": 25.06,
+      "batched_per_s": 44170.0,
+      "read_per_s": 794100.0
+    }
   }
 }

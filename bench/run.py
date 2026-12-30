@@ -1,76 +1,99 @@
 #!/usr/bin/env python3
-"""Measures ./tailbird in memory and with --durable, in turns, and writes the medians to bench/results.json.
-Needs Go. Takes about a minute. Close other programs first.  bench/run.py [ROUNDS]"""
-import collections, json, os, pathlib, platform, socket, statistics, subprocess, sys, tempfile, time
+"""Compares tailbird, Kafka and Redpanda in containers, in turns, and writes the medians to bench/results.json.
+Needs Docker with 6 cores and 6 GB, Go, and a Linux build of tailbird for the same processor. Takes about 6 minutes.
+Usage: bench/run.py TAILBIRD [ROUNDS]"""
+import collections, json, os, pathlib, statistics, subprocess, sys, tempfile, time
 
-root = pathlib.Path(__file__).resolve().parent.parent
-rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 3
-MODES = {"memory": ([], 400_000), "durable": (["--durable"], 40_000)}  # flags, messages in the batched load
-SAME = 40_000  # messages in the server when its memory is measured
-
-tmp = tempfile.TemporaryDirectory()
-loadgen = f"{tmp.name}/loadgen"
-subprocess.run(["go", "build", "-o", loadgen, "."], cwd=root / "bench/loadgen", check=True)
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+here = pathlib.Path(__file__).resolve().parent
+binary, rounds = pathlib.Path(sys.argv[1]).resolve(), int(sys.argv[2]) if len(sys.argv) > 2 else 3
+KAFKA, REDPANDA, BASE = "apache/kafka:4.4.0", "redpandadata/redpanda:v26.2.2", "debian:trixie-slim"
+IP, NET, SERVER, LOAD = "10.213.7.2", "tailbird-bench", "tailbird-bench-server", "tailbird-bench-load"
+LIMITS = ["--cpuset-cpus", "0,1", "--memory", "4g"]
+KAFKA_ENV = {
+    "NODE_ID": 1, "PROCESS_ROLES": "broker,controller", "LISTENERS": "PLAINTEXT://:9092,CONTROLLER://:9093",
+    "ADVERTISED_LISTENERS": f"PLAINTEXT://{IP}:9092", "CONTROLLER_LISTENER_NAMES": "CONTROLLER",
+    "LISTENER_SECURITY_PROTOCOL_MAP": "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT", "CONTROLLER_QUORUM_VOTERS": "1@localhost:9093",
+    "OFFSETS_TOPIC_REPLICATION_FACTOR": 1, "TRANSACTION_STATE_LOG_REPLICATION_FACTOR": 1, "TRANSACTION_STATE_LOG_MIN_ISR": 1,
+}
 
 
-class Server:
-    def __init__(self, flags):
-        self.port = free_port()
-        self.dir = tempfile.mkdtemp(dir=tmp.name)
-        start = time.perf_counter()
-        self.proc = subprocess.Popen([root / "tailbird", "start", "--port", str(self.port), "--http-port", str(free_port()),
-                                      "--data-dir", self.dir, *flags], stdout=subprocess.DEVNULL)
-        while True:
-            try:
-                socket.create_connection(("127.0.0.1", self.port), 1).close()
-                break
-            except OSError:
-                if self.proc.poll() is not None or time.perf_counter() - start > 10:
-                    sys.exit("tailbird did not start")
-                time.sleep(0.001)
-        self.ready_ms = (time.perf_counter() - start) * 1000
-
-    def __enter__(self): return self
-
-    def __exit__(self, *_):
-        self.proc.kill()
-        self.proc.wait()
-
-    def rss_mb(self):
-        return int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(self.proc.pid)])) * 1024 / 1e6
-
-    def load(self, *args):
-        out = subprocess.check_output([loadgen, "-broker", f"127.0.0.1:{self.port}", *args], text=True)
-        return [json.loads(line) for line in out.splitlines()]
+def tailbird(*flags):
+    return ["-v", f"{binary}:/tailbird:ro", "-v", "/data", BASE, "/tailbird", "start", "--host", IP, "--data-dir", "/data", *flags]
 
 
-runs = collections.defaultdict(list)
-for r in range(rounds):
-    for mode, (flags, messages) in MODES.items():
-        with Server(flags) as s:
-            runs[mode, "ready_ms"].append(s.ready_ms)
-            time.sleep(0.5)
-            runs[mode, "idle_mb"].append(s.rss_mb())
-            for line in s.load("-seconds", "2.5", "-messages", str(messages)):
+def kafka(**env):
+    return [x for k, v in {**KAFKA_ENV, **env}.items() for x in ("-e", f"KAFKA_{k}={v}")] + ["-v", "/tmp/kraft-combined-logs", KAFKA]
+
+
+# The image comes in developer mode, which never syncs and answers from a cache. Both are turned off here.
+redpanda = [REDPANDA, "redpanda", "start", "--smp", "2", "--memory", "3G", "--reserve-memory", "0M", "--node-id", "0", "--check=false",
+            "--unsafe-bypass-fsync=false", "--set", "redpanda.developer_mode=false", "--set", "redpanda.write_caching_default=false",
+            "--kafka-addr", "0.0.0.0:9092", "--advertise-kafka-addr", f"{IP}:9092"]
+SYSTEMS = {  # group, system: container, acks, messages in the batched load
+    ("fast", "tailbird"): (tailbird(), "leader", 300_000),
+    ("fast", "kafka"): (kafka(), "leader", 300_000),
+    ("fast", "redpanda"): (redpanda, "leader", 300_000),
+    ("synced", "tailbird"): (tailbird("--durable"), "leader", 60_000),
+    ("synced", "kafka"): (kafka(LOG_FLUSH_INTERVAL_MESSAGES=1), "leader", 60_000),
+    ("synced", "redpanda"): (redpanda, "all", 60_000),  # with acks=all Redpanda syncs before it answers
+}
+
+
+def docker(*args, **kw):
+    return subprocess.run(["docker", *map(str, args)], check=True, capture_output=True, text=True, **kw).stdout
+
+
+def clean():
+    subprocess.run(["docker", "rm", "-fv", SERVER, LOAD], capture_output=True)
+    subprocess.run(["docker", "network", "rm", NET], capture_output=True)
+
+
+def load(acks, *args):
+    p = subprocess.run(["docker", "exec", LOAD, "/loadgen", "-broker", f"{IP}:9092", "-acks", acks, *map(str, args)], capture_output=True, text=True)
+    if p.returncode:
+        sys.exit(p.stderr + subprocess.run(["docker", "logs", "--tail", "20", SERVER], capture_output=True, text=True).stderr)
+    return p.stdout
+
+
+def rss_mb():
+    """The memory of the server's processes, without the disk cache."""
+    out = docker("run", "--rm", "--pid", f"container:{SERVER}", BASE, "sh", "-c", "for p in /proc/[0-9]*; do [ $p = /proc/$$ ] || grep VmRSS $p/status; done; true")
+    return sum(int(line.split()[1]) for line in out.splitlines()) * 1024 / 1e6
+
+
+runs, tmp = collections.defaultdict(list), tempfile.TemporaryDirectory()
+arch = docker("version", "--format", "{{.Server.Arch}}").strip()
+subprocess.run(["go", "build", "-o", f"{tmp.name}/loadgen", "."], cwd=here / "loadgen", check=True,
+               env={**os.environ, "GOOS": "linux", "GOARCH": arch, "CGO_ENABLED": "0"})
+clean()
+try:
+    docker("network", "create", "--subnet", "10.213.7.0/24", NET)
+    docker("run", "-d", "--name", LOAD, "--network", NET, "--ip", "10.213.7.3", "--cpuset-cpus", "2-5",
+           "-v", f"{tmp.name}/loadgen:/loadgen:ro", BASE, "sleep", "infinity")
+    for r in range(rounds):
+        for system, (args, acks, messages) in SYSTEMS.items():
+            put = lambda key, value: runs[system, key].append(value)
+            waiting = subprocess.Popen(["docker", "exec", LOAD, "/loadgen", "-broker", f"{IP}:9092", "wait"], stdout=subprocess.DEVNULL)
+            time.sleep(0.3)
+            docker("run", "-d", "--name", SERVER, "--network", NET, "--ip", IP, *LIMITS, *args)
+            waiting.communicate(timeout=60)
+            time.sleep(1)
+            put("idle_mb", rss_mb())
+            load(acks, "-messages", 40_000, "hold")
+            put("loaded_mb", rss_mb())
+            load(acks, "-messages", messages, "warm")
+            for line in map(json.loads, load(acks, "-messages", messages, "run").splitlines()):
                 for key in ("per_s", "p50_ms", "p99_ms"):
                     if key in line:
-                        runs[mode, f"{line['load']}_{key}"].append(line[key])
-        with Server(flags) as s:
-            s.load("-bulk", "-messages", str(SAME))
-            runs[mode, "loaded_mb"].append(s.rss_mb())
-        print(f"round {r + 1}, {mode}: done", file=sys.stderr)
+                        put(f"{line['load']}_{key}", line[key])
+            docker("rm", "-fv", SERVER)
+            print(f"round {r + 1}: {' '.join(system)}", file=sys.stderr)
+finally:
+    clean()
 
-results = {"date": time.strftime("%Y-%m-%d"), "rounds": rounds, "system": f"{platform.system()} {platform.machine()}",
-           "cores": os.cpu_count(), "program_mb": round((root / "tailbird").stat().st_size / 1e6, 2)}
-for mode in MODES:
-    results[mode] = {key: float(f"{statistics.median(v):.4g}") for (m, key), v in runs.items() if m == mode}
-    for (m, key), v in runs.items():
-        if m == mode:
-            print(f"{mode:8} {key:18} " + "  ".join(f"{x:12,.2f}" for x in v))
-(root / "bench/results.json").write_text(json.dumps(results, indent=2) + "\n")
+results = {"date": time.strftime("%Y-%m-%d"), "rounds": rounds, "kafka": KAFKA, "redpanda": REDPANDA, "fast": {}, "synced": {}}
+for ((group, system), key), v in runs.items():
+    results[group].setdefault(system, {})[key] = float(f"{statistics.median(v):.4g}")
+    print(f"{group:7} {system:9} {key:18}" + "".join(f"{x:14,.2f}" for x in v))
+if rounds > 1:
+    (here / "results.json").write_text(json.dumps(results, indent=2) + "\n")

@@ -1,5 +1,5 @@
 // Loads a Kafka broker through franz-go and prints one JSON line for each load.
-// Usage: loadgen -broker 127.0.0.1:9092 -seconds 4
+// Usage: loadgen -broker 127.0.0.1:9092 [-acks all] wait|hold|warm|run
 package main
 
 import (
@@ -27,13 +27,20 @@ const (
 	maxBatch = 100 << 10
 )
 
-var broker = flag.String("broker", "127.0.0.1:9092", "")
+var (
+	broker = flag.String("broker", "127.0.0.1:9092", "")
+	acks   = flag.String("acks", "leader", "leader or all")
+)
 
 func client(opts ...kgo.Opt) *kgo.Client {
+	a := kgo.LeaderAck()
+	if *acks == "all" {
+		a = kgo.AllISRAcks()
+	}
 	c, err := kgo.NewClient(append([]kgo.Opt{
-		kgo.SeedBrokers(*broker), kgo.RequiredAcks(kgo.LeaderAck()), kgo.DisableIdempotentWrite(),
+		kgo.SeedBrokers(*broker), kgo.RequiredAcks(a), kgo.DisableIdempotentWrite(),
 		kgo.ProducerBatchCompression(kgo.NoCompression()), kgo.ProducerBatchMaxBytes(maxBatch),
-		kgo.RecordPartitioner(kgo.ManualPartitioner()), kgo.RecordRetries(0), kgo.ProducerLinger(0),
+		kgo.RecordPartitioner(kgo.ManualPartitioner()), kgo.ProducerLinger(0),
 	}, opts...)...)
 	if err != nil {
 		log.Fatal(err)
@@ -52,6 +59,36 @@ func create(c *kgo.Client, topic string) {
 	}
 	if code := res.Topics[0].ErrorCode; code != 0 {
 		log.Fatalf("create %s: error %d", topic, code)
+	}
+	time.Sleep(500 * time.Millisecond) // until every partition has a leader
+}
+
+func remove(c *kgo.Client, topic string) {
+	req := kmsg.NewPtrDeleteTopicsRequest()
+	t := kmsg.NewDeleteTopicsRequestTopic()
+	t.Topic = kmsg.StringPtr(topic)
+	req.Topics, req.TopicNames = append(req.Topics, t), []string{topic}
+	if _, err := req.RequestWith(context.Background(), c); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// wait returns once the broker has created a topic.
+func wait() {
+	for {
+		c := client(kgo.RequestRetries(0), kgo.DialTimeout(time.Second))
+		req := kmsg.NewPtrCreateTopicsRequest()
+		t := kmsg.NewCreateTopicsRequestTopic()
+		t.Topic, t.NumPartitions, t.ReplicationFactor = "ready", 1, 1
+		req.Topics = append(req.Topics, t)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		res, err := req.RequestWith(ctx, c)
+		cancel()
+		c.Close()
+		if err == nil && (res.Topics[0].ErrorCode == 0 || res.Topics[0].ErrorCode == 36) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
@@ -153,20 +190,33 @@ func read(topic string, n int) {
 }
 
 func main() {
-	seconds := flag.Float64("seconds", 4, "how long each load with waiting runs")
-	n := flag.Int("messages", 400000, "how many messages the batched load sends")
-	bulk := flag.Bool("bulk", false, "only the batched load and reading it back")
+	seconds := flag.Float64("seconds", 2, "how long each load with waiting runs")
+	n := flag.Int("messages", 300000, "how many messages the batched load sends")
 	flag.Parse()
 	d := time.Duration(*seconds * float64(time.Second))
+	if flag.Arg(0) == "wait" {
+		wait()
+		return
+	}
 	admin := client()
 	defer admin.Close()
-	for _, t := range []string{"one", "many", "bulk"} {
-		create(admin, t)
+	with := func(topic string, load func()) {
+		create(admin, topic)
+		load()
+		remove(admin, topic)
 	}
-	if !*bulk {
-		single("one", 1, d)
-		single("many", 64, d)
+	switch flag.Arg(0) {
+	case "hold": // leaves the messages in the broker, to measure its memory
+		create(admin, "hold")
+		batched("hold", *n)
+	case "warm": // the same loads, not to be counted
+		with("warm", func() { single("warm", 64, d) })
+		with("warm-bulk", func() { batched("warm-bulk", *n); read("warm-bulk", *n) })
+	case "run":
+		with("one", func() { single("one", 1, d) })
+		with("many", func() { single("many", 64, d) })
+		with("bulk", func() { batched("bulk", *n); read("bulk", *n) })
+	default:
+		log.Fatal("say wait, hold, warm or run")
 	}
-	batched("bulk", *n)
-	read("bulk", *n)
 }

@@ -13,7 +13,7 @@ R = json.loads((here / 'results.json').read_text())
 BLUE, BG, WHITE, GREY, DIM = '#3b82f6', '#0c0c0c', '#ececec', '#a3a3a3', '#8a8a8a'
 FONT = TTFont(sys.argv[1])
 CMAP, GLYPHS, EM = FONT.getBestCmap(), FONT.getGlyphSet(), FONT['head'].unitsPerEm
-W, H, SIZE = 1060, 520, 14.6
+W, H, SIZE = 1060, 770, 14.6
 body, desc = [], []
 
 def width(s, size): return len(s) * GLYPHS[CMAP[ord('a')]].width * size / EM
@@ -29,54 +29,63 @@ def text(x, y, s, fill, size=SIZE, bold=False, right=False):
     return x + adv * len(s)
 
 BW, BH = 200, 11
-def bar(x, y, w, mode):
-    body.append(f'<rect x="{x}" y="{y}" width="{max(2, round(w))}" height="{BH}" rx="1.5" fill="{(BLUE, "#6b6b6b")[mode]}"/>')
+FILL = BLUE, '#8f8f8f', '#555555'
+def bar(x, y, w, i):
+    body.append(f'<rect x="{x}" y="{y}" width="{max(2, round(w))}" height="{BH}" rx="1.5" fill="{FILL[i]}"/>')
 
 def show(v):
     return f'{float(f"{v:.3g}"):,.0f}' if v >= 100 else f'{v:.1f}' if v >= 1 else f'{v:.2f}'
 
-NAMES = 'in memory', '--durable'
+SYSTEMS, NAMES = ('tailbird', 'kafka', 'redpanda'), ('tailbird', 'Kafka', 'Redpanda')
 def panel(x, y, title, note, more, rows):
-    end = text(x, y, title, WHITE); body.append(f'<rect x="{x}" y="{y + 10}" width="{end - x:.1f}" height="2" fill="{BLUE}"/>')
+    end = text(x, y, title, WHITE)
+    body.append(f'<rect x="{x}" y="{y + 10}" width="{end - x:.1f}" height="2" fill="{BLUE}"/>')
     text(x + 484, y, note, BLUE, 13, right=True)
-    for n, (label, sub, unit, key) in enumerate(rows):
-        v = [R[mode][key] for mode in ('memory', 'durable')]
-        top = y + 34 + n * 52
-        text(x, top + 14, label, WHITE); text(x, top + 32, sub, DIM, 12)
+    for n, (label, sub, unit, group, key) in enumerate(rows):
+        v = [R[group][s][key] for s in SYSTEMS]
+        top = y + 34 + n * 62
+        text(x, top + 16, label, WHITE); text(x, top + 34, sub, DIM, 12)
         best = max(v) if more else min(v)
         for i, a in enumerate(v):
-            by, w = top + 2 + i * 15, BW * a / max(v)
+            by, w = top + i * 15, BW * a / max(v)
             bar(x + 196, by, w, i)
             text(x + 196 + max(2, round(w)) + 8, by + 10, show(a) + unit, WHITE if a == best else GREY, 12.5, a == best)
-        desc.append(f'{label}, {sub}: ' + ', '.join(f'{s} {show(a)}{unit}' for s, a in zip(NAMES, v)) + '.')
+        desc.append(f'{title.capitalize()}: {label}, {sub}: ' + ', '.join(f'{s} {show(a)}{unit}' for s, a in zip(NAMES, v)) + '.')
 
 text(28, 44, 'SPEED, WAITING AND MEMORY', WHITE, 16)
-lx = 1032 - (2 * 34 + 24 + width(''.join(NAMES), SIZE))
+lx = 1032 - (3 * 34 + 2 * 24 + width(''.join(NAMES), SIZE))
 for i, s in enumerate(NAMES):
     bar(round(lx), 34, 26, i); lx = text(lx + 34, 44, s, BLUE if i == 0 else GREY) + 24
-A, B = 28, 548
-panel(A, 96, 'SPEED', 'longer is better', True, [
-    ('One sender', 'messages per second', '', 'single-1_per_s'),
-    ('64 senders', 'messages per second', '', 'single-64_per_s'),
-    ('In batches', 'messages per second', '', 'batched_per_s'),
-    ('Read back', 'messages per second', '', 'read_per_s')])
-panel(B, 96, 'WAITING', 'shorter is better', False, [
-    ('One sender', 'median', ' ms', 'single-1_p50_ms'),
-    ('64 senders', 'median', ' ms', 'single-64_p50_ms'),
-    ('64 senders', 'slowest 1%', ' ms', 'single-64_p99_ms'),
-    ('Start', 'until it answers', ' ms', 'ready_ms')])
-panel(A, 376, 'MEMORY', 'shorter is better', False, [
-    ('Idle', 'after start', ' MB', 'idle_mb'),
-    ('Holding 41 MB', '40,000 messages', ' MB', 'loaded_mb')])
-text(B, 410, f'The program is one file of {R["program_mb"]:.1f} MB.', GREY, 13)
-for i, s in enumerate(('1 KB messages, one copy, no TLS. Server and load on',
-                       f'one Apple M1 Pro, {R["date"]}. In memory, a restart',
-                       'loses everything. --durable syncs each write, but a',
-                       'restart loses the data once about 2 MB are written.')):
-    text(B, 434 + i * 20, s, DIM, 13)
+A, B, PER = 28, 548, 'messages per second'
+panel(A, 96, 'SPEED, NOT SYNCED', 'longer is better', True, [
+    ('One sender', PER, '', 'fast', 'single-1_per_s'),
+    ('64 senders', PER, '', 'fast', 'single-64_per_s'),
+    ('In batches', PER, '', 'fast', 'batched_per_s'),
+    ('Read back', PER, '', 'fast', 'read_per_s')])
+panel(B, 96, 'SPEED, SYNCED TO DISK', 'longer is better', True, [
+    ('One sender', PER, '', 'synced', 'single-1_per_s'),
+    ('64 senders', PER, '', 'synced', 'single-64_per_s'),
+    ('In batches', PER, '', 'synced', 'batched_per_s'),
+    ('Read back', PER, '', 'synced', 'read_per_s')])
+panel(A, 420, 'WAITING', 'shorter is better', False, [
+    ('One sender', 'median', ' ms', 'fast', 'single-1_p50_ms'),
+    ('64 senders', 'slowest 1%', ' ms', 'fast', 'single-64_p99_ms'),
+    ('One sender, synced', 'median', ' ms', 'synced', 'single-1_p50_ms'),
+    ('64 senders, synced', 'slowest 1%', ' ms', 'synced', 'single-64_p99_ms')])
+panel(B, 420, 'MEMORY', 'shorter is better', False, [
+    ('Idle', 'after start', ' MB', 'fast', 'idle_mb'),
+    ('Holding 41 MB', '40,000 messages', ' MB', 'fast', 'loaded_mb')])
+text(B, 612, 'White marks the best of the three.', GREY, 13)
+for i, s in enumerate(('2 cores, 4 GB, 1 copy, 1 KB messages, no TLS.',
+                       'Not synced: tailbird has the messages only in memory,',
+                       'the others also write them to disk soon after.',
+                       'Synced: rounds differed by up to 5 times, so small',
+                       'gaps mean nothing there.',
+                       f'Kafka 4.4.0, Redpanda 26.2.2, {R["date"]}.')):
+    text(B, 636 + i * 20, s, DIM, 13)
 
 (here / 'chart.svg').write_text(f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-labelledby="t d">
-<title id="t">tailbird in memory and with --durable, compared on speed, waiting time and memory</title>
+<title id="t">tailbird, Kafka and Redpanda compared on speed, waiting time and memory</title>
 <desc id="d">{' '.join(desc)}</desc>
 <rect width="{W}" height="{H}" rx="6" fill="{BG}"/>
 ''' + '\n'.join(body) + '\n</svg>\n')
