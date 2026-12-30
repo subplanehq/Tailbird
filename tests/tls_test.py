@@ -15,7 +15,7 @@ def certificate(kind):
 
 
 rsa = certificate(["rsa", "rsa:2048"])
-ec = certificate(["ec", "ec", "-pkeyopt", "ec_paramgen_curve:P-256"])
+ec = certificate(["ec", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-pkeyopt", "ec_param_enc:named_curve"])
 
 
 def over_tls(client, context):
@@ -36,6 +36,8 @@ def web(method, path, context=None, login=None, **headers):
 
 def tls_server(name, *flags, context):
     s = Server(name, *flags)
+    openssl = subprocess.run(["openssl", "version"], capture_output=True, text=True).stdout
+    assert s.process.poll() is None, f"the server ended with {s.process.poll()}, with a certificate by {openssl.strip()}: {s.log.read_text()}"
     s.client.close()
     over_tls(s.client, context)
     return s
