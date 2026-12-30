@@ -16,7 +16,7 @@
 <hr>
 
 tailbird is a message broker that speaks Kafka's own protocol. You start one
-2 MB program, point the Kafka clients and tools you already have at it, and
+4 MB program, point the Kafka clients and tools you already have at it, and
 send and read messages. There is no JVM, no second service to run and nothing
 to configure first. A web console, metrics and a schema registry are in the
 same program.
@@ -32,14 +32,14 @@ can't afford to lose. [Status](#status) lists the limits.
 | Capability | What it gives you |
 |---|---|
 | **Kafka protocol** | Produce, fetch, topics, configs and admin requests: 68 kinds of request in all. Existing clients connect without a plugin. |
-| **Consumer groups** | Members share partitions and commit their offsets. Share groups are there too. |
+| **Consumer groups** | Members share partitions and commit their offsets. Share groups are there too, and the groups of Kafka Streams. |
 | **Transactions** | Idempotent producers, commit and abort, and reads that skip what was aborted. |
 | **Compression** | gzip, snappy, lz4 and zstd batches are stored and returned as they were sent. |
 | **Access control** | SASL logins with PLAIN and SCRAM-SHA-256, access rules (ACLs) as in Kafka, administrators, and client quotas. |
 | **Several servers** | Three servers keep the same log with Raft. If one stops, the others go on, and nothing confirmed is lost. |
 | **No disks** | With `--bucket`, everything is in object storage. Clients can use any server, every server uploads what it gets, and one that dies takes nothing with it. |
 | **Compacted topics** | With `--bucket`, a topic can keep only the last message of every key. |
-| **Encryption** | TLS 1.3 for Kafka clients, the console and the APIs. With `--encrypt`, the store encrypts what is in the bucket. |
+| **Encryption** | TLS 1.3 for Kafka clients, the console and the APIs, with certificates for clients if you want. With `--encrypt`, the store encrypts what is in the bucket. |
 | **Schema registry** | Register schemas and check their compatibility over HTTP, on the same port as the console. |
 | **Console and metrics** | A web console at `/` and Prometheus metrics at `/metrics`. |
 | **Fault simulator** | `tailbird sim` runs random faults against a model of the design and looks for lost data. |
@@ -155,7 +155,10 @@ The servers find each other through the bucket. Start more or stop some at any
 time. All of them take reads and writes. One, the leader, puts the writes in
 order, and another takes its place when it dies. When there is much to write,
 every server uploads what its own clients send, and the leader only notes where
-it is. A message is confirmed once it is in the bucket.
+it is. That takes it little: on one processor of a laptop, it kept up with 805
+MB/s that two others took, busy for about a quarter of the time, and with the
+39,000 messages a second of 400 clients at three others, busy for about half of
+it. A message is confirmed once it is in the bucket.
 
 s0 answers within milliseconds, so there is no reason to gather messages first:
 `--flush-ms 0`. Stores that take longer, or charge for each request, do better
@@ -224,7 +227,9 @@ new one answers with 200: until then it lacks messages that it once confirmed.
 Not without a leader: one server puts all writes in order. With `--bucket`, the
 others share the uploads, the reads and the connections; in a cluster with
 disks, the leader does all of it. Not ready for the open internet: see its
-[limits](#status). No Kafka Connect and no Kafka Streams server parts.
+[limits](#status). Not a replacement for Kafka Connect either: its workers, and
+Kafka Streams programs, run on their own as always, and use tailbird as their
+broker.
 
 ## Status
 

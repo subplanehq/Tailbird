@@ -20,7 +20,7 @@ import (
 // Producers send 1 KB messages at a steady rate, or as fast as they can, while consumers read along. It
 // prints how long the confirmations took, and how long it took from sending until a consumer had the message.
 func stream(rate float64, producers, consumers, parts int, d time.Duration) {
-	common := []kgo.Opt{kgo.SeedBrokers(strings.Split(*broker, ",")...), kgo.FetchMaxBytes(64 << 20), kgo.FetchMaxPartitionBytes(16 << 20)}
+	common := []kgo.Opt{kgo.ClientID(*id), kgo.SeedBrokers(strings.Split(*broker, ",")...), kgo.FetchMaxBytes(64 << 20), kgo.FetchMaxPartitionBytes(16 << 20)}
 	admin, err := kgo.NewClient(common...)
 	if err != nil {
 		log.Fatal(err)
