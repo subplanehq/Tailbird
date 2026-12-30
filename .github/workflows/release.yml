@@ -20,6 +20,13 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { persist-credentials: false }
       - uses: ./.github/actions/blood
+      # Ubuntu's linker makes files that need glibc 2.36 if nobody tells it not to
+      - name: Link for older systems
+        if: runner.os == 'Linux'
+        run: |
+          printf '#!/bin/sh\nexec %s "$@" -Wl,-z,nopack-relative-relocs\n' "$(command -v clang)" > "$RUNNER_TEMP/clang-older"
+          chmod +x "$RUNNER_TEMP/clang-older"
+          echo "BLOOD_CC=$RUNNER_TEMP/clang-older" >> "$GITHUB_ENV"
       # what is packed is the very file that was tested
       - run: ./check.sh
       - name: Pack

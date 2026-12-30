@@ -59,8 +59,9 @@ tailbird usually runs as one server with two ports: 9092 for Kafka clients and
 
 **1. Get it.** The [releases](https://github.com/subplanehq/Tailbird/releases) have
 it for `linux-x86_64`, `linux-arm64` and `macos-arm64`, with `SHA256SUMS` to
-compare. It is one file that needs nothing but the system, on Linux with glibc
-2.34 or newer:
+compare. It is one file that needs nothing but the system: macOS 15, or a Linux
+with glibc 2.34, such as Ubuntu 22.04, or newer. On x86-64 the processor has to
+know AVX2 (x86-64-v3), and on arm64 Linux the dot product instructions of Armv8.2:
 
 ```sh
 curl -fsSL https://github.com/subplanehq/Tailbird/releases/download/v0.1.0/tailbird-0.1.0-linux-x86_64.tar.gz | tar xz --strip-components 1
