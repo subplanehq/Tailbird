@@ -18,6 +18,8 @@ pub struct BucketOptions {
     pub place: tailbird_storage.BucketPlace
     /// How long a flush waits for more.
     pub flush_ns: u64
+    /// From how many bytes in that time on a server uploads what its clients send itself.
+    pub own_uploads: u64 = 4194304
     /// How often to clean up. It has to be the same on all servers of a bucket.
     pub cleanup_ns: u64
     /// Where clients reach this server.

@@ -11,11 +11,11 @@ os.environ.update(AWS_ACCESS_KEY_ID="test", AWS_SECRET_ACCESS_KEY="a test key")
 class Node(Server):
     """One of several servers. `wait=False` leaves it to the caller to wait until it answers."""
 
-    def __init__(self, store, name, *flags, flush=5, wait=True):
+    def __init__(self, store, name, *flags, flush=5, uploads=512, wait=True):
         self.name, self.port, self.web = name, *free_ports(2)
         self.log = folder / f"{name}.log"
         self.process = subprocess.Popen([binary, "start", "--port", str(self.port), "--http-port", str(self.web), "--data-dir", folder / name,
-                                         "--bucket", "s3://box/here", "--s3-endpoint", store.url, "--flush-ms", str(flush), *flags],
+                                         "--bucket", "s3://box/here", "--s3-endpoint", store.url, "--flush-ms", str(flush), "--own-uploads-kb", str(uploads), *flags],
                                         stdout=self.log.open("w"), stderr=subprocess.STDOUT)
         started.append(self.process)
         self.client = KafkaClient("127.0.0.1", self.port, 20)

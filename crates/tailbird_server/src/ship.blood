@@ -12,9 +12,6 @@ namespace tailbird_server
 const SHIP_KEY: i16 = -17 // 255, 239
 /// Segments that other servers uploaded have numbers from here on, up to `MERGED`.
 const SHIPPED: u32 = 536870912
-/// Below this many bytes in the time of a flush, whole messages go to the leader: they fit into its log
-/// object, which is one request less.
-const SHIP_FROM: u64 = 524288
 const SHIP_WINDOW_NS: u64 = 50000000
 /// After this long, an upload is given up, and for a while the leader gets everything.
 const SHIP_GIVE_UP_NS: u64 = 3000000000
@@ -253,12 +250,15 @@ pub struct ShipDesk {
     came_since_ns: u64 = 0
     busy: bool = false
     rest_until_ns: u64 = 0
+    /// Below this many bytes in the time of a flush, whole messages go to the leader. It has time for
+    /// them then, and a message waits for one upload less.
+    from: u64
 }
 
-fn ShipDesk.new(nonce: Vec<u8>, flush_ns: u64, workers: u64) -> ShipDesk {
+fn ShipDesk.new(nonce: Vec<u8>, flush_ns: u64, from: u64, workers: u64) -> ShipDesk {
     let waiting: Vec<bool> = Vec.with_capacity(workers)
     for _ in 0..workers { waiting.push(false) }
-    ShipDesk { nonce: nonce.clone(), flush_ns: flush_ns, waiting: waiting }
+    ShipDesk { nonce: nonce.clone(), flush_ns: flush_ns, from: from, waiting: waiting }
 }
 
 /// Notes that clients sent `bytes` more, and says whether it is worth it to upload the next ones here.
@@ -268,7 +268,7 @@ fn ShipDesk.note(mut d: ShipDesk, bytes: u64, now: u64) -> bool {
     if took >= window {
         // for a while as much as in one flush, and it stays on until there is only half of that
         let much = d.came * window / std.num.max(took, 1)
-        d.busy = much >= if d.busy { SHIP_FROM / 2 } else { SHIP_FROM }
+        d.busy = much >= if d.busy { d.from / 2 } else { d.from }
         d.came = 0
         d.came_since_ns = now
     }
@@ -513,10 +513,10 @@ test "the leader takes shipped messages in its term, and none that it may delete
 }
 
 test "a desk packs what comes in time, and forgets it when the leader changes" {
-    let d = ShipDesk.new(std.slice.to_vec(b"0123456789abcdef"), 100000000, 2)
+    let d = ShipDesk.new(std.slice.to_vec(b"0123456789abcdef"), 100000000, 1000, 2)
     d.open_for(3)
     let ms: u64 = 1000000
-    assert !d.note(SHIP_FROM, 100 * ms) && d.note(1, 200 * ms) && d.note(1, 250 * ms)
+    assert !d.note(1000, 100 * ms) && d.note(1, 200 * ms) && d.note(1, 250 * ms)
     let round = d.round
     assert d.load([std.slice.to_vec(b"123456789")], 300 * ms) == (1, 0, true)
     assert d.load([std.slice.to_vec(b"abcdefghi"), []], 310 * ms) == (1, 9, false)

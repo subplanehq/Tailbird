@@ -69,7 +69,7 @@ pub fn handle_kafka_connection(
         asked: std.sync.Shared.new(std.sync.Semaphore.new(0))
         switch: std.sync.Shared.new_mutex(Switchboard { me: ClusterNode { id: 0, host: "", kafka_port: 0, cluster_port: 0 } })
         called: std.sync.Shared.new(std.sync.Semaphore.new(0))
-        ship: std.sync.Shared.new_mutex(ShipDesk.new([], 0, 0))
+        ship: std.sync.Shared.new_mutex(ShipDesk.new([], 0, 0, 0))
     }
     defer links_release(move links)
     let fd = std.os.from_raw(raw_fd)
@@ -434,7 +434,7 @@ pub fn serve_state(config: tailbird_types.ClusterConfig, move state: ServerState
     defer std.sync.Shared.release_mutex(move shared)
     let writer = std.sync.Shared.new_mutex(take_writer(shared))
     defer std.sync.Shared.release_mutex(move writer)
-    let first_ship = if bucket is .Some(b) { ShipDesk.new(b.author.nonce, b.options.flush_ns, count) } else { ShipDesk.new([], 0, 0) }
+    let first_ship = if bucket is .Some(b) { ShipDesk.new(b.author.nonce, b.options.flush_ns, b.options.own_uploads, count) } else { ShipDesk.new([], 0, 0, 0) }
     let ship = std.sync.Shared.new_mutex(move first_ship)
     defer std.sync.Shared.release_mutex(move ship)
     let inboxes = std.sync.Shared.new_mutex(Inboxes { waiting: waiting, workers: workers, saver: .Some(move save_poller), cluster: move cluster, bucket: move bucket, pipes: pipes })
