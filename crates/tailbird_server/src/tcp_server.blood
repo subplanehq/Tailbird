@@ -27,31 +27,8 @@ fn parse_bind_addr(host: str, port: i32) -> std.sys.SocketAddr fails { std.Malfo
     }
 }
 
-priv fn sleep_fetch_wait(ms: i32) needs { std.tasks.Tasks } {
-    let _ = try {
-        std.tasks.sleep(std.time.millis(ms.to_i64()))?
-        true
-    } catch {
-        std.tasks.Cancelled { .. } => false
-    }
-}
-
-struct KafkaBatchItem {
-    prepared: PreparedKafkaFrame
-    frame_start: u64
-    frame_end: u64
-}
-
-struct KafkaBatchOutcome {
-    responses: Vec<PreparedKafkaResponse>
-    retry_resp: Option<PreparedKafkaResponse>
-    retry_start: u64
-    retry_end: u64
-    advance_pos: u64
-}
-
 @inline
-priv fn kafka_frame_length(rx: std.bytes.Bytes, at: u64) -> u64 {
+fn kafka_frame_length(rx: std.bytes.Bytes, at: u64) -> u64 {
     let header = rx.view_range(at, at + 4)
     let len: u32 = (header[0].to_u32() << 24)
         | (header[1].to_u32() << 16)
@@ -60,381 +37,42 @@ priv fn kafka_frame_length(rx: std.bytes.Bytes, at: u64) -> u64 {
     len.to_u64()
 }
 
-@inline
-priv fn kafka_frame_api_key(rx: std.bytes.Bytes, frame_start: u64, frame_len: u64) -> i16 {
-    if frame_len < 2 { return -1 }
-    let header = rx.view_range(frame_start, frame_start + 2)
-    let key: u16 = (header[0].to_u16() << 8) | header[1].to_u16()
-    key.to_i16()
-}
-
-@inline
-priv fn is_batchable_api_key(key: i16) -> bool {
-    key != tailbird_proto.API_SASL_AUTHENTICATE && key != tailbird_proto.API_JOIN_GROUP
-}
-
-@inline
-priv fn kafka_frame_complete_batchable(rx: std.bytes.Bytes, at: u64) -> bool {
-    if rx.len() - at < 4 { return false }
-    let frame_len = kafka_frame_length(rx, at)
-    if frame_len == 0 || frame_len > MAX_KAFKA_FRAME_BYTES { return false }
-    if rx.len() - at < 4 + frame_len { return false }
-    is_batchable_api_key(kafka_frame_api_key(rx, at + 4, frame_len))
-}
-
-fn execute_kafka_batch_locked(
-    mut st: ServerState,
-    move items: Vec<KafkaBatchItem>,
-    authenticated_user: Option<str>,
-) -> KafkaBatchOutcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
-    let responses: Vec<PreparedKafkaResponse> = Vec.with_capacity(items.len())
-    let retry_resp: Option<PreparedKafkaResponse> = .None
-    let retry_start: u64 = 0
-    let retry_end: u64 = 0
-    let advance_pos: u64 = 0
-    let stopped: bool = false
-    for item in move items {
-        let frame_start = item.frame_start
-        let frame_end = item.frame_end
-        let prepared = item.prepared
-        if !stopped {
-            let resp = execute_prepared_kafka_frame_with_auth(
-                mut st,
-                move prepared,
-                authenticated_user,
-                "127.0.0.1",
-            )
-            if resp.fetch_retry_wait_ms > 0 && resp.retry_max_attempts > 0 {
-                stopped = true
-                retry_resp = .Some(resp)
-                retry_start = frame_start
-                retry_end = frame_end
-                advance_pos = frame_end
-            } else {
-                responses.push(resp)
-                advance_pos = frame_end
-            }
-        }
-    }
-    save_or_stop(mut st)
-    KafkaBatchOutcome {
-        responses: responses
-        retry_resp: retry_resp
-        retry_start: retry_start
-        retry_end: retry_end
-        advance_pos: advance_pos
-    }
-}
-
+/// Serves this one connection until it ends.
 pub fn handle_kafka_connection(
-    move shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
     raw_fd: i32,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
-    let fd = std.os.from_raw(raw_fd)
-    defer std.sync.Shared.release_mutex(move shared)
-    defer std.sync.Shared.with_mutex(shared, { mut st => if st.admin.metrics.active_connections > 0 { st.admin.metrics.active_connections -= 1 } })
-    defer std.sys.Net.close_quiet(move fd)
-    let require_auth = std.sync.Shared.with_mutex(shared, { st => st.require_auth })
-    std.sync.Shared.with_mutex(shared, { mut st => st.admin.metrics.active_connections += 1 })
-    let authenticated_user: Option<str> = .None
-    let pending_scram_user: Option<str> = .None
-    let rx = std.bytes.Bytes.with_capacity(65536)
-    let tx = std.bytes.Bytes.with_capacity(8192)
-    let pos: u64 = 0
-    loop {
-        let close = false
-        while rx.len() - pos >= 4 {
-            let frame_len = kafka_frame_length(rx, pos)
-            if frame_len == 0 || frame_len > MAX_KAFKA_FRAME_BYTES {
-                close = true
-                break
-            }
-            if rx.len() - pos < 4 + frame_len {
-                break
-            }
-            let frame_start = pos + 4
-            let frame_end = frame_start + frame_len
-            let first_key = kafka_frame_api_key(rx, frame_start, frame_len)
-            if is_batchable_api_key(first_key) && kafka_frame_complete_batchable(rx, frame_end) {
-                let scan_pos = pos
-                let planned: u64 = 0
-                let scan_close = false
-                while planned < 64 && rx.len() - scan_pos >= 4 {
-                    let scan_len = kafka_frame_length(rx, scan_pos)
-                    if scan_len == 0 || scan_len > MAX_KAFKA_FRAME_BYTES {
-                        scan_close = true
-                        break
-                    }
-                    if rx.len() - scan_pos < 4 + scan_len {
-                        break
-                    }
-                    let scan_start = scan_pos + 4
-                    if !is_batchable_api_key(kafka_frame_api_key(rx, scan_start, scan_len)) {
-                        break
-                    }
-                    scan_pos = scan_start + scan_len
-                    planned += 1
-                }
-                let items: Vec<KafkaBatchItem> = Vec.with_capacity(planned)
-                let prep_pos = pos
-                let prep_count: u64 = 0
-                let auth_denied = false
-                let prep_idx: u64 = 0
-                while prep_idx < planned {
-                    let p_len = kafka_frame_length(rx, prep_pos)
-                    let p_start = prep_pos + 4
-                    let p_end = p_start + p_len
-                    let prepared = prepare_kafka_frame(rx.view_range(p_start, p_end))
-                    let req_api_key: i16 = -1
-                    if prepared.request is .Some(req) {
-                        req_api_key = req.header.api_key
-                    }
-                    if require_auth && authenticated_user is .None {
-                        let allowed = req_api_key == tailbird_proto.API_API_VERSIONS
-                            || req_api_key == tailbird_proto.API_SASL_HANDSHAKE
-                            || req_api_key == tailbird_proto.API_SASL_AUTHENTICATE
-                        if prepared.request is .None && prepared.fallback is .Some(_) {
-                            allowed = true
-                        }
-                        if !allowed {
-                            auth_denied = true
-                            break
-                        }
-                    }
-                    items.push(KafkaBatchItem {
-                        prepared: prepared
-                        frame_start: p_start
-                        frame_end: p_end
-                    })
-                    prep_pos = p_end
-                    prep_count += 1
-                    prep_idx += 1
-                }
-                let outcome = if prep_count > 0 {
-                    std.sync.Shared.with_mutex(shared, {
-                        mut st => execute_kafka_batch_locked(mut st, move items, authenticated_user)
-                    })
-                } else {
-                    KafkaBatchOutcome {
-                        responses: []
-                        retry_resp: .None
-                        retry_start: 0
-                        retry_end: 0
-                        advance_pos: pos
-                    }
-                }
-                let retry_initial = std.mem.take(mut outcome.retry_resp)
-                match move retry_initial {
-                    .Some(initial) => {
-                        let resp = initial
-                        let retries: i32 = 0
-                        let retry_start = outcome.retry_start
-                        let retry_end = outcome.retry_end
-                        while resp.fetch_retry_wait_ms > 0 && retries < resp.retry_max_attempts {
-                            sleep_fetch_wait(resp.fetch_retry_wait_ms)
-                            let retry_prepared = prepare_kafka_frame(rx.view_range(retry_start, retry_end))
-                            resp = std.sync.Shared.with_mutex(shared, {
-                                mut st => {
-                                    let r = execute_prepared_kafka_frame_with_auth(
-                                        mut st,
-                                        move retry_prepared,
-                                        authenticated_user,
-                                        "127.0.0.1",
-                                    )
-                                    save_or_stop(mut st)
-                                    r
-                                }
-                            })
-                            retries += 1
-                        }
-                        outcome.responses.push(resp)
-                    }
-                    .None => {}
-                }
-                let advance_pos = outcome.advance_pos
-                for resp in move outcome.responses {
-                    encode_prepared_kafka_response_into(resp, mut tx)
-                    if tx.len() >= 65536 {
-                        if !send_bytes(fd, tx.view_of()) {
-                            close = true
-                            break
-                        }
-                        tx.clear()
-                    }
-                }
-                pos = advance_pos
-                if auth_denied || scan_close {
-                    close = true
-                    break
-                }
-                if close { break }
-                continue
-            }
-            let prepared = prepare_kafka_frame(rx.view_range(frame_start, frame_end))
-            let req_api_key: i16 = -1
-            let is_sasl_auth = false
-            let sasl_auth_bytes: Vec<u8> = Vec.with_capacity(0)
-            let is_join = false
-            let join_group_id: str = ""
-            let join_protocol_type: str = ""
-            if prepared.request is .Some(req) {
-                req_api_key = req.header.api_key
-                if req.body is .SaslAuthenticate(areq) {
-                    is_sasl_auth = true
-                    sasl_auth_bytes = areq.auth_bytes.clone()
-                } else if req.body is .JoinGroup(jreq) {
-                    is_join = true
-                    join_group_id = jreq.group_id.clone()
-                    join_protocol_type = jreq.protocol_type.clone()
-                }
-            }
-            if require_auth && authenticated_user is .None {
-                let allowed = req_api_key == tailbird_proto.API_API_VERSIONS
-                    || req_api_key == tailbird_proto.API_SASL_HANDSHAKE
-                    || req_api_key == tailbird_proto.API_SASL_AUTHENTICATE
-                if prepared.request is .None && prepared.fallback is .Some(_) {
-                    allowed = true
-                }
-                if !allowed {
-                    close = true
-                    break
-                }
-            }
-            let resp = std.sync.Shared.with_mutex(shared, {
-                mut st => {
-                    let r = execute_prepared_kafka_frame_with_auth(
-                        mut st,
-                        move prepared,
-                        authenticated_user,
-                        "127.0.0.1",
-                    )
-                    save_or_stop(mut st)
-                    r
-                }
-            })
-            if require_auth && authenticated_user is .None && is_sasl_auth {
-                if prepared_sasl_authenticated(resp) {
-                    if parse_plain_credentials(sasl_auth_bytes) is .Some(pair) {
-                        authenticated_user = .Some(pair.0.clone())
-                        pending_scram_user = .None
-                    } else {
-                        let text_opt: Option<str> = try {
-                            .Some(std.text.from_utf8_slice(sasl_auth_bytes)?)
-                        } catch {
-                            std.Malformed => .None
-                        }
-                        if text_opt is .Some(text) {
-                            if text.starts_with("n,,") || text.starts_with("y,,") {
-                                let bare = text[3..text.len()].clone()
-                                let u = scram_username_from_first_bare(bare)
-                                if !u.is_empty() {
-                                    pending_scram_user = .Some(u)
-                                }
-                            } else if text.starts_with("c=") {
-                                if pending_scram_user is .Some(u) {
-                                    authenticated_user = .Some(u.clone())
-                                    pending_scram_user = .None
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    pending_scram_user = .None
-                }
-            }
-            let retries: i32 = 0
-            while resp.fetch_retry_wait_ms > 0 && retries < resp.retry_max_attempts {
-                sleep_fetch_wait(resp.fetch_retry_wait_ms)
-                let retry_prepared = prepare_kafka_frame(rx.view_range(frame_start, frame_end))
-                resp = std.sync.Shared.with_mutex(shared, {
-                    mut st => {
-                        let r = execute_prepared_kafka_frame_with_auth(
-                            mut st,
-                            move retry_prepared,
-                            authenticated_user,
-                            "127.0.0.1",
-                        )
-                        save_or_stop(mut st)
-                        r
-                    }
-                })
-                retries += 1
-            }
-            if is_join {
-                if prepared_join_member(resp) is .Some(join_info) {
-                    let join_member = join_info.0.clone()
-                    let join_generation = join_info.1
-                    let complete_now = std.sync.Shared.with_mutex(shared, {
-                        st => join_wait_complete(st, join_group_id.clone(), join_generation)
-                    })
-                    if !complete_now {
-                        let attempts: i32 = 0
-                        let done = false
-                        while attempts < 5 && !done {
-                            sleep_fetch_wait(10)
-                            let polled = std.sync.Shared.with_mutex(shared, {
-                                mut st => {
-                                    let complete = join_wait_complete(st, join_group_id.clone(), join_generation)
-                                    let refreshed: Option<tailbird_proto.JoinGroupResponse> = if complete {
-                                        refresh_join_group_response(
-                                            mut st,
-                                            join_group_id.clone(),
-                                            join_member.clone(),
-                                            join_generation,
-                                            join_protocol_type.clone(),
-                                        )
-                                    } else {
-                                        .None
-                                    }
-                                    (complete, refreshed)
-                                }
-                            })
-                            if polled.1 is .Some(new_resp) {
-                                resp.response = .Some(.JoinGroup(new_resp))
-                                done = true
-                            } else if polled.0 {
-                                done = true
-                            }
-                            attempts += 1
-                        }
-                    }
-                }
-            }
-            encode_prepared_kafka_response_into(resp, mut tx)
-            if tx.len() > 0 {
-                if tx.len() >= 65536 {
-                    if !send_bytes(fd, tx.view_of()) {
-                        close = true
-                        break
-                    }
-                    tx.clear()
-                }
-            }
-            pos = frame_end
-        }
-        if tx.len() > 0 {
-            if !send_bytes(fd, tx.view_of()) {
-                close = true
-            }
-            tx.clear()
-        }
-        if close { break }
-        if pos == rx.len() {
-            rx.clear()
-            pos = 0
-        } else if pos > 0 && (pos >= 32768 || rx.len() + 65536 > rx.cap()) {
-            rx.consume(pos)
-            pos = 0
-        }
-        let .Some(got) = recv_chunk(fd, mut rx, 65536) else { break }
-        if got == 0 { break }
+) needs { Cpu, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    let links = Links {
+        shared: shared.share()
+        writer: std.sync.Shared.new_mutex(take_writer(shared))
+        inboxes: std.sync.Shared.new_mutex(Inboxes { waiting: [], workers: [], saver: .None })
+        board: std.sync.Shared.new_mutex(SaveBoard.new(0))
     }
+    defer links_release(move links)
+    let fd = std.os.from_raw(raw_fd)
+    let ready = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move fd)
+    if !ready { fail std.sys.io(.Invalid, "") }
+    let poller = std.sys.Poll.open()?
+    let require_auth = std.sync.Shared.with_mutex(shared, { mut st => { st.admin.metrics.active_connections += 1; st.require_auth } })
+    let w = Worker.new(0, move poller, require_auth, false)
+    w.adopt(raw_fd)
+    let wakers = Vec.new_linear<std.sys.Waker>()
+    w.run(links, wakers, false)
+    wakers.drain_with({ move k => std.sys.Waker.release(move k) })
+    std.sys.Poll.close(mut w.poller)?
+}
+
+priv fn take_writer(shared: std.sync.Shared<std.sync.Mutex<ServerState>>) -> LogWriter {
+    std.sync.Shared.with_mutex(shared, { mut st => std.mem.take(mut st.log_writer) }) ?? LogWriter { journal: .None, saved: 0 }
 }
 
 pub fn handle_http_connection(
     move shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    move writer: std.sync.Shared<std.sync.Mutex<LogWriter>>,
     raw_fd: i32,
-) needs { std.sys.Net } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    defer std.sync.Shared.release_mutex(move writer)
     let fd = std.os.from_raw(raw_fd)
     defer std.sync.Shared.release_mutex(move shared)
     defer std.sync.Shared.with_mutex(shared, { mut st => if st.admin.metrics.active_connections > 0 { st.admin.metrics.active_connections -= 1 } })
@@ -498,6 +136,7 @@ pub fn handle_http_connection(
             close_conn = true
         }
         if tx.len() > 0 {
+            save_up_to(shared, writer, std.sync.Shared.with_mutex(shared, { st => st.log.queued }))
             if !send_bytes(fd, tx.view_of()) {
                 close_conn = true
             }
@@ -544,56 +183,77 @@ priv fn reap_finished_tasks(
     live
 }
 
-fn accept_loop(
+/// Accepts connections for good. When the system is out of descriptors, it waits for some to close.
+priv fn accept_next(listener: std.os.Fd, nonblocking: bool) -> i32 needs { std.sys.Net, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    loop {
+        let fd: Option<i32> = try {
+            .Some(std.os.into_raw(if nonblocking { std.sys.Net.accept_nonblocking(listener)? } else { std.sys.Net.accept(listener)? }))
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if fd is .Some(raw) { return raw }
+        std.tasks.sleep(std.time.millis(10))?
+    }
+}
+
+fn http_accept_loop(
     move shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    move writer: std.sync.Shared<std.sync.Mutex<LogWriter>>,
     raw_listener: i32,
-    is_http: bool,
 ) needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let listener = std.os.from_raw(raw_listener)
     defer std.sync.Shared.release_mutex(move shared)
+    defer std.sync.Shared.release_mutex(move writer)
     defer std.sys.Net.close_quiet(move listener)
     let pending = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
     scope {
         loop {
-            let acc: Option<std.os.Fd> = try {
-                .Some(std.sys.Net.accept(listener)?)
-            } catch {
-                std.sys.IoError { .. } => .None
-            }
-            match move acc {
-                .Some(fd) => {
-                    pending = reap_finished_tasks(move pending)
-                    let raw = std.os.into_raw(move fd)
-                    pending.push_linear(fork {
-                        if is_http {
-                            handle_http_connection(shared.share(), raw)
-                        } else {
-                            handle_kafka_connection(shared.share(), raw)
-                        }
-                    })
-                }
-                .None => { break }
-            }
+            let raw = try { accept_next(listener, false)? } catch { std.tasks.Cancelled { .. } => -1 }
+            if raw < 0 { break }
+            pending = reap_finished_tasks(move pending)
+            pending.push_linear(fork { handle_http_connection(shared.share(), writer.share(), raw) })
         }
         pending.drain_with({ move t => std.tasks.Task.cancel(move t) })
     }
 }
 
-pub fn kafka_accept_loop(
-    move shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+fn kafka_accept_loop(
+    shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    inboxes: std.sync.Shared<std.sync.Mutex<Inboxes>>,
+    // One for each worker, then the saver's.
+    wakers: Vec<std.sys.Waker>,
     raw_listener: i32,
-) needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
-    accept_loop(move shared, raw_listener, false)
+) needs { std.sys.Net, std.tasks.Tasks } {
+    let listener = std.os.from_raw(raw_listener)
+    defer std.sys.Net.close_quiet(move listener)
+    let next: u64 = 0
+    loop {
+        let raw = try { accept_next(listener, true)? } catch { std.tasks.Cancelled { .. } => -1 }
+        if raw < 0 { break }
+        std.sync.Shared.with_mutex(shared, { mut st => st.admin.metrics.active_connections += 1 })
+        let to = next % (wakers.len() - 1)
+        std.sync.Shared.with_mutex(inboxes, { mut b => b.waiting[to].push(raw) })
+        wakers[to].wake()
+        next += 1
+    }
 }
 
-pub fn http_accept_loop(
-    move shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
-    raw_listener: i32,
-) needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
-    accept_loop(move shared, raw_listener, true)
+fn links_release(move links: Links) {
+    let Links { shared, writer, inboxes, board } = move links
+    std.sync.Shared.release_mutex(move shared)
+    std.sync.Shared.release_mutex(move writer)
+    std.sync.Shared.release_mutex(move inboxes)
+    std.sync.Shared.release_mutex(move board)
 }
 
-pub fn serve_state(config: tailbird_types.ClusterConfig, move state: ServerState) -> () needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+priv fn run_worker(n: u64, move links: Links, wakers: Vec<std.sys.Waker>) needs { Cpu, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    defer links_release(move links)
+    if std.sync.Shared.with_mutex(links.inboxes, { mut b => std.mem.take(mut b.workers[n]) }) is .Some(w) {
+        w.run(links, wakers, true)
+    }
+}
+
+pub fn serve_state(config: tailbird_types.ClusterConfig, move state: ServerState) -> () needs { Cpu, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     let options = std.sys.ListenOptions {}
     let kaddr = parse_bind_addr(config.host, config.kafka_port)?
     let haddr = parse_bind_addr(config.host, config.http_port)?
@@ -601,16 +261,45 @@ pub fn serve_state(config: tailbird_types.ClusterConfig, move state: ServerState
     errdefer std.sys.Net.close_quiet(move klistener)
     let hlistener = std.sys.Net.listen(haddr, options)?
     errdefer std.sys.Net.close_quiet(move hlistener)
+    let require_auth = state.require_auth
+    let count = std.num.clamp(std.tasks.Tasks.width(), 2, 16)
+    let workers: Vec<Option<Worker>> = Vec.with_capacity(count)
+    let wakers = Vec.new_linear<std.sys.Waker>()
+    defer wakers.drain_with({ move k => std.sys.Waker.release(move k) })
+    let waiting: Vec<Vec<i32>> = []
+    for n in 0..count {
+        let poller = std.sys.Poll.open()?
+        wakers.push_linear(poller.waker(std.sys.Token { raw: WAKE_TOKEN })?)
+        workers.push(.Some(Worker.new(n, move poller, require_auth, state.log.durable)))
+        waiting.push([])
+    }
+    let durable = state.log.durable
+    let save_poller = std.sys.Poll.open()?
+    wakers.push_linear(save_poller.waker(std.sys.Token { raw: WAKE_TOKEN })?)
     let kraw = std.os.into_raw(move klistener)
     let hraw = std.os.into_raw(move hlistener)
     let shared = std.sync.Shared.new_mutex(move state)
     defer std.sync.Shared.release_mutex(move shared)
+    let writer = std.sync.Shared.new_mutex(take_writer(shared))
+    defer std.sync.Shared.release_mutex(move writer)
+    let inboxes = std.sync.Shared.new_mutex(Inboxes { waiting: waiting, workers: workers, saver: .Some(move save_poller) })
+    defer std.sync.Shared.release_mutex(move inboxes)
+    let board = std.sync.Shared.new_mutex(SaveBoard.new(count))
+    defer std.sync.Shared.release_mutex(move board)
+    let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
     scope {
-        let kt = fork { kafka_accept_loop(shared.share(), kraw) }
-        let ht = fork { http_accept_loop(shared.share(), hraw) }
-        let _ = std.tasks.Task.join_ok(move kt)
-        let _ = std.tasks.Task.join_ok(move ht)
+        for n in 0..count {
+            tasks.push_linear(fork {
+                run_worker(n, Links { shared: shared.share(), writer: writer.share(), inboxes: inboxes.share(), board: board.share() }, wakers)
+            })
+        }
+        if durable { tasks.push_linear(fork {
+            if std.sync.Shared.with_mutex(inboxes, { mut b => std.mem.take(mut b.saver) }) is .Some(poller) {
+                run_saver(shared.share(), writer.share(), board.share(), move poller, wakers)
+            }
+        }) }
+        tasks.push_linear(fork { http_accept_loop(shared.share(), writer.share(), hraw) })
+        kafka_accept_loop(shared, inboxes, wakers, kraw)
+        tasks.drain_with({ move t => std.tasks.Task.cancel(move t) })
     }
 }
-
-

@@ -13,49 +13,121 @@ pub linear struct JournalReader {
     priv fd: std.os.Fd
     priv path: str
     priv size: u64
+    /// The end of the last entry read.
     pub end: JournalEnd
 }
 
-priv fn journal_batch(end: JournalEnd, payloads: Vec<Vec<u8>>) -> std.bytes.Bytes {
-    let total: u64 = 0
-    for p in payloads { total += HDR_LEN + p.len() }
-    let b = std.bytes.Bytes.with_capacity(total)
-    let index = end.count
-    for p in payloads {
-        let lsn = end.lsn + b.len()
-        put_header(mut b, p.len(), crc32c(p), 1, 1, index, lsn, end.lsn)
-        b.push_bytes(p)
-        index += 1
-    }
-    b
+/// One entry to save, in two parts, so that a message is not copied just to be put after its header.
+pub struct JournalEntry {
+    pub head: Vec<u8>
+    pub body: Vec<u8>
 }
 
-priv fn journal_put(fd: std.os.Fd, path: str, end: JournalEnd, payloads: Vec<Vec<u8>>) -> JournalEnd needs { std.sys.Fs } fails { std.sys.IoError } {
-    let b = journal_batch(end, payloads)
-    if std.sys.Fs.write_at(fd, end.lsn, b.view_of())? != b.len() {
+/// Adds entries to the end of a journal. The file stays open until the process ends.
+pub struct JournalWriter {
+    priv fd: i32
+    priv path: str
+    priv end: JournalEnd
+    /// The file is filled with zeros up to here. Writing over them syncs faster than growing the file.
+    priv zeroed: Zeroed
+}
+
+priv struct Zeroed {
+    end: u64
+    /// How much to fill next time. It doubles as long as only small writes come.
+    step: u64
+}
+
+/// Parts of at least this size are written from where they are.
+const DIRECT_WRITE: u64 = 32768
+/// Writes of at least this size aren't worth writing zeros first.
+const LARGE_SAVE: u64 = 262144
+const MIN_ZEROS: u64 = 65536
+const MAX_ZEROS: u64 = 16777216
+
+priv fn put_all(fd: std.os.Fd, path: str, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.write_at(fd, at, bytes)? != bytes.len() {
         fail std.sys.io(.Other { code: 0 }, path)
     }
-    std.sys.Fs.sync(fd, .Stable)?
-    JournalEnd { lsn: end.lsn + b.len(), count: end.count + payloads.len() }
+}
+
+/// Linux: `fdatasync` also saves the size of a file that grew. macOS: only the stable sync is safe.
+priv fn journal_sync(fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync(fd, if std.os.linux() { .Ordered } else { .Stable })?
+}
+
+priv fn journal_put(fd: std.os.Fd, path: str, end: JournalEnd, mut zeroed: Zeroed, entries: Vec<JournalEntry>) -> JournalEnd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let total: u64 = 0
+    for e in entries { total += HDR_LEN + e.head.len() + e.body.len() }
+    let b = std.bytes.Bytes.with_capacity(std.num.min(total, LARGE_SAVE))
+    let at = end.lsn
+    let index = end.count
+    for e in entries {
+        let crc = crc32c_from(crc32c(e.head), e.body)
+        put_header(mut b, e.head.len() + e.body.len(), crc, 1, 1, index, at + b.len(), end.lsn)
+        b.push_bytes(e.head)
+        index += 1
+        if e.body.len() < DIRECT_WRITE {
+            b.push_bytes(e.body)
+        }
+        if e.body.len() >= DIRECT_WRITE || b.len() >= LARGE_SAVE {
+            put_all(fd, path, at, b.view_of())?
+            at += b.len()
+            b.clear()
+        }
+        if e.body.len() >= DIRECT_WRITE {
+            put_all(fd, path, at, e.body)?
+            at += e.body.len()
+        }
+    }
+    if b.len() > 0 {
+        put_all(fd, path, at, b.view_of())?
+        at += b.len()
+    }
+    if total >= LARGE_SAVE { zeroed.step = MIN_ZEROS }
+    if at > zeroed.end {
+        zeroed.end = at
+        if total < LARGE_SAVE {
+            let zeros = std.bytes.Bytes.with_capacity(zeroed.step)
+            zeros.resize(zeroed.step, 0)
+            // the entries themselves are written, so a disk without room for zeros is no failure
+            let room = try { put_all(fd, path, at, zeros.view_of())?; true } catch { std.sys.IoError { .. } => false }
+            if room { zeroed.end = at + zeroed.step }
+            zeroed.step = std.num.min(zeroed.step * 2, MAX_ZEROS)
+        }
+    }
+    journal_sync(fd)?
+    JournalEnd { lsn: at, count: index }
+}
+
+/// Goes on where `r` stopped, once it has read every entry.
+pub fn JournalWriter.after(r: JournalReader) -> JournalWriter needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.os.into_raw(std.sys.Fs.open(r.path, .ReadWrite)?)
+    JournalWriter { fd, path: r.path.clone(), end: JournalEnd { lsn: r.end.lsn, count: r.end.count }, zeroed: Zeroed { end: r.size, step: MIN_ZEROS } }
+}
+
+pub fn JournalWriter.fd(w: JournalWriter) -> i32 { w.fd }
+
+pub fn JournalWriter.end(w: JournalWriter) -> u64 { w.end.lsn }
+
+/// Returns once the entries are safely on disk. After a failure the file's state is unknown: read
+/// it again before adding more.
+pub fn JournalWriter.save(mut w: JournalWriter, entries: Vec<JournalEntry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(w.fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    w.end = journal_put(fd, w.path, w.end, mut w.zeroed, entries)?
 }
 
 /// Makes the journal in `dir` with these first entries. It is there complete or not at all.
-pub fn journal_create(dir: str, payloads: Vec<Vec<u8>>) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn journal_create(dir: str, entries: Vec<JournalEntry>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = std.path.join(dir, JOURNAL_FILE)
     let part = "$path.new"
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .ReadWriteCreateTrunc, 0o600)?
     defer std.sys.Fs.close_quiet(move fd)
-    let _ = journal_put(fd, part, JournalEnd { lsn: 0, count: 0 }, payloads)?
+    let zeroed = Zeroed { end: 0, step: MIN_ZEROS }
+    let _ = journal_put(fd, part, JournalEnd { lsn: 0, count: 0 }, mut zeroed, entries)?
     std.sys.Fs.rename(part, path)?
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
-}
-
-/// Adds entries at `end` and answers the new end once they are safely on disk. After a failure the
-/// file's state is unknown: open and read it again before adding more.
-pub fn journal_append(path: str, end: JournalEnd, payloads: Vec<Vec<u8>>) -> JournalEnd needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .ReadWrite)?
-    defer std.sys.Fs.close_quiet(move fd)
-    journal_put(fd, path, end, payloads)?
 }
 
 pub fn JournalReader.open(path: str) -> JournalReader needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -99,11 +171,24 @@ pub fn JournalReader.next(mut r: JournalReader) -> Option<Vec<u8>> needs { std.s
             }
         }
     }
+    if only_zeros(r, pos)? { return .None }
     if confirmed_later(r, pos)? { fail std.sys.io(.Invalid, r.path) }
     std.sys.Fs.truncate(r.fd, pos)?
     std.sys.Fs.sync(r.fd, .Stable)?
     r.size = pos
     .None
+}
+
+priv fn only_zeros(r: JournalReader, pos: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = pos
+    while at < r.size {
+        let part = journal_read(r, at, std.num.min(r.size - at, 1048576))?
+        for b in part.view_of() {
+            if b != 0 { return false }
+        }
+        at += part.len()
+    }
+    true
 }
 
 /// Whether an intact frame after `pos` says that `pos` was already safely on disk.
@@ -133,6 +218,18 @@ priv fn t_entries(path: str) -> (Vec<Vec<u8>>, JournalEnd) needs { std.sys.Fs } 
     (out, JournalEnd { lsn: r.end.lsn, count: r.end.count })
 }
 
+priv fn t_append(path: str, payloads: Vec<Vec<u8>>) -> JournalEnd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let r = JournalReader.open(path)?
+    defer JournalReader.close(move r)
+    while r.next()? is .Some(_) {}
+    let w = JournalWriter.after(r)?
+    defer std.sys.Fs.close_quiet(std.os.from_raw(w.fd))
+    let entries: Vec<JournalEntry> = []
+    for p in payloads { entries.push(JournalEntry { head: std.slice.to_vec(p[0..p.len() / 2]), body: std.slice.to_vec(p[p.len() / 2..]) }) }
+    w.save(entries)?
+    w.end
+}
+
 priv fn t_fill(byte: u8, len: u64) -> Vec<u8> {
     let v: Vec<u8> = Vec.with_capacity(len)
     for _ in 0..len { v.push(byte) }
@@ -144,12 +241,12 @@ test "journal keeps everything past 2 MB and entries of any size" {
         let td = std.r#test.TempDir.with_prefix("tailbirdjournal")?
         defer std.r#test.TempDir.close_quiet(move td)
         let path = std.path.join(td.path(), JOURNAL_FILE)
-        journal_create(td.path(), [t_fill(9, 3)])?
+        journal_create(td.path(), [JournalEntry { head: t_fill(9, 3), body: [] }])?
         let end = t_entries(path)?.1
         for i in 0u64..40u64 {
-            end = journal_append(path, end, [t_fill(i.to_u8(), 100000), []])?
+            end = t_append(path, [t_fill(i.to_u8(), 100000), []])?
         }
-        end = journal_append(path, end, [t_fill(7, 3000000)])?
+        end = t_append(path, [t_fill(7, 3000000)])?
         let got = t_entries(path)?
         assert got.0.len() == 82
         assert got.1.lsn == end.lsn && got.1.count == 82
@@ -167,9 +264,9 @@ test "journal drops a write that was cut short and goes on after it" {
         let td = std.r#test.TempDir.with_prefix("tailbirdjournaltorn")?
         defer std.r#test.TempDir.close_quiet(move td)
         let path = std.path.join(td.path(), JOURNAL_FILE)
-        journal_create(td.path(), [b"one"])?
+        journal_create(td.path(), [JournalEntry { head: [], body: b"one" }])?
         let first = t_entries(path)?.1
-        let last = journal_append(path, first, [b"two", b"three"])?
+        let last = t_append(path, [b"two", b"three"])?
         let whole = std.sys.Fs.read(path)?
         // every place the crash can cut the write
         for cut in first.lsn..last.lsn {
@@ -177,7 +274,7 @@ test "journal drops a write that was cut short and goes on after it" {
             let got = t_entries(path)?
             let kept: u64 = if cut < first.lsn + HDR_LEN + 3 { 1 } else { 2 }
             assert got.0.len() == kept
-            let _ = journal_append(path, got.1, [b"after"])?
+            let _ = t_append(path, [b"after"])?
             let again = t_entries(path)?.0
             assert again.len() == kept + 1
             assert std.bytes.eq(again[kept], b"after")
@@ -195,9 +292,9 @@ test "journal refuses damage to confirmed entries and leaves the file alone" {
         let td = std.r#test.TempDir.with_prefix("tailbirdjournalbad")?
         defer std.r#test.TempDir.close_quiet(move td)
         let path = std.path.join(td.path(), JOURNAL_FILE)
-        journal_create(td.path(), [b"one"])?
-        let mid = journal_append(path, t_entries(path)?.1, [b"two"])?
-        let _ = journal_append(path, mid, [b"three"])?
+        journal_create(td.path(), [JournalEntry { head: [], body: b"one" }])?
+        let mid = t_append(path, [b"two"])?
+        let _ = t_append(path, [b"three"])?
         let bad = std.sys.Fs.read(path)?
         bad[mid.lsn - 1] = bad[mid.lsn - 1] ^ 1
         std.sys.Fs.write(path, bad)?

@@ -77,11 +77,11 @@ panel(B, 420, 'MEMORY', 'shorter is better', False, [
     ('Holding 41 MB', '40,000 messages', ' MB', 'fast', 'loaded_mb')])
 text(B, 612, 'White marks the best of the three.', GREY, 13)
 for i, s in enumerate(('2 cores, 4 GB, 1 copy, 1 KB messages, no TLS.',
-                       'Not synced: tailbird has the messages only in memory,',
-                       'the others also write them to disk soon after.',
-                       'Synced: rounds differed by up to 5 times, so small',
-                       'gaps mean nothing there.',
-                       f'Kafka 4.4.0, Redpanda 26.2.2, {R["date"]}.')):
+                       'Not synced: written to files, and the system',
+                       'saves them to disk a little later.',
+                       'Synced: on disk before the sender gets its answer.',
+                       f'Middle of {R["rounds"]} rounds, all on one laptop.',
+                       f'Kafka {R["kafka"].split(":")[1]}, Redpanda {R["redpanda"].split(":v")[1]}, {R["date"]}.')):
     text(B, 636 + i * 20, s, DIM, 13)
 
 (here / 'chart.svg').write_text(f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-labelledby="t d">

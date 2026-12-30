@@ -192,7 +192,7 @@ test "produce fetch base offset patching and list offsets" {
     let f_lim = e.fetch("log", 0, 0, 20, 0)
     assert f_lim.batches.len() == 1
     let f_small = e.fetch("log", 0, 0, 15, 0)
-    assert f_small.batches.len() == 0
+    assert f_small.batches.len() == 1
     assert e.fetch("log", 0, 0, 0, 0).error_code == tailbird_types.ERR_INVALID_FETCH_SIZE
     assert e.fetch("log", 0, 0, 1024, 2).error_code == tailbird_types.ERR_INVALID_REQUEST
     assert e.fetch("log", 0, 7, 1024, 0).error_code == tailbird_types.ERR_NONE

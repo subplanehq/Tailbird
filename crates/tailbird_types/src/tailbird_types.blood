@@ -102,7 +102,29 @@ pub struct StoredBatch {
     pub is_transactional: bool
     pub is_control: bool
     pub is_aborted: bool
+    /// The batch itself, unless `place` says where it is on disk.
     pub raw_bytes: Vec<u8>
+    pub place: BatchPlace = BatchPlace {}
+}
+
+/// Where a batch is on disk: `len` bytes of file `file`. A `len` of 0 means that it isn't there.
+@derive(Copy, Eq, Show)
+pub struct BatchPlace {
+    pub file: u32 = 0
+    pub at: u64 = 0
+    pub len: u64 = 0
+    /// The offset that the copy on disk starts with. -1 until the broker has given it one.
+    pub base_offset: i64 = -1
+}
+
+/// This place, for a batch whose copy on disk is about to get `base_offset`.
+pub fn BatchPlace.starting(p: BatchPlace, base_offset: i64) -> BatchPlace {
+    if p.base_offset >= 0 { p } else { BatchPlace { base_offset: base_offset, ..p } }
+}
+
+@inline
+pub fn StoredBatch.size(b: StoredBatch) -> u64 {
+    if b.place.len > 0 { b.place.len } else { b.raw_bytes.len() }
 }
 
 @derive(Eq, Show)

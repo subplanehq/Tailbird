@@ -1,0 +1,689 @@
+namespace tailbird_server
+
+// Each worker serves its share of the Kafka connections. In every round it reads from all that are
+// ready, runs their requests under one lock, and answers once what they changed is saved.
+
+const WAKE_TOKEN: u64 = 0
+/// How much one connection may read in a round.
+const ROUND_BYTES: u64 = 4194304
+const MAX_WAITING_BYTES: u64 = 1048576
+const MAX_UNSENT_BYTES: u64 = 8388608
+const KEPT_BUFFER_BYTES: u64 = 262144
+/// A worker looks for new requests this long before it sleeps: waking up costs more than that.
+const SPIN_NS: u64 = 50000
+/// The same while its answers wait for a sync. A machine that dozes off meanwhile takes twice as long
+/// to sync.
+const SAVE_SPIN_NS: u64 = 3000000
+const IDLE_NS: u64 = 1000000000
+const JOIN_POLL_NS: u64 = 10000000
+const JOIN_POLLS: i32 = 5
+
+pub shareable extern service Cpu {
+    fn yield_now() -> i32 = "sched_yield";
+}
+
+/// Lets other threads on this core go first, above all the kernel's own for the network: without
+/// this, one that is due waits until the worker's time slice is over, and an answer with it.
+priv fn let_others_run() needs { Cpu } {
+    let _ = Cpu.yield_now()
+}
+
+priv enum Phase { Ready, FetchWait, JoinWait }
+
+priv struct Conn {
+    open: bool
+    fd: i32
+    rx: std.bytes.Bytes
+    /// The first byte of `rx` that no request has used.
+    pos: u64
+    tx: std.bytes.Bytes
+    sent: u64
+    /// Messages that go out straight from their files, in order.
+    parts: Vec<FilePart>
+    /// The first of them that isn't sent yet.
+    part: u64
+    user: Option<str>
+    scram_user: Option<str>
+    phase: Phase
+    /// While waiting: when to look again, and the request's place in `rx`.
+    due: u64
+    wait_start: u64
+    wait_end: u64
+    join: Option<PendingJoin>
+    /// 0: not watched, 1: for reading, 2: for writing
+    watched: u8
+    listed: bool
+    /// Answers that wait until they are saved.
+    unsaved: u64
+    readable: bool
+    ended: bool
+    closing: bool
+}
+
+/// `len` bytes of a file that belong before byte `pos` of `tx`.
+priv struct FilePart {
+    pos: u64
+    fd: i32
+    at: u64
+    len: u64
+    /// Whether these are the last ones of their answer.
+    last: bool
+}
+
+priv struct PendingJoin {
+    resp: PreparedKafkaResponse
+    group_id: str
+    protocol_type: str
+    member_id: str
+    generation: i32
+    polls: i32
+}
+
+priv struct Job {
+    conn: u64
+    prepared: PreparedKafkaFrame
+    start: u64
+    end: u64
+    retry: bool
+    sasl: Option<Vec<u8>>
+    join: Option<(str, str)>
+}
+
+priv struct Answer {
+    conn: u64
+    resp: PreparedKafkaResponse
+}
+
+/// Answers that may go out once the first `target` entries are saved.
+priv struct Parked {
+    target: u64
+    answers: Vec<Answer>
+}
+
+/// What the threads of a server share.
+pub struct Links {
+    pub shared: std.sync.Shared<std.sync.Mutex<ServerState>>
+    pub writer: std.sync.Shared<std.sync.Mutex<LogWriter>>
+    pub inboxes: std.sync.Shared<std.sync.Mutex<Inboxes>>
+    pub board: std.sync.Shared<std.sync.Mutex<SaveBoard>>
+}
+
+/// Connections that were accepted and that no worker has taken yet, by worker.
+pub struct Inboxes {
+    pub waiting: Vec<Vec<i32>>
+    /// The workers themselves, until their threads have started.
+    pub workers: Vec<Option<Worker>>
+    /// The same for the saver's queue.
+    pub saver: Option<std.sys.Poller>
+}
+
+pub struct Worker {
+    pub number: u64
+    pub poller: std.sys.Poller
+    conns: Vec<Conn>
+    free: Vec<u64>
+    /// Connections to look at in this round.
+    work: Vec<u64>
+    waiting: u64
+    live: u64
+    /// Answers read from disk since the state was last locked.
+    unpin: u64
+    saved: u64
+    require_auth: bool
+    /// Whether a saver thread does the syncs.
+    has_saver: bool
+    /// In the order of their requests.
+    parked: Vec<Parked>
+}
+
+pub fn Worker.new(number: u64, move poller: std.sys.Poller, require_auth: bool, has_saver: bool) -> Worker {
+    Worker { number, poller: move poller, conns: [], free: [], work: [], waiting: 0, live: 0, unpin: 0, saved: 0, require_auth, has_saver, parked: [] }
+}
+
+priv fn conn_new(fd: i32) -> Conn {
+    Conn {
+        open: true
+        fd: fd
+        rx: std.bytes.Bytes.with_capacity(8192)
+        pos: 0
+        tx: std.bytes.Bytes.with_capacity(1024)
+        sent: 0
+        parts: []
+        part: 0
+        user: .None
+        scram_user: .None
+        phase: .Ready
+        due: 0
+        wait_start: 0
+        wait_end: 0
+        join: .None
+        watched: 0
+        listed: false
+        unsaved: 0
+        readable: false
+        ended: false
+        closing: false
+    }
+}
+
+priv fn Worker.list(mut w: Worker, i: u64) {
+    if !w.conns[i].listed {
+        w.conns[i].listed = true
+        w.work.push(i)
+    }
+}
+
+pub fn Worker.adopt(mut w: Worker, fd: i32) {
+    let i = w.conns.len()
+    if w.free.len() > 0 {
+        i = w.free[w.free.len() - 1]
+        w.free.truncate(w.free.len() - 1)
+        w.conns[i] = conn_new(fd)
+    } else {
+        w.conns.push(conn_new(fd))
+    }
+    w.live += 1
+    w.conns[i].readable = true
+    w.list(i)
+}
+
+/// The length of the next request in `c.rx`, if all of it is there.
+priv fn next_frame(mut c: Conn) -> Option<u64> {
+    if c.rx.len() - c.pos < 4 { return .None }
+    let len = kafka_frame_length(c.rx, c.pos)
+    if len == 0 || len > MAX_KAFKA_FRAME_BYTES {
+        c.closing = true
+        return .None
+    }
+    if c.rx.len() - c.pos < 4 + len { return .None }
+    .Some(len)
+}
+
+priv fn conn_receive(mut c: Conn) needs { std.sys.Net } {
+    c.readable = false
+    if c.phase is .Ready && c.pos > 0 {
+        if c.pos == c.rx.len() { c.rx.clear() } else { c.rx.consume(c.pos) }
+        c.pos = 0
+    }
+    let fd = std.os.from_raw(c.fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    let total: u64 = 0
+    while total < ROUND_BYTES {
+        let want: u64 = 65536
+        if c.rx.len() - c.pos >= 4 {
+            let whole = 4 + std.num.min(kafka_frame_length(c.rx, c.pos), MAX_KAFKA_FRAME_BYTES)
+            if whole > c.rx.len() - c.pos { want = std.num.max(want, whole - (c.rx.len() - c.pos)) }
+        }
+        let got: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd, mut c.rx, want)?)
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None
+            std.sys.IoError { .. } => {
+                c.closing = true
+                .None
+            }
+        }
+        let .Some(n) = got else { return }
+        if n == 0 {
+            c.ended = true
+            return
+        }
+        total += n
+        if n < want { return }
+    }
+}
+
+priv fn conn_jobs(i: u64, mut c: Conn, require_auth: bool, mut jobs: Vec<Job>) {
+    let at = c.pos
+    let count: u64 = 0
+    let first = c.pos
+    while c.phase is .Ready && !c.closing && count < 64 && c.unsent() < MAX_UNSENT_BYTES {
+        c.pos = at
+        let .Some(len) = next_frame(mut c) else { break }
+        let start = at + 4
+        let end = start + len
+        let prepared = prepare_kafka_frame(c.rx.view_range(start, end))
+        let key: i16 = -1
+        let sasl: Option<Vec<u8>> = .None
+        let join: Option<(str, str)> = .None
+        if prepared.request is .Some(req) {
+            key = req.header.api_key
+            if req.body is .SaslAuthenticate(areq) {
+                sasl = .Some(areq.auth_bytes.clone())
+            } else if req.body is .JoinGroup(jreq) {
+                join = .Some((jreq.group_id.clone(), jreq.protocol_type.clone()))
+            }
+        }
+        if require_auth && c.user is .None {
+            let allowed = key == tailbird_proto.API_API_VERSIONS
+                || key == tailbird_proto.API_SASL_HANDSHAKE
+                || key == tailbird_proto.API_SASL_AUTHENTICATE
+                || (prepared.request is .None && prepared.fallback is .Some(_))
+            if !allowed {
+                c.closing = true
+                break
+            }
+        }
+        // what follows a login or a join depends on how it ends
+        let last = sasl is .Some(_) || join is .Some(_)
+        jobs.push(Job { conn: i, prepared: prepared, start: start, end: end, retry: false, sasl: sasl, join: join })
+        at = end
+        count += 1
+        if last { break }
+    }
+    c.pos = first
+}
+
+/// Notes who logged in, after the server accepted a SASL message.
+priv fn note_login(mut c: Conn, resp: PreparedKafkaResponse, auth_bytes: Vec<u8>) {
+    if !prepared_sasl_authenticated(resp) {
+        c.scram_user = .None
+        return
+    }
+    if parse_plain_credentials(auth_bytes) is .Some(pair) {
+        c.user = .Some(pair.0.clone())
+        c.scram_user = .None
+        return
+    }
+    let text: str = try { std.text.from_utf8_slice(auth_bytes)? } catch { std.Malformed => "" }
+    if text.starts_with("n,,") || text.starts_with("y,,") {
+        let user = scram_username_from_first_bare(text[3..text.len()].clone())
+        if !user.is_empty() { c.scram_user = .Some(user) }
+    } else if text.starts_with("c=") {
+        if std.mem.take(mut c.scram_user) is .Some(user) { c.user = .Some(user) }
+    }
+}
+
+priv fn run_jobs(mut st: ServerState, mut w: Worker, move jobs: Vec<Job>, now: u64) -> Vec<Answer> {
+    let answers: Vec<Answer> = Vec.with_capacity(jobs.len())
+    st.log.readers -= w.unpin
+    w.unpin = 0
+    for job in move jobs {
+        let i = job.conn
+        // an earlier request of this connection has to wait, so this one is read again later
+        if !(w.conns[i].phase is .Ready) { continue }
+        w.conns[i].pos = job.end
+        let resp = execute_prepared_kafka_frame_with_auth(mut st, move job.prepared, w.conns[i].user, "127.0.0.1")
+        if resp.fetch_retry_wait_ms > 0 && resp.retry_max_attempts > 0 && !job.retry {
+            w.conns[i].phase = .FetchWait
+            w.conns[i].due = now + resp.fetch_retry_wait_ms.to_u64() * 1000000
+            w.conns[i].wait_start = job.start
+            w.conns[i].wait_end = job.end
+            w.waiting += 1
+            continue
+        }
+        if job.sasl is .Some(auth_bytes) && w.require_auth && w.conns[i].user is .None {
+            note_login(mut w.conns[i], resp, auth_bytes)
+        }
+        if job.join is .Some(names) && prepared_join_member(resp) is .Some(member) && !join_wait_complete(st, names.0, member.1) {
+            w.conns[i].phase = .JoinWait
+            w.conns[i].due = now + JOIN_POLL_NS
+            w.conns[i].join = .Some(PendingJoin {
+                resp: resp
+                group_id: names.0.clone()
+                protocol_type: names.1.clone()
+                member_id: member.0.clone()
+                generation: member.1
+                polls: 0
+            })
+            w.waiting += 1
+            continue
+        }
+        answers.push(Answer { conn: i, resp: resp })
+    }
+    answers
+}
+
+/// Looks whether a consumer group is complete, and answers once it is or the time is up.
+priv fn poll_join(mut st: ServerState, mut c: Conn, now: u64) -> Option<PreparedKafkaResponse> {
+    let .Some(j) = std.mem.take(mut c.join) else { return .None }
+    j.polls += 1
+    let complete = join_wait_complete(st, j.group_id, j.generation)
+    if complete {
+        let fresh = refresh_join_group_response(mut st, j.group_id.clone(), j.member_id.clone(), j.generation, j.protocol_type.clone())
+        if fresh is .Some(r) { j.resp.response = .Some(.JoinGroup(r)) }
+    }
+    if complete || j.polls >= JOIN_POLLS {
+        c.phase = .Ready
+        return .Some(j.resp)
+    }
+    c.due = now + JOIN_POLL_NS
+    c.join = .Some(j)
+    .None
+}
+
+priv fn Conn.unsent(c: Conn) -> u64 {
+    let n = c.tx.len() - c.sent
+    for i in c.part..c.parts.len() { n += c.parts[i].len }
+    n
+}
+
+/// Sends as much as the socket takes. The result is how many answers no longer need their files.
+priv fn conn_send(mut c: Conn) -> u64 needs { std.sys.Net, std.sys.Fs } {
+    let finished: u64 = 0
+    let broken = false
+    if c.tx.len() == 0 { return 0 }
+    let fd = std.os.from_raw(c.fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    while !broken && (c.sent < c.tx.len() || c.part < c.parts.len()) {
+        let from_file = c.part < c.parts.len() && c.parts[c.part].pos == c.sent
+        let until = if c.part < c.parts.len() { c.parts[c.part].pos } else { c.tx.len() }
+        let n: Option<u64> = try {
+            .Some(if from_file {
+                let file = std.os.from_raw(c.parts[c.part].fd)
+                defer { let _ = std.os.into_raw(move file) }
+                let took = std.sys.Net.sendfile(fd, file, c.parts[c.part].at, c.parts[c.part].len)?
+                // the length is already sent, so an answer that can't be finished ends the connection
+                if took == 0 { broken = true }
+                took
+            } else if until == c.tx.len() {
+                std.sys.Net.send_from(fd, c.tx, c.sent)?
+            } else {
+                std.sys.Net.send_vectored2(fd, c.tx.view_range(c.sent, until), [])?
+            })
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None
+            std.sys.IoError { .. } => {
+                broken = true
+                .None
+            }
+        }
+        let .Some(took) = n else { break }
+        if !from_file {
+            c.sent += took
+            continue
+        }
+        c.parts[c.part].at += took
+        c.parts[c.part].len -= took
+        if c.parts[c.part].len == 0 {
+            if c.parts[c.part].last { finished += 1 }
+            c.part += 1
+        }
+    }
+    if broken {
+        c.closing = true
+        for i in c.part..c.parts.len() {
+            if c.parts[i].last { finished += 1 }
+        }
+        c.sent = c.tx.len()
+        c.part = c.parts.len()
+    }
+    if c.sent == c.tx.len() && c.part == c.parts.len() {
+        c.tx.clear()
+        c.parts.clear()
+        c.sent = 0
+        c.part = 0
+    }
+    finished
+}
+
+priv fn Worker.watch(mut w: Worker, i: u64) needs { std.sys.Poll } {
+    let c = w.conns[i]
+    let raw = c.fd
+    let was = c.watched
+    let next: u8 = if c.unsent() > 0 {
+        2
+    } else if c.ended || (!(c.phase is .Ready) && c.rx.len() - c.pos > MAX_WAITING_BYTES) {
+        0
+    } else {
+        1
+    }
+    if next == was { return }
+    let token = std.sys.Token { raw: i + 1 }
+    let interest = std.sys.Interest.of(if next == 2 { .Writable } else { .Readable })
+    let ok = try {
+        if next == 0 {
+            std.sys.Poll.deregister(mut w.poller, raw)?
+        } else if was == 0 {
+            std.sys.Poll.register(mut w.poller, raw, token, interest)?
+        } else {
+            std.sys.Poll.modify(mut w.poller, raw, token, interest)?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    w.conns[i].watched = next
+    if !ok { w.conns[i].closing = true }
+}
+
+priv fn Worker.drop_conn(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    if w.conns[i].watched != 0 {
+        let _ = try { std.sys.Poll.deregister(mut w.poller, w.conns[i].fd)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    std.sys.Net.close_quiet(std.os.from_raw(w.conns[i].fd))
+    if !(w.conns[i].phase is .Ready) { w.waiting -= 1 }
+    for n in w.conns[i].part..w.conns[i].parts.len() {
+        if w.conns[i].parts[n].last { w.unpin += 1 }
+    }
+    w.conns[i] = conn_new(-1)
+    w.conns[i].open = false
+    w.free.push(i)
+    w.live -= 1
+}
+
+/// Gives back large buffers of connections that have nothing in them.
+priv fn Worker.shrink(mut w: Worker) -> bool {
+    let shrunk = false
+    for i in 0..w.conns.len() {
+        if w.conns[i].tx.cap() > KEPT_BUFFER_BYTES && w.conns[i].tx.len() == 0 {
+            w.conns[i].tx = std.bytes.Bytes.with_capacity(1024)
+            shrunk = true
+        }
+        if w.conns[i].rx.cap() > KEPT_BUFFER_BYTES && w.conns[i].pos == w.conns[i].rx.len() && w.conns[i].phase is .Ready {
+            w.conns[i].rx = std.bytes.Bytes.with_capacity(8192)
+            w.conns[i].pos = 0
+            shrunk = true
+        }
+    }
+    shrunk
+}
+
+/// Sends what connection `i` has, and closes it when it is done.
+priv fn Worker.settle(mut w: Worker, i: u64, shared: std.sync.Shared<std.sync.Mutex<ServerState>>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if !w.conns[i].open { return }
+    w.unpin += conn_send(mut w.conns[i])
+    w.watch(i)
+    let unsent = w.conns[i].unsent() > 0 || w.conns[i].unsaved > 0
+    let idle = w.conns[i].phase is .Ready && !unsent
+    let more = w.conns[i].phase is .Ready && w.conns[i].unsent() == 0 && !w.conns[i].closing
+        && next_frame(mut w.conns[i]) is .Some(_)
+    if (w.conns[i].closing && !unsent) || (w.conns[i].ended && idle && !more) {
+        w.drop_conn(i)
+        std.sync.Shared.with_mutex(shared, { mut st => st.admin.metrics.active_connections -= 1 })
+    } else if more {
+        w.list(i)
+    }
+}
+
+/// Everything these answers refer to is saved, so they can go out.
+priv fn Worker.answer(mut w: Worker, move answers: Vec<Answer>) needs { std.sys.Fs } {
+    for a in move answers {
+        let resp = a.resp
+        let has_reads = resp.reads.len() > 0
+        let pieces = if has_reads { leave_gaps(mut resp) } else { [] }
+        if pieces.len() > 0 {
+            let gaps = encode_with_gaps(resp, true, mut w.conns[a.conn].tx)
+            let n: u64 = 0
+            for g in gaps {
+                let left = g.1
+                while left > 0 {
+                    left -= pieces[n].len
+                    w.conns[a.conn].parts.push(FilePart { pos: g.0, fd: pieces[n].fd, at: pieces[n].at, len: pieces[n].len, last: n + 1 == pieces.len() })
+                    n += 1
+                }
+            }
+            continue
+        }
+        if has_reads {
+            fill_from_disk(mut resp)
+            w.unpin += 1
+        }
+        encode_prepared_kafka_response_into(resp, mut w.conns[a.conn].tx)
+    }
+}
+
+/// Answers now if everything up to `target` is saved. If not, the saver is asked to do it.
+priv fn Worker.answer_saved(
+    mut w: Worker,
+    links: Links,
+    wakers: Vec<std.sys.Waker>,
+    target: u64,
+    move answers: Vec<Answer>,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if w.parked.len() == 0 && target <= w.saved {
+        w.answer(move answers)
+        return
+    }
+    if !w.has_saver {
+        w.saved = save_up_to(links.shared, links.writer, target)
+        w.answer(move answers)
+        return
+    }
+    let count = answers.len()
+    let turn = std.sync.Shared.with_mutex(links.board, { mut b => b.ask(w.number, target, count) })
+    if turn is .Wait { wake: true } {
+        wakers[wakers.len() - 1].wake()
+    } else if turn is .Saved {
+        w.saved = std.num.max(w.saved, target)
+    }
+    if w.parked.len() == 0 && target <= w.saved {
+        w.answer(move answers)
+        return
+    }
+    for a in answers { w.conns[a.conn].unsaved += 1 }
+    w.parked.push(Parked { target: target, answers: move answers })
+}
+
+/// Sends the parked answers whose entries are saved by now.
+priv fn Worker.release_parked(mut w: Worker, links: Links) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    w.saved = std.num.max(w.saved, std.sync.Shared.with_mutex(links.board, { mut b => b.saved }))
+    if w.parked[0].target > w.saved { return }
+    let rest: Vec<Parked> = []
+    let touched: Vec<u64> = []
+    for p in move std.mem.take(mut w.parked) {
+        if p.target > w.saved {
+            rest.push(move p)
+            continue
+        }
+        for a in p.answers {
+            w.conns[a.conn].unsaved -= 1
+            touched.push(a.conn)
+        }
+        w.answer(move p.answers)
+    }
+    w.parked = rest
+    for i in touched { w.settle(i, links.shared) }
+}
+
+/// One round over the listed connections.
+priv fn Worker.round(mut w: Worker, links: Links, wakers: Vec<std.sys.Waker>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let work = std.mem.take(mut w.work)
+    let jobs: Vec<Job> = Vec.with_capacity(work.len())
+    let joins: Vec<u64> = []
+    let now = std.perf.now_ns()
+    for i in work {
+        w.conns[i].listed = false
+        if w.conns[i].readable { conn_receive(mut w.conns[i]) }
+        if w.conns[i].phase is .Ready {
+            conn_jobs(i, mut w.conns[i], w.require_auth, mut jobs)
+        } else if w.conns[i].due <= now {
+            if w.conns[i].phase is .JoinWait {
+                joins.push(i)
+            } else {
+                let start = w.conns[i].wait_start
+                let end = w.conns[i].wait_end
+                let prepared = prepare_kafka_frame(w.conns[i].rx.view_range(start, end))
+                w.conns[i].phase = .Ready
+                w.waiting -= 1
+                jobs.push(Job { conn: i, prepared: prepared, start: start, end: end, retry: true, sasl: .None, join: .None })
+            }
+        }
+    }
+    if jobs.len() > 0 || joins.len() > 0 {
+        let answers: Vec<Answer> = []
+        let target = std.sync.Shared.with_mutex(links.shared, {
+            mut st => {
+                answers = run_jobs(mut st, mut w, move jobs, now)
+                for i in joins {
+                    if poll_join(mut st, mut w.conns[i], now) is .Some(resp) {
+                        w.waiting -= 1
+                        answers.push(Answer { conn: i, resp: resp })
+                    }
+                }
+                st.log.queued
+            }
+        })
+        w.answer_saved(links, wakers, target, move answers)
+    }
+    for i in work { w.settle(i, links.shared) }
+}
+
+priv fn Worker.note(
+    mut w: Worker,
+    events: Vec<std.sys.PollEvent>,
+    inboxes: std.sync.Shared<std.sync.Mutex<Inboxes>>,
+) {
+    for e in events {
+        if e.token.raw == WAKE_TOKEN {
+            let fresh = std.sync.Shared.with_mutex(inboxes, { mut b => std.mem.take(mut b.waiting[w.number]) })
+            for fd in fresh { w.adopt(fd) }
+        } else {
+            let i = e.token.raw - 1
+            if e.readable { w.conns[i].readable = true }
+            w.list(i)
+        }
+    }
+}
+
+/// Serves connections until there are none left, or for good if `inboxes` can bring new ones.
+pub fn Worker.run(
+    mut w: Worker,
+    links: Links,
+    // One for each worker, and one for the saver if there is one.
+    wakers: Vec<std.sys.Waker>,
+    forever: bool,
+) needs { Cpu, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(512)
+    let spin_until: u64 = 0
+    let may_shrink = false
+    while forever || w.live > 0 {
+        let now = std.perf.now_ns()
+        let due: u64 = std.u64.MAX
+        if w.waiting > 0 {
+            for c in w.conns {
+                if c.open && !(c.phase is .Ready) && c.due < due { due = c.due }
+            }
+        }
+        let timeout: Option<u64> = if w.work.len() > 0 || now < spin_until {
+            .Some(0)
+        } else if due != std.u64.MAX {
+            .Some(due.saturating_sub(now))
+        } else if may_shrink {
+            .Some(IDLE_NS)
+        } else {
+            .None
+        }
+        if timeout is .Some(0) { let_others_run() }
+        let polled = try { std.sys.Poll.wait(mut w.poller, mut events, timeout)?; true } catch { std.sys.IoError { .. } => false }
+        if !polled { events.clear() }
+        if events.len() == 0 && timeout is .Some(IDLE_NS) { may_shrink = w.shrink() }
+        w.note(events, links.inboxes)
+        if w.waiting > 0 {
+            let at = std.perf.now_ns()
+            for i in 0..w.conns.len() {
+                if w.conns[i].open && !(w.conns[i].phase is .Ready) && w.conns[i].due <= at { w.list(i) }
+            }
+        }
+        if w.parked.len() > 0 { w.release_parked(links) }
+        if w.work.len() > 0 {
+            w.round(links, wakers)
+            spin_until = std.perf.now_ns() + if w.parked.len() > 0 { SAVE_SPIN_NS } else { SPIN_NS }
+            may_shrink = true
+        }
+        if w.unpin > 0 && w.work.len() == 0 {
+            std.sync.Shared.with_mutex(links.shared, { mut st => st.log.readers -= w.unpin })
+            w.unpin = 0
+        }
+    }
+}

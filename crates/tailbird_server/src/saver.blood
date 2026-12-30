@@ -1,0 +1,118 @@
+namespace tailbird_server
+
+// One thread saves for all workers, so that senders share a sync however they are spread. While it
+// syncs, the workers go on with new requests, and those make up the next sync.
+
+const MIN_GATHER_NS: u64 = 50000
+const MAX_GATHER_NS: u64 = 1000000
+
+/// What the workers and the saver tell each other.
+pub struct SaveBoard {
+    /// How many entries are saved.
+    saved: u64
+    /// How many answers wait for the next sync.
+    waiting: u64
+    /// About how many answers one sync can serve if it waits for all who send at the same time.
+    crowd: u64
+    /// How long the last sync took.
+    sync_ns: u64
+    busy: bool
+    /// Which workers have answers that wait.
+    parked: Vec<bool>
+}
+
+pub enum SaveTurn { Saved, Wait { wake: bool } }
+
+pub fn SaveBoard.new(workers: u64) -> SaveBoard {
+    let parked: Vec<bool> = Vec.with_capacity(workers)
+    for _ in 0..workers { parked.push(false) }
+    SaveBoard { saved: 0, waiting: 0, crowd: 0, sync_ns: 0, busy: false, parked: parked }
+}
+
+/// What a worker does with `count` answers that need the first `target` entries saved.
+fn SaveBoard.ask(mut b: SaveBoard, worker: u64, target: u64, count: u64) -> SaveTurn {
+    if b.saved >= target { return .Saved }
+    let first = b.waiting == 0
+    b.waiting += count
+    b.parked[worker] = true
+    .Wait { wake: !b.busy && (first || b.waiting >= b.crowd) }
+}
+
+/// Notes that a sync for `count` answers is over, and returns the workers to wake.
+fn SaveBoard.done(mut b: SaveBoard, saved: u64, count: u64, took: u64) -> Vec<u64> {
+    b.saved = std.num.max(b.saved, saved)
+    b.sync_ns = took
+    b.crowd = count + b.waiting
+    b.busy = false
+    let out: Vec<u64> = []
+    for i in 0..b.parked.len() {
+        if b.parked[i] {
+            out.push(i)
+            b.parked[i] = false
+        }
+    }
+    out
+}
+
+/// How much longer to wait for senders that sent along with the others last time.
+priv fn SaveBoard.gather_ns(b: SaveBoard) -> u64 {
+    if b.waiting >= b.crowd { 0 } else { std.num.clamp(b.sync_ns / 2, MIN_GATHER_NS, MAX_GATHER_NS) }
+}
+
+fn run_saver(
+    move shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    move writer: std.sync.Shared<std.sync.Mutex<LogWriter>>,
+    move board: std.sync.Shared<std.sync.Mutex<SaveBoard>>,
+    move poller: std.sys.Poller,
+    wakers: Vec<std.sys.Waker>,
+) needs { std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    defer std.sync.Shared.release_mutex(move shared)
+    defer std.sync.Shared.release_mutex(move writer)
+    defer std.sync.Shared.release_mutex(move board)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    while true {
+        let look = std.sync.Shared.with_mutex(board, { mut b => (b.busy || b.waiting == 0, b.gather_ns()) })
+        if look.0 {
+            let _ = try { std.sys.Poll.wait(mut poller, mut events, .None)?; true } catch { std.sys.IoError { .. } => false }
+            continue
+        }
+        let left = look.1
+        let give_up = std.perf.now_ns() + left
+        while left > 0 {
+            let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(left))?; true } catch { std.sys.IoError { .. } => false }
+            let full = std.sync.Shared.with_mutex(board, { mut b => b.waiting >= b.crowd })
+            left = if full { 0 } else { give_up.saturating_sub(std.perf.now_ns()) }
+        }
+        let count: Option<u64> = std.sync.Shared.with_mutex(board, {
+            mut b => if b.busy { .None } else {
+                b.busy = true
+                .Some(std.mem.take(mut b.waiting))
+            }
+        })
+        let .Some(n) = count else { continue }
+        let start = std.perf.now_ns()
+        let saved = save_up_to(shared, writer, std.u64.MAX)
+        let took = std.perf.now_ns() - start
+        for i in std.sync.Shared.with_mutex(board, { mut b => b.done(saved, n, took) }) { wakers[i].wake() }
+    }
+}
+
+test "a save board counts who waits, wakes the saver once, and wakes the workers that wait" {
+    let b = SaveBoard.new(2)
+    assert match b.ask(0, 5, 3) { .Wait { wake } => wake, _ => false }
+    // the saver knows already, and nobody else is expected
+    b.crowd = 9
+    assert match b.ask(1, 6, 1) { .Wait { wake } => !wake, _ => false }
+    assert b.waiting == 4 && b.gather_ns() == MIN_GATHER_NS
+    // the last one expected ends the wait
+    assert match b.ask(1, 7, 5) { .Wait { wake } => wake, _ => false }
+    assert b.gather_ns() == 0
+    b.busy = true
+    b.waiting = 0
+    // this one came too late for the sync that runs, so it waits for the next
+    assert match b.ask(0, 8, 2) { .Wait { wake } => !wake, _ => false }
+    assert b.done(7, 9, 400000) == [0, 1]
+    assert b.waiting == 2 && b.crowd == 11 && b.gather_ns() == 200000
+    assert match b.ask(0, 7, 1) { .Saved => true, _ => false }
+    assert match b.ask(0, 8, 1) { .Wait { .. } => true, _ => false }
+}
