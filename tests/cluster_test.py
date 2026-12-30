@@ -1,19 +1,10 @@
 #!/usr/bin/env python3
 """cluster_test.py KAFKA_PORT HTTP_PORT FOLDER [SERVER]: runs clusters of three servers, stops some, and checks that nothing confirmed is lost."""
 import concurrent.futures, itertools, os, signal, urllib.error, urllib.request
+from ports import free_ports
 from restart_test import *
 
 servers = []
-
-
-def free_ports(n):
-    socks = [socket.socket() for _ in range(n)]
-    for s in socks:
-        s.bind(("127.0.0.1", 0))
-    ports = [s.getsockname()[1] for s in socks]
-    for s in socks:
-        s.close()
-    return ports
 
 
 class Cluster:

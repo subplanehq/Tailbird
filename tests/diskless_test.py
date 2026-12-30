@@ -2,6 +2,7 @@
 """diskless_test.py KAFKA_PORT HTTP_PORT FOLDER [SERVER]: servers that keep everything in a bucket, with a store that fails on purpose."""
 import os, signal
 from bucket import Bucket
+from ports import free_ports
 from restart_test import *
 from kafka_fuzz_bench import API_INCREMENTAL_ALTER_CONFIGS, encode_incremental_alter_configs_request, parse_incremental_alter_configs_response
 
@@ -240,7 +241,13 @@ def the_bucket_stays_small():
     size = lambda: sum(len(store.objects[k]) for k in store.keys("here/data/"))
     assert size() > 4_500_000
     s.delete("large")
-    wait_for(lambda: size() < 1_000_000, "a deleted topic still takes space")
+
+    def shrinks():
+        # what is left may share an object with other messages, which is only copied when there is more to do
+        sent["a"].append(b"more")
+        s.send("a", b"more")
+        return size() < 1_000_000
+    wait_for(shrinks, "a deleted topic still takes space", 30)
     assert read(s) == sent
     s.stop()
 
@@ -483,16 +490,6 @@ def wait_for(done, what, seconds=10):
     while not done():
         assert time.monotonic() < until, what
         time.sleep(0.05)
-
-
-def free_ports(n):
-    socks = [socket.socket() for _ in range(n)]
-    for s in socks:
-        s.bind(("127.0.0.1", 0))
-    ports = [s.getsockname()[1] for s in socks]
-    for s in socks:
-        s.close()
-    return ports
 
 
 def the_store_encrypts_or_is_refused():

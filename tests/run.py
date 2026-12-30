@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Runs the tests that need a server against ./tailbird, side by side, each on its own server and empty folder."""
 import concurrent.futures, os, pathlib, socket, subprocess, sys, tempfile, time
+import ports
 from bucket import Bucket
 
 here = pathlib.Path(__file__).resolve().parent
@@ -35,16 +36,6 @@ TESTS = {  # name: server flags (None: the script starts its own), script, its f
 }
 
 
-def free_ports(n):
-    socks = [socket.socket() for _ in range(n)]
-    for s in socks:
-        s.bind(("127.0.0.1", 0))
-    ports = [s.getsockname()[1] for s in socks]
-    for s in socks:
-        s.close()
-    return ports
-
-
 def answers(port):
     try:
         socket.create_connection(("127.0.0.1", port), 1).close()
@@ -58,12 +49,13 @@ def timed(*args):
     return *run(*args), time.monotonic() - began
 
 
-def run(test, kafka, http, folder):
+def run(test, kafka, http, first_port, folder):
+    env = {**os.environ, "TEST_PORTS": str(first_port)}
     flags, script, args, *only = test
     args = [a.format(kafka=kafka, http=http, folder=folder) for a in args]
     command = [sys.executable, "-B", here / script, *args]
     if flags is None:
-        r = subprocess.run(command, capture_output=True, text=True, timeout=300, env={**os.environ, "ONLY": " ".join(only[0] if only else [])})
+        r = subprocess.run(command, capture_output=True, text=True, timeout=300, env={**env, "ONLY": " ".join(only[0] if only else [])})
         return r.returncode == 0, r.stdout + r.stderr
     if "{store}" in flags:
         flags = [f.format(store=Bucket().url) for f in flags]
@@ -86,11 +78,14 @@ def run(test, kafka, http, folder):
 
 
 with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor() as pool:
-    ports, jobs = free_ports(2 * len(TESTS)), {}
+    jobs = {}
     for i, (name, test) in enumerate(TESTS.items()):
         folder = pathlib.Path(tmp, str(i))
         folder.mkdir()
-        jobs[name] = pool.submit(timed, test, *ports[2 * i:2 * i + 2], folder)
+        ports.mine = ports.FIRST + i * ports.EACH
+        kafka, http = ports.free_ports(2)
+        jobs[name] = pool.submit(timed, test, kafka, http, ports.mine + ports.used, folder)
+        ports.used = 0
     failed = False
     for name, job in jobs.items():
         ok, output, seconds = job.result()
