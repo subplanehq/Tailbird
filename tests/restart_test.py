@@ -3,7 +3,7 @@
 import pathlib, re, resource, socket, subprocess, sys, threading, time
 from e2e_kafka_test import *
 
-kafka, http, folder = int(sys.argv[1]), int(sys.argv[2]), pathlib.Path(sys.argv[3])
+kafka, web_port, folder = int(sys.argv[1]), int(sys.argv[2]), pathlib.Path(sys.argv[3])
 binary = sys.argv[4] if len(sys.argv) > 4 else pathlib.Path(__file__).resolve().parent.parent / "tailbird"
 
 started = []
@@ -14,7 +14,7 @@ class Server:
         limit = (lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))) if file_limit else None
         self.log = folder / f"{name}.log"
         # restore_signals=False: a write past the limit then fails, as on a full disk, instead of killing the server
-        self.process = subprocess.Popen([binary, "start", "--port", str(kafka), "--http-port", str(http), "--data-dir", folder / name, *flags],
+        self.process = subprocess.Popen([binary, "start", "--port", str(kafka), "--http-port", str(web_port), "--data-dir", folder / name, *flags],
                                         stdout=self.log.open("w"), stderr=subprocess.STDOUT, preexec_fn=limit, restore_signals=False)
         started.append(self.process)
         self.client = KafkaClient("127.0.0.1", kafka, 20)
@@ -128,6 +128,30 @@ def large_batches_in_memory():
     s.stop()
 
 
+def senders_that_share_a_sync_all_get_answers():
+    s = Server("shared", "--durable")
+    s.create("t")
+    slowest = []
+
+    def sender():
+        c = object.__new__(Server)
+        c.client = KafkaClient("127.0.0.1", kafka, 20)
+        c.client.connect()
+        for _ in range(20):
+            start = time.monotonic()
+            c.send("t", b"x" * 6000)
+            slowest.append(time.monotonic() - start)
+        c.client.close()
+
+    threads = [threading.Thread(target=sender) for _ in range(12)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(slowest) == 240 and sorted(slowest)[-12] < 0.5, f"answers waited {sorted(slowest)[-12]:.2f} s for a sync that was over"
+    s.stop()
+
+
 def full_disk_confirms_nothing():
     s = Server("full", "--durable", file_limit=600_000)
     s.create("t")
@@ -219,16 +243,21 @@ def damage_is_refused():
     assert s.process.wait(10) == 1 and "damaged" in s.log.read_text() and journal.read_bytes() == data
 
 
-failed = 0
-for test in (everything_survives, created_topics_list_their_settings, large_batches_in_memory, full_disk_confirms_nothing, many_senders_lose_nothing,
-             deleted_messages_free_the_disk, damage_is_refused):
-    try:
-        test()
-        print("ok:", test.__name__)
-    except Exception as e:
-        failed += 1
-        print("FAILED:", test.__name__, type(e).__name__, str(e)[:300])
-        for process in started:
-            process.kill()
-            process.wait()
-sys.exit(failed > 0)
+def run_tests(*tests):
+    failed = 0
+    for test in tests:
+        try:
+            test()
+            print("ok:", test.__name__)
+        except Exception as e:
+            failed += 1
+            print("FAILED:", test.__name__, type(e).__name__, str(e)[:300])
+            for process in started:
+                process.kill()
+                process.wait()
+    return failed > 0
+
+
+if __name__ == "__main__":
+    sys.exit(run_tests(everything_survives, created_topics_list_their_settings, large_batches_in_memory, senders_that_share_a_sync_all_get_answers, full_disk_confirms_nothing,
+                       many_senders_lose_nothing, deleted_messages_free_the_disk, damage_is_refused))
