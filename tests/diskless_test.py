@@ -90,6 +90,34 @@ def nothing_is_confirmed_while_the_bucket_is_down():
     s.stop()
 
 
+def readers_never_wait_and_see_only_what_is_confirmed():
+    store = Bucket()
+    s = start(store, "readers")
+    s.create("t")
+    s.send("t", b"before")
+    reader = KafkaClient("127.0.0.1", kafka, 20)
+    reader.connect()
+
+    def read(at):
+        part = parse_fetch_response(reader.request(API_FETCH, 12, encode_fetch_request("t", 0, at, max_wait_ms=0)))["responses"][0]["partitions"][0]
+        assert part["error_code"] == 0, part
+        return part["high_watermark"], [v for _, _, v in decode_record_batches(part["records"] or b"")]
+
+    store.down = True
+    other = threading.Thread(target=s.send, args=("t", b"during"))
+    other.start()
+    time.sleep(0.3)
+    began = time.monotonic()
+    for _ in range(20):
+        assert read(0) == (1, [b"before"]) and read(1) == (1, [])
+    assert time.monotonic() - began < 1, "reads wait for the bucket"
+    store.down = False
+    other.join(10)
+    assert read(1) == (2, [b"during"])
+    reader.close()
+    s.stop()
+
+
 def an_old_server_cannot_go_on():
     store = Bucket()
     s = start(store, "old")
@@ -158,6 +186,7 @@ def free_ports(n):
 
 if __name__ == "__main__":
     failed = run_tests(a_new_server_finds_everything_in_the_bucket, a_lost_answer_neither_loses_nor_repeats, nothing_is_confirmed_while_the_bucket_is_down,
+                       readers_never_wait_and_see_only_what_is_confirmed,
                        an_old_server_cannot_go_on, a_server_without_its_port_leaves_the_bucket_alone, damage_in_the_bucket_is_refused)
     for process in started:
         if process.poll() is None:

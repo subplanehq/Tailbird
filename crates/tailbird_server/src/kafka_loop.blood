@@ -607,6 +607,25 @@ priv fn Worker.advance_all(mut w: Worker, links: Links) needs { std.sys.Net, std
     }
 }
 
+/// Answers reads at once, unless an earlier request of their connection has to wait. In a bucket they
+/// show only what is confirmed. Returns the other answers.
+priv fn Worker.answer_reads(mut w: Worker, links: Links, move all: Vec<Answer>) -> Vec<Answer> needs { std.sys.Fs } {
+    let free: Vec<Answer> = []
+    let rest: Vec<Answer> = []
+    for a in move all {
+        if w.conns[a.conn].unsaved == 0 && a.resp.response is .Some(.Fetch(_)) {
+            free.push(move a)
+        } else {
+            // so that what follows on this connection waits too
+            w.conns[a.conn].unsaved += 1
+            rest.push(move a)
+        }
+    }
+    for a in rest { w.conns[a.conn].unsaved -= 1 }
+    w.answer(links, move free)
+    rest
+}
+
 /// Answers now if everything up to `target` is saved. If not, the saver is asked to do it.
 priv fn Worker.answer_saved(
     mut w: Worker,
@@ -614,8 +633,10 @@ priv fn Worker.answer_saved(
     wakers: Vec<std.sys.Waker>,
     target: u64,
     term: u64,
-    move answers: Vec<Answer>,
+    move all: Vec<Answer>,
 ) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let answers = if w.in_bucket { w.answer_reads(links, move all) } else { all }
+    if answers.len() == 0 && w.in_bucket { return }
     if w.parked.len() == 0 && target <= w.saved {
         w.answer(links, move answers)
         return

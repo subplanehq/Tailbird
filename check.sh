@@ -18,6 +18,11 @@ if [ $# -gt 0 ]; then
     for part in "$@"; do blood test "crates/tailbird_$part"; done
     exit
 fi
-blood test
-blood build tailbird_server.main --release -o tailbird
+# neither needs the other
+blood build tailbird_server.main --release -o tailbird &
+build=$!
+failed=0
+blood test || failed=1
+wait $build || failed=1
+[ $failed = 0 ] || exit 1
 tests/run.py

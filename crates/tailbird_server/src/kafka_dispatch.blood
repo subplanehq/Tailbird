@@ -1213,17 +1213,11 @@ fn direct_fetch_data(
     let .Some(ts) = state.broker.topics.get_view_str(topic) else { return .None }
     if partition < 0 || partition >= ts.config.partitions { return .None }
     let p = ts.partitions[partition.to_u64()]
-    let hwm = p.next_offset
     let log_start = p.log_start_offset
-    if fetch_offset < log_start || fetch_offset > hwm { return .None }
-    let lso = hwm
-    let oi: u64 = 0
-    while oi < p.ongoing.len() {
-        let first = p.ongoing[oi].first_offset
-        if first < lso { lso = first }
-        oi += 1
-    }
-    if lso < log_start { lso = log_start }
+    if fetch_offset < log_start || fetch_offset > p.next_offset { return .None }
+    let seen = state.broker.visible(p)
+    let hwm = seen.0
+    let lso = seen.1
     let records: Vec<u8> = []
     let pieces: Vec<DiskPiece> = []
     let batch_count = p.batches.len()
@@ -1235,7 +1229,7 @@ fn direct_fetch_data(
         while end_idx < batch_count {
             let b = p.batches[end_idx]
             // like Kafka, the first batch is always handed out: else one over the limit would block its reader for good
-            if total + b.size() > max_bytes.to_u64() && end_idx > start_idx { break }
+            if (total + b.size() > max_bytes.to_u64() && end_idx > start_idx) || b.base_offset >= hwm { break }
             total += b.size()
             on_disk = on_disk || b.place.len > 0
             end_idx += 1

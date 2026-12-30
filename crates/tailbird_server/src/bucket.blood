@@ -83,6 +83,9 @@ pub fn open_bucket(config: tailbird_types.ClusterConfig, options: BucketOptions)
         if ours { break }
     }
     sync_admin(mut state)
+    state.broker.holds_back = true
+    let all = state.broker.unconfirmed()
+    state.broker.confirm(all)
     state.log.lead = author.term
     state.cluster = .Some(ClusterView {
         nodes: [ClusterNode { id: config.node_id, host: options.host.clone(), kafka_port: config.kafka_port, cluster_port: 0 }]
@@ -136,7 +139,12 @@ fn run_bucket(
             }
         })
         let start = std.perf.now_ns()
-        let taken = std.sync.Shared.with_mutex(shared, { mut st => (st.log.take_flight(log.next, log.author), st.log.queued) })
+        let taken = std.sync.Shared.with_mutex(shared, {
+            mut st => {
+                let flight = st.log.take_flight(log.next, log.author)
+                (flight, st.log.queued, st.broker.unconfirmed())
+            }
+        })
         if taken.0 is .Some(f) {
             if !log.write(mut c, f) {
                 std.sys.Stdio.eprintln("tailbird stopped: another server took over the bucket")
@@ -147,6 +155,7 @@ fn run_bucket(
                 let messages = if f.data.len() > 0 { f.data[0..] } else { f.object[f.body_at..] }
                 std.sync.Shared.with_mutex(cache, { mut c => c.add_segment(id, messages) })
             }
+            std.sync.Shared.with_mutex(shared, { mut st => st.broker.confirm(taken.2) })
         }
         let took = std.perf.now_ns() - start
         for i in std.sync.Shared.with_mutex(board, { mut b => b.done(taken.1, count, took) }) { wakers[i].wake() }
