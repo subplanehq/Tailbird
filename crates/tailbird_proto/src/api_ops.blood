@@ -1,0 +1,777 @@
+namespace tailbird_proto
+
+priv fn ops_read_nullable_i32_vec(mut r: WireReader, flex: bool) -> Option<Vec<i32>> fails { ProtoError } {
+    let maybe_n: Option<u32> = codec_read_nullable_array_len(mut r, flex)?
+    if maybe_n is .Some(n) {
+        let out: Vec<i32> = Vec.with_capacity(codec_vec_cap(n))
+        let i: u32 = 0
+        while i < n {
+            out.push(r.read_i32()?)
+            i += 1
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn ops_write_nullable_i32_vec(mut w: WireWriter, items: Option<Vec<i32>>, flex: bool) {
+    if items is .Some(xs) {
+        codec_write_i32_vec(mut w, xs, flex)
+    } else {
+        codec_write_null_array(mut w, flex)
+    }
+}
+
+priv fn ops_read_quota_entities(mut r: WireReader, flex: bool) -> Vec<QuotaEntityData> fails { ProtoError } {
+    let n: u32 = codec_read_array_len(mut r, flex)?
+    let out: Vec<QuotaEntityData> = Vec.with_capacity(codec_vec_cap(n))
+    let i: u32 = 0
+    while i < n {
+        out.push(QuotaEntityData.decode(mut r, flex)?)
+        i += 1
+    }
+    out
+}
+
+priv fn ops_read_cursor(mut r: WireReader, flex: bool) -> Option<TopicPartitionCursor> fails { ProtoError } {
+    let marker: i8 = r.read_i8()?
+    if marker < 0 { return .None }
+    let topic_name: str = codec_read_str(mut r, flex)?
+    let partition_index: i32 = r.read_i32()?
+    codec_skip_tags(mut r, flex)?
+    .Some(TopicPartitionCursor { topic_name, partition_index })
+}
+
+priv fn ops_write_cursor(mut w: WireWriter, cursor: Option<TopicPartitionCursor>, flex: bool) {
+    if cursor is .Some(c) {
+        w.write_i8(1)
+        codec_write_str(mut w, c.topic_name, flex)
+        w.write_i32(c.partition_index)
+        codec_write_tags(mut w, flex)
+    } else {
+        w.write_i8(-1)
+    }
+}
+
+@derive(Eq, Show)
+pub struct DescribeLogDirsTopic {
+    pub topic: str
+    pub partitions: Vec<i32>
+}
+
+@derive(Eq, Show)
+pub struct DescribeLogDirsRequest {
+    pub topics: Option<Vec<DescribeLogDirsTopic>>
+}
+
+pub fn DescribeLogDirsRequest.decode(mut r: WireReader, version: i16) -> DescribeLogDirsRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_DESCRIBE_LOG_DIRS, version)
+    let maybe_n: Option<u32> = codec_read_nullable_array_len(mut r, flex)?
+    let topics: Option<Vec<DescribeLogDirsTopic>> = .None
+    if maybe_n is .Some(n) {
+        let items: Vec<DescribeLogDirsTopic> = Vec.with_capacity(codec_vec_cap(n))
+        let i: u32 = 0
+        while i < n {
+            let topic: str = codec_read_str(mut r, flex)?
+            let partitions: Vec<i32> = codec_read_i32_vec(mut r, flex)?
+            codec_skip_tags(mut r, flex)?
+            items.push(DescribeLogDirsTopic { topic, partitions })
+            i += 1
+        }
+        topics = .Some(items)
+    }
+    codec_skip_tags(mut r, flex)?
+    DescribeLogDirsRequest { topics }
+}
+
+pub fn DescribeLogDirsRequest.encode(req: DescribeLogDirsRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_DESCRIBE_LOG_DIRS, version)
+    if req.topics is .Some(topics) {
+        codec_write_array_len(mut w, topics.len(), flex)
+        for t in topics {
+            codec_write_str(mut w, t.topic, flex)
+            codec_write_i32_vec(mut w, t.partitions, flex)
+            codec_write_tags(mut w, flex)
+        }
+    } else {
+        codec_write_null_array(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Copy, Eq, Show)
+pub struct DescribeLogDirsPartition {
+    pub partition_index: i32
+    pub partition_size: i64
+    pub offset_lag: i64
+    pub is_future_key: bool
+}
+
+@derive(Eq, Show)
+pub struct DescribeLogDirsResponseTopic {
+    pub name: str
+    pub partitions: Vec<DescribeLogDirsPartition>
+}
+
+@derive(Eq, Show)
+pub struct DescribeLogDirsResult {
+    pub error_code: i16
+    pub log_dir: str
+    pub topics: Vec<DescribeLogDirsResponseTopic>
+    pub total_bytes: i64 = -1
+    pub usable_bytes: i64 = -1
+}
+
+@derive(Eq, Show)
+pub struct DescribeLogDirsResponse {
+    pub throttle_time_ms: i32
+    pub error_code: i16 = 0
+    pub results: Vec<DescribeLogDirsResult>
+}
+
+pub fn DescribeLogDirsResponse.decode(mut r: WireReader, version: i16) -> DescribeLogDirsResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_DESCRIBE_LOG_DIRS, version)
+    let throttle_time_ms: i32 = r.read_i32()?
+    let error_code: i16 = if version >= 3 { r.read_i16()? } else { 0 }
+    let rn: u32 = codec_read_array_len(mut r, flex)?
+    let results: Vec<DescribeLogDirsResult> = Vec.with_capacity(codec_vec_cap(rn))
+    let ri: u32 = 0
+    while ri < rn {
+        let res_error_code: i16 = r.read_i16()?
+        let log_dir: str = codec_read_str(mut r, flex)?
+        let tn: u32 = codec_read_array_len(mut r, flex)?
+        let topics: Vec<DescribeLogDirsResponseTopic> = Vec.with_capacity(codec_vec_cap(tn))
+        let ti: u32 = 0
+        while ti < tn {
+            let name: str = codec_read_str(mut r, flex)?
+            let pn: u32 = codec_read_array_len(mut r, flex)?
+            let partitions: Vec<DescribeLogDirsPartition> = Vec.with_capacity(codec_vec_cap(pn))
+            let pi: u32 = 0
+            while pi < pn {
+                let partition_index: i32 = r.read_i32()?
+                let partition_size: i64 = r.read_i64()?
+                let offset_lag: i64 = r.read_i64()?
+                let is_future_key: bool = r.read_bool()?
+                codec_skip_tags(mut r, flex)?
+                partitions.push(DescribeLogDirsPartition {
+                    partition_index
+                    partition_size
+                    offset_lag
+                    is_future_key
+                })
+                pi += 1
+            }
+            codec_skip_tags(mut r, flex)?
+            topics.push(DescribeLogDirsResponseTopic { name, partitions })
+            ti += 1
+        }
+        let total_bytes: i64 = if version >= 4 { r.read_i64()? } else { -1 }
+        let usable_bytes: i64 = if version >= 4 { r.read_i64()? } else { -1 }
+        codec_skip_tags(mut r, flex)?
+        results.push(DescribeLogDirsResult {
+            error_code: res_error_code
+            log_dir
+            topics
+            total_bytes
+            usable_bytes
+        })
+        ri += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    DescribeLogDirsResponse { throttle_time_ms, error_code, results }
+}
+
+pub fn DescribeLogDirsResponse.encode(resp: DescribeLogDirsResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_DESCRIBE_LOG_DIRS, version)
+    w.write_i32(resp.throttle_time_ms)
+    if version >= 3 { w.write_i16(resp.error_code) }
+    codec_write_array_len(mut w, resp.results.len(), flex)
+    for res in resp.results {
+        w.write_i16(res.error_code)
+        codec_write_str(mut w, res.log_dir, flex)
+        codec_write_array_len(mut w, res.topics.len(), flex)
+        for t in res.topics {
+            codec_write_str(mut w, t.name, flex)
+            codec_write_array_len(mut w, t.partitions.len(), flex)
+            for p in t.partitions {
+                w.write_i32(p.partition_index)
+                w.write_i64(p.partition_size)
+                w.write_i64(p.offset_lag)
+                w.write_bool(p.is_future_key)
+                codec_write_tags(mut w, flex)
+            }
+            codec_write_tags(mut w, flex)
+        }
+        if version >= 4 {
+            w.write_i64(res.total_bytes)
+            w.write_i64(res.usable_bytes)
+        }
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct QuotaComponentData {
+    pub entity_type: str
+    pub match_type: i8
+    pub match_value: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct QuotaEntityData {
+    pub entity_type: str
+    pub entity_name: Option<str>
+}
+
+pub fn QuotaEntityData.decode(mut r: WireReader, flex: bool) -> QuotaEntityData fails { ProtoError } {
+    let entity_type: str = codec_read_str(mut r, flex)?
+    let entity_name: Option<str> = codec_read_nullable_str(mut r, flex)?
+    codec_skip_tags(mut r, flex)?
+    QuotaEntityData { entity_type, entity_name }
+}
+
+pub fn QuotaEntityData.encode(entity: QuotaEntityData, mut w: WireWriter, flex: bool) {
+    codec_write_str(mut w, entity.entity_type, flex)
+    codec_write_nullable_str(mut w, entity.entity_name, flex)
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct QuotaValueData {
+    pub key: str
+    pub value: f64
+}
+
+@derive(Eq, Show)
+pub struct QuotaEntryData {
+    pub entity: Vec<QuotaEntityData>
+    pub values: Vec<QuotaValueData>
+}
+
+@derive(Eq, Show)
+pub struct DescribeClientQuotasRequest {
+    pub components: Vec<QuotaComponentData>
+    pub strict: bool
+}
+
+pub fn DescribeClientQuotasRequest.decode(mut r: WireReader, version: i16) -> DescribeClientQuotasRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_DESCRIBE_CLIENT_QUOTAS, version)
+    let cn: u32 = codec_read_array_len(mut r, flex)?
+    let components: Vec<QuotaComponentData> = Vec.with_capacity(codec_vec_cap(cn))
+    let ci: u32 = 0
+    while ci < cn {
+        let entity_type: str = codec_read_str(mut r, flex)?
+        let match_type: i8 = r.read_i8()?
+        let match_value: Option<str> = codec_read_nullable_str(mut r, flex)?
+        codec_skip_tags(mut r, flex)?
+        components.push(QuotaComponentData { entity_type, match_type, match_value })
+        ci += 1
+    }
+    let strict: bool = r.read_bool()?
+    codec_skip_tags(mut r, flex)?
+    DescribeClientQuotasRequest { components, strict }
+}
+
+pub fn DescribeClientQuotasRequest.encode(req: DescribeClientQuotasRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_DESCRIBE_CLIENT_QUOTAS, version)
+    codec_write_array_len(mut w, req.components.len(), flex)
+    for c in req.components {
+        codec_write_str(mut w, c.entity_type, flex)
+        w.write_i8(c.match_type)
+        codec_write_nullable_str(mut w, c.match_value, flex)
+        codec_write_tags(mut w, flex)
+    }
+    w.write_bool(req.strict)
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct DescribeClientQuotasResponse {
+    pub throttle_time_ms: i32
+    pub error_code: i16
+    pub error_message: Option<str>
+    pub entries: Option<Vec<QuotaEntryData>>
+}
+
+pub fn DescribeClientQuotasResponse.decode(mut r: WireReader, version: i16) -> DescribeClientQuotasResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_DESCRIBE_CLIENT_QUOTAS, version)
+    let throttle_time_ms: i32 = r.read_i32()?
+    let error_code: i16 = r.read_i16()?
+    let error_message: Option<str> = codec_read_nullable_str(mut r, flex)?
+    let maybe_en: Option<u32> = codec_read_nullable_array_len(mut r, flex)?
+    let entries: Option<Vec<QuotaEntryData>> = .None
+    if maybe_en is .Some(en) {
+        let items: Vec<QuotaEntryData> = Vec.with_capacity(codec_vec_cap(en))
+        let ei: u32 = 0
+        while ei < en {
+            let entity: Vec<QuotaEntityData> = ops_read_quota_entities(mut r, flex)?
+            let vn: u32 = codec_read_array_len(mut r, flex)?
+            let values: Vec<QuotaValueData> = Vec.with_capacity(codec_vec_cap(vn))
+            let vi: u32 = 0
+            while vi < vn {
+                let key: str = codec_read_str(mut r, flex)?
+                let value: f64 = std.f64.from_bits(r.read_u64()?)
+                codec_skip_tags(mut r, flex)?
+                values.push(QuotaValueData { key, value })
+                vi += 1
+            }
+            codec_skip_tags(mut r, flex)?
+            items.push(QuotaEntryData { entity, values })
+            ei += 1
+        }
+        entries = .Some(items)
+    }
+    codec_skip_tags(mut r, flex)?
+    DescribeClientQuotasResponse { throttle_time_ms, error_code, error_message, entries }
+}
+
+pub fn DescribeClientQuotasResponse.encode(resp: DescribeClientQuotasResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_DESCRIBE_CLIENT_QUOTAS, version)
+    w.write_i32(resp.throttle_time_ms)
+    w.write_i16(resp.error_code)
+    codec_write_nullable_str(mut w, resp.error_message, flex)
+    if resp.entries is .Some(entries) {
+        codec_write_array_len(mut w, entries.len(), flex)
+        for e in entries {
+            codec_write_array_len(mut w, e.entity.len(), flex)
+            for entity in e.entity {
+                entity.encode(mut w, flex)
+            }
+            codec_write_array_len(mut w, e.values.len(), flex)
+            for v in e.values {
+                codec_write_str(mut w, v.key, flex)
+                w.write_u64(std.f64.to_bits(v.value))
+                codec_write_tags(mut w, flex)
+            }
+            codec_write_tags(mut w, flex)
+        }
+    } else {
+        codec_write_null_array(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct AlterClientQuotasOp {
+    pub key: str
+    pub value: f64
+    pub remove: bool
+}
+
+@derive(Eq, Show)
+pub struct AlterClientQuotasEntry {
+    pub entity: Vec<QuotaEntityData>
+    pub ops: Vec<AlterClientQuotasOp>
+}
+
+@derive(Eq, Show)
+pub struct AlterClientQuotasRequest {
+    pub entries: Vec<AlterClientQuotasEntry>
+    pub validate_only: bool
+}
+
+pub fn AlterClientQuotasRequest.decode(mut r: WireReader, version: i16) -> AlterClientQuotasRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_ALTER_CLIENT_QUOTAS, version)
+    let en: u32 = codec_read_array_len(mut r, flex)?
+    let entries: Vec<AlterClientQuotasEntry> = Vec.with_capacity(codec_vec_cap(en))
+    let ei: u32 = 0
+    while ei < en {
+        let entity: Vec<QuotaEntityData> = ops_read_quota_entities(mut r, flex)?
+        let on: u32 = codec_read_array_len(mut r, flex)?
+        let ops: Vec<AlterClientQuotasOp> = Vec.with_capacity(codec_vec_cap(on))
+        let oi: u32 = 0
+        while oi < on {
+            let key: str = codec_read_str(mut r, flex)?
+            let value: f64 = std.f64.from_bits(r.read_u64()?)
+            let remove: bool = r.read_bool()?
+            codec_skip_tags(mut r, flex)?
+            ops.push(AlterClientQuotasOp { key, value, remove })
+            oi += 1
+        }
+        codec_skip_tags(mut r, flex)?
+        entries.push(AlterClientQuotasEntry { entity, ops })
+        ei += 1
+    }
+    let validate_only: bool = r.read_bool()?
+    codec_skip_tags(mut r, flex)?
+    AlterClientQuotasRequest { entries, validate_only }
+}
+
+pub fn AlterClientQuotasRequest.encode(req: AlterClientQuotasRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_ALTER_CLIENT_QUOTAS, version)
+    codec_write_array_len(mut w, req.entries.len(), flex)
+    for e in req.entries {
+        codec_write_array_len(mut w, e.entity.len(), flex)
+        for entity in e.entity {
+            entity.encode(mut w, flex)
+        }
+        codec_write_array_len(mut w, e.ops.len(), flex)
+        for op in e.ops {
+            codec_write_str(mut w, op.key, flex)
+            w.write_u64(std.f64.to_bits(op.value))
+            w.write_bool(op.remove)
+            codec_write_tags(mut w, flex)
+        }
+        codec_write_tags(mut w, flex)
+    }
+    w.write_bool(req.validate_only)
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct AlterClientQuotasEntryResponse {
+    pub error_code: i16
+    pub error_message: Option<str>
+    pub entity: Vec<QuotaEntityData>
+}
+
+@derive(Eq, Show)
+pub struct AlterClientQuotasResponse {
+    pub throttle_time_ms: i32
+    pub entries: Vec<AlterClientQuotasEntryResponse>
+}
+
+pub fn AlterClientQuotasResponse.decode(mut r: WireReader, version: i16) -> AlterClientQuotasResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_ALTER_CLIENT_QUOTAS, version)
+    let throttle_time_ms: i32 = r.read_i32()?
+    let en: u32 = codec_read_array_len(mut r, flex)?
+    let entries: Vec<AlterClientQuotasEntryResponse> = Vec.with_capacity(codec_vec_cap(en))
+    let ei: u32 = 0
+    while ei < en {
+        let error_code: i16 = r.read_i16()?
+        let error_message: Option<str> = codec_read_nullable_str(mut r, flex)?
+        let entity: Vec<QuotaEntityData> = ops_read_quota_entities(mut r, flex)?
+        codec_skip_tags(mut r, flex)?
+        entries.push(AlterClientQuotasEntryResponse { error_code, error_message, entity })
+        ei += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    AlterClientQuotasResponse { throttle_time_ms, entries }
+}
+
+pub fn AlterClientQuotasResponse.encode(resp: AlterClientQuotasResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_ALTER_CLIENT_QUOTAS, version)
+    w.write_i32(resp.throttle_time_ms)
+    codec_write_array_len(mut w, resp.entries.len(), flex)
+    for e in resp.entries {
+        w.write_i16(e.error_code)
+        codec_write_nullable_str(mut w, e.error_message, flex)
+        codec_write_array_len(mut w, e.entity.len(), flex)
+        for entity in e.entity {
+            entity.encode(mut w, flex)
+        }
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct DescribeProducersTopicRequest {
+    pub name: str
+    pub partition_indexes: Vec<i32>
+}
+
+@derive(Eq, Show)
+pub struct DescribeProducersRequest {
+    pub topics: Vec<DescribeProducersTopicRequest>
+}
+
+pub fn DescribeProducersRequest.decode(mut r: WireReader, version: i16) -> DescribeProducersRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_DESCRIBE_PRODUCERS, version)
+    let tn: u32 = codec_read_array_len(mut r, flex)?
+    let topics: Vec<DescribeProducersTopicRequest> = Vec.with_capacity(codec_vec_cap(tn))
+    let ti: u32 = 0
+    while ti < tn {
+        let name: str = codec_read_str(mut r, flex)?
+        let partition_indexes: Vec<i32> = codec_read_i32_vec(mut r, flex)?
+        codec_skip_tags(mut r, flex)?
+        topics.push(DescribeProducersTopicRequest { name, partition_indexes })
+        ti += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    DescribeProducersRequest { topics }
+}
+
+pub fn DescribeProducersRequest.encode(req: DescribeProducersRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_DESCRIBE_PRODUCERS, version)
+    codec_write_array_len(mut w, req.topics.len(), flex)
+    for t in req.topics {
+        codec_write_str(mut w, t.name, flex)
+        codec_write_i32_vec(mut w, t.partition_indexes, flex)
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProducerState {
+    pub producer_id: i64
+    pub producer_epoch: i32
+    pub last_sequence: i32 = -1
+    pub last_timestamp: i64 = -1
+    pub coordinator_epoch: i32
+    pub current_txn_start_offset: i64 = -1
+}
+
+@derive(Eq, Show)
+pub struct DescribeProducersPartitionResponse {
+    pub partition_index: i32
+    pub error_code: i16
+    pub error_message: Option<str>
+    pub active_producers: Vec<ProducerState>
+}
+
+@derive(Eq, Show)
+pub struct DescribeProducersTopicResponse {
+    pub name: str
+    pub partitions: Vec<DescribeProducersPartitionResponse>
+}
+
+@derive(Eq, Show)
+pub struct DescribeProducersResponse {
+    pub throttle_time_ms: i32
+    pub topics: Vec<DescribeProducersTopicResponse>
+}
+
+pub fn DescribeProducersResponse.decode(mut r: WireReader, version: i16) -> DescribeProducersResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_DESCRIBE_PRODUCERS, version)
+    let throttle_time_ms: i32 = r.read_i32()?
+    let tn: u32 = codec_read_array_len(mut r, flex)?
+    let topics: Vec<DescribeProducersTopicResponse> = Vec.with_capacity(codec_vec_cap(tn))
+    let ti: u32 = 0
+    while ti < tn {
+        let name: str = codec_read_str(mut r, flex)?
+        let pn: u32 = codec_read_array_len(mut r, flex)?
+        let partitions: Vec<DescribeProducersPartitionResponse> = Vec.with_capacity(codec_vec_cap(pn))
+        let pi: u32 = 0
+        while pi < pn {
+            let partition_index: i32 = r.read_i32()?
+            let error_code: i16 = r.read_i16()?
+            let error_message: Option<str> = codec_read_nullable_str(mut r, flex)?
+            let an: u32 = codec_read_array_len(mut r, flex)?
+            let active_producers: Vec<ProducerState> = Vec.with_capacity(codec_vec_cap(an))
+            let ai: u32 = 0
+            while ai < an {
+                let producer_id: i64 = r.read_i64()?
+                let producer_epoch: i32 = r.read_i32()?
+                let last_sequence: i32 = r.read_i32()?
+                let last_timestamp: i64 = r.read_i64()?
+                let coordinator_epoch: i32 = r.read_i32()?
+                let current_txn_start_offset: i64 = r.read_i64()?
+                codec_skip_tags(mut r, flex)?
+                active_producers.push(ProducerState {
+                    producer_id
+                    producer_epoch
+                    last_sequence
+                    last_timestamp
+                    coordinator_epoch
+                    current_txn_start_offset
+                })
+                ai += 1
+            }
+            codec_skip_tags(mut r, flex)?
+            partitions.push(DescribeProducersPartitionResponse {
+                partition_index
+                error_code
+                error_message
+                active_producers
+            })
+            pi += 1
+        }
+        codec_skip_tags(mut r, flex)?
+        topics.push(DescribeProducersTopicResponse { name, partitions })
+        ti += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    DescribeProducersResponse { throttle_time_ms, topics }
+}
+
+pub fn DescribeProducersResponse.encode(resp: DescribeProducersResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_DESCRIBE_PRODUCERS, version)
+    w.write_i32(resp.throttle_time_ms)
+    codec_write_array_len(mut w, resp.topics.len(), flex)
+    for t in resp.topics {
+        codec_write_str(mut w, t.name, flex)
+        codec_write_array_len(mut w, t.partitions.len(), flex)
+        for p in t.partitions {
+            w.write_i32(p.partition_index)
+            w.write_i16(p.error_code)
+            codec_write_nullable_str(mut w, p.error_message, flex)
+            codec_write_array_len(mut w, p.active_producers.len(), flex)
+            for a in p.active_producers {
+                w.write_i64(a.producer_id)
+                w.write_i32(a.producer_epoch)
+                w.write_i32(a.last_sequence)
+                w.write_i64(a.last_timestamp)
+                w.write_i32(a.coordinator_epoch)
+                w.write_i64(a.current_txn_start_offset)
+                codec_write_tags(mut w, flex)
+            }
+            codec_write_tags(mut w, flex)
+        }
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct DescribeTopicPartitionsTopicRequest {
+    pub name: str
+}
+
+@derive(Eq, Show)
+pub struct TopicPartitionCursor {
+    pub topic_name: str
+    pub partition_index: i32
+}
+
+@derive(Eq, Show)
+pub struct DescribeTopicPartitionsRequest {
+    pub topics: Vec<DescribeTopicPartitionsTopicRequest>
+    pub response_partition_limit: i32 = 2000
+    pub cursor: Option<TopicPartitionCursor> = .None
+}
+
+pub fn DescribeTopicPartitionsRequest.decode(mut r: WireReader, version: i16) -> DescribeTopicPartitionsRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_DESCRIBE_TOPIC_PARTITIONS, version)
+    let tn: u32 = codec_read_array_len(mut r, flex)?
+    let topics: Vec<DescribeTopicPartitionsTopicRequest> = Vec.with_capacity(codec_vec_cap(tn))
+    let ti: u32 = 0
+    while ti < tn {
+        let name: str = codec_read_str(mut r, flex)?
+        codec_skip_tags(mut r, flex)?
+        topics.push(DescribeTopicPartitionsTopicRequest { name })
+        ti += 1
+    }
+    let response_partition_limit: i32 = r.read_i32()?
+    let cursor: Option<TopicPartitionCursor> = ops_read_cursor(mut r, flex)?
+    codec_skip_tags(mut r, flex)?
+    DescribeTopicPartitionsRequest { topics, response_partition_limit, cursor }
+}
+
+pub fn DescribeTopicPartitionsRequest.encode(req: DescribeTopicPartitionsRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_DESCRIBE_TOPIC_PARTITIONS, version)
+    codec_write_array_len(mut w, req.topics.len(), flex)
+    for t in req.topics {
+        codec_write_str(mut w, t.name, flex)
+        codec_write_tags(mut w, flex)
+    }
+    w.write_i32(req.response_partition_limit)
+    ops_write_cursor(mut w, req.cursor, flex)
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct DescribeTopicPartitionsPartitionResponse {
+    pub error_code: i16
+    pub partition_index: i32
+    pub leader_id: i32
+    pub leader_epoch: i32 = -1
+    pub replica_nodes: Vec<i32>
+    pub isr_nodes: Vec<i32>
+    pub eligible_leader_replicas: Option<Vec<i32>> = .None
+    pub last_known_elr: Option<Vec<i32>> = .None
+    pub offline_replicas: Vec<i32>
+}
+
+@derive(Eq, Show)
+pub struct DescribeTopicPartitionsTopicResponse {
+    pub error_code: i16
+    pub name: Option<str>
+    pub topic_id: Uuid
+    pub is_internal: bool
+    pub partitions: Vec<DescribeTopicPartitionsPartitionResponse>
+    pub topic_authorized_operations: i32 = -2147483648
+}
+
+@derive(Eq, Show)
+pub struct DescribeTopicPartitionsResponse {
+    pub throttle_time_ms: i32
+    pub topics: Vec<DescribeTopicPartitionsTopicResponse>
+    pub next_cursor: Option<TopicPartitionCursor> = .None
+}
+
+pub fn DescribeTopicPartitionsResponse.decode(mut r: WireReader, version: i16) -> DescribeTopicPartitionsResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_DESCRIBE_TOPIC_PARTITIONS, version)
+    let throttle_time_ms: i32 = r.read_i32()?
+    let tn: u32 = codec_read_array_len(mut r, flex)?
+    let topics: Vec<DescribeTopicPartitionsTopicResponse> = Vec.with_capacity(codec_vec_cap(tn))
+    let ti: u32 = 0
+    while ti < tn {
+        let error_code: i16 = r.read_i16()?
+        let name: Option<str> = codec_read_nullable_str(mut r, flex)?
+        let topic_id: Uuid = r.read_uuid()?
+        let is_internal: bool = r.read_bool()?
+        let pn: u32 = codec_read_array_len(mut r, flex)?
+        let partitions: Vec<DescribeTopicPartitionsPartitionResponse> = Vec.with_capacity(codec_vec_cap(pn))
+        let pi: u32 = 0
+        while pi < pn {
+            let perr: i16 = r.read_i16()?
+            let pidx: i32 = r.read_i32()?
+            let leader_id: i32 = r.read_i32()?
+            let leader_epoch: i32 = r.read_i32()?
+            let replica_nodes: Vec<i32> = codec_read_i32_vec(mut r, flex)?
+            let isr_nodes: Vec<i32> = codec_read_i32_vec(mut r, flex)?
+            let eligible_leader_replicas: Option<Vec<i32>> = ops_read_nullable_i32_vec(mut r, flex)?
+            let last_known_elr: Option<Vec<i32>> = ops_read_nullable_i32_vec(mut r, flex)?
+            let offline_replicas: Vec<i32> = codec_read_i32_vec(mut r, flex)?
+            codec_skip_tags(mut r, flex)?
+            partitions.push(DescribeTopicPartitionsPartitionResponse {
+                error_code: perr
+                partition_index: pidx
+                leader_id
+                leader_epoch
+                replica_nodes
+                isr_nodes
+                eligible_leader_replicas
+                last_known_elr
+                offline_replicas
+            })
+            pi += 1
+        }
+        let topic_authorized_operations: i32 = r.read_i32()?
+        codec_skip_tags(mut r, flex)?
+        topics.push(DescribeTopicPartitionsTopicResponse {
+            error_code
+            name
+            topic_id
+            is_internal
+            partitions
+            topic_authorized_operations
+        })
+        ti += 1
+    }
+    let next_cursor: Option<TopicPartitionCursor> = ops_read_cursor(mut r, flex)?
+    codec_skip_tags(mut r, flex)?
+    DescribeTopicPartitionsResponse { throttle_time_ms, topics, next_cursor }
+}
+
+pub fn DescribeTopicPartitionsResponse.encode(resp: DescribeTopicPartitionsResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_DESCRIBE_TOPIC_PARTITIONS, version)
+    w.write_i32(resp.throttle_time_ms)
+    codec_write_array_len(mut w, resp.topics.len(), flex)
+    for t in resp.topics {
+        w.write_i16(t.error_code)
+        codec_write_nullable_str(mut w, t.name, flex)
+        w.write_uuid(t.topic_id)
+        w.write_bool(t.is_internal)
+        codec_write_array_len(mut w, t.partitions.len(), flex)
+        for p in t.partitions {
+            w.write_i16(p.error_code)
+            w.write_i32(p.partition_index)
+            w.write_i32(p.leader_id)
+            w.write_i32(p.leader_epoch)
+            codec_write_i32_vec(mut w, p.replica_nodes, flex)
+            codec_write_i32_vec(mut w, p.isr_nodes, flex)
+            ops_write_nullable_i32_vec(mut w, p.eligible_leader_replicas, flex)
+            ops_write_nullable_i32_vec(mut w, p.last_known_elr, flex)
+            codec_write_i32_vec(mut w, p.offline_replicas, flex)
+            codec_write_tags(mut w, flex)
+        }
+        w.write_i32(t.topic_authorized_operations)
+        codec_write_tags(mut w, flex)
+    }
+    ops_write_cursor(mut w, resp.next_cursor, flex)
+    codec_write_tags(mut w, flex)
+}

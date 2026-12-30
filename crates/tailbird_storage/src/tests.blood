@@ -1,0 +1,2288 @@
+namespace tailbird_storage
+
+priv fn t_l0_entry(topic: str, partition: i32, group: u32, base_offset: i64, count: u32, raw: Vec<u8>) -> L0BatchEntry {
+    L0BatchEntry {
+        topic: topic.clone(),
+        partition: partition,
+        log_group_id: group,
+        base_offset: base_offset,
+        record_count: count,
+        producer_id: 42,
+        producer_epoch: 3,
+        base_sequence: 7,
+        base_timestamp: 1000,
+        max_timestamp: 2000,
+        is_transactional: false,
+        is_control: false,
+        raw_bytes: raw.clone(),
+    }
+}
+
+priv fn t_stored(base_offset: i64, count: u32, raw: Vec<u8>, ts: i64) -> tailbird_types.StoredBatch {
+    tailbird_types.StoredBatch {
+        base_offset: base_offset,
+        record_count: count,
+        producer_id: 42,
+        producer_epoch: 3,
+        base_sequence: 7,
+        base_timestamp: ts,
+        max_timestamp: ts + 10,
+        is_transactional: false,
+        is_control: false,
+        is_aborted: false,
+        raw_bytes: raw.clone(),
+    }
+}
+
+priv fn t_bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn t_flip(data: Vec<u8>, at: u64) -> Vec<u8> {
+    let out = data.clone()
+    out[at] = out[at] ^ 1
+    out
+}
+
+priv fn t_l0_corrupt(data: [u8]) -> bool {
+    try {
+        decode_l0_object(data)?
+        false
+    } catch {
+        e => e is .Corrupt { .. },
+    }
+}
+
+priv fn t_l1_corrupt(data: [u8]) -> bool {
+    try {
+        decode_l1_object(data)?
+        false
+    } catch {
+        e => e is .Corrupt { .. },
+    }
+}
+
+test "L0Buffer flush by size and time" {
+    let b = L0Buffer.new(7, 16, 100)
+    assert b.should_flush(0) == false
+    assert b.flush(0) is .None
+    b.append(t_l0_entry("orders", 0, 3, 0, 1, b"12345678"), 1000)
+    assert b.len() == 1
+    assert b.total_bytes == 8
+    assert b.should_flush(1050) == false
+    b.append(t_l0_entry("orders", 1, 1, 1, 1, b"abcdefgh"), 1050)
+    assert b.total_bytes == 16
+    assert b.should_flush(1050) == true
+    let obj = b.flush(1050)
+    assert obj is .Some
+    let empty = L0Object { edge_session: 0, upload_seq: 0, log_group_ids: Vec.new(), batches: Vec.new() }
+    let o = obj ?? empty
+    assert o.edge_session == 7
+    assert o.upload_seq == 0
+    assert o.batches.len() == 2
+    assert o.log_group_ids.len() == 2
+    assert o.log_group_ids[0] == 1 && o.log_group_ids[1] == 3
+    assert b.is_empty()
+    assert b.upload_seq == 1
+    assert b.flush(1060) is .None
+
+    let b2 = L0Buffer.new(9, 4194304, 100)
+    b2.append(t_l0_entry("events", 0, 2, 0, 1, b"x"), 2000)
+    assert b2.should_flush(2050) == false
+    assert b2.should_flush(2100) == true
+    let o2 = b2.flush(2100)
+    assert o2 is .Some
+    assert b2.upload_seq == 1
+}
+
+test "L0 encode decode roundtrip and refs" {
+    let e1 = L0BatchEntry {
+        topic: "orders",
+        partition: -1,
+        log_group_id: 5,
+        base_offset: -10,
+        record_count: 3,
+        producer_id: -7,
+        producer_epoch: -2,
+        base_sequence: -9,
+        base_timestamp: -1000,
+        max_timestamp: -500,
+        is_transactional: true,
+        is_control: false,
+        raw_bytes: b"batch-one".to_vec(),
+    }
+    let e2 = t_l0_entry("events", 2, 9, 100, 4, b"batch-two-bytes".to_vec())
+    let obj = L0Object {
+        edge_session: 99,
+        upload_seq: 12,
+        log_group_ids: [5u32, 9u32],
+        batches: [e1, e2],
+    }
+    let enc = encode_l0_object_with_refs(obj, "l0/99/12")
+    assert std.bytes.starts_with(enc.bytes, b"TBL0")
+    assert enc.refs.len() == 2
+    assert enc.refs[0].object_key == "l0/99/12"
+    assert enc.refs[0].byte_len == 9
+    assert enc.refs[1].base_timestamp == 1000
+    let dec = decode_l0_object(enc.bytes)?
+    assert dec == obj
+    assert extract_l0_batch_range(enc.bytes, enc.refs[0].byte_offset, enc.refs[0].byte_len.to_u64())? == t_bytes("batch-one")
+    assert extract_l0_batch_range(enc.bytes, enc.refs[1].byte_offset, enc.refs[1].byte_len.to_u64())? == t_bytes("batch-two-bytes")
+    assert decode_l0_batch_refs(enc.bytes, "l0/99/12")? == enc.refs
+    assert encode_l0_object_refs(obj, "l0/99/12") == enc.refs
+    assert encode_l0_object(obj).len() == enc.bytes.len()
+}
+
+test "L0 CRC detects header frame and footer corruption" {
+    let obj = L0Object {
+        edge_session: 1,
+        upload_seq: 2,
+        log_group_ids: [3u32],
+        batches: [t_l0_entry("orders", 0, 3, 0, 1, b"payload-data".to_vec())],
+    }
+    let enc = encode_l0_object_with_refs(obj, "l0/1/2")
+    assert t_l0_corrupt(t_flip(enc.bytes, 12))
+
+    let bad_frame = t_flip(enc.bytes, enc.refs[0].byte_offset + 2)
+    assert t_l0_corrupt(bad_frame)
+    let range_rejected = try {
+        extract_l0_batch_range(bad_frame, enc.refs[0].byte_offset, enc.refs[0].byte_len.to_u64())?
+        false
+    } catch {
+        e => e is .Corrupt { .. },
+    }
+    assert range_rejected
+
+    assert t_l0_corrupt(t_flip(enc.bytes, enc.bytes.len() - 1))
+
+    let wrong_range = try {
+        extract_l0_batch_range(enc.bytes, 5, 3)?
+        false
+    } catch {
+        e => e is .Corrupt { .. },
+    }
+    assert wrong_range
+}
+
+test "L1 encode decode roundtrip and CRC" {
+    let batches: Vec<tailbird_types.StoredBatch> = [
+        t_stored(0, 5, b"aaaaaaaaaa".to_vec(), 100),
+        t_stored(5, 5, b"bbbbbbbbbb".to_vec(), 200),
+        t_stored(10, 5, b"cccccccccc".to_vec(), 300),
+    ]
+    let obj = L1Object.new("orders", 2, batches)
+    assert obj.min_offset == 0
+    assert obj.max_offset == 14
+    assert obj.index.len() == 3
+    assert obj.index[0].offset == 0
+    assert obj.index[1].offset == 5
+    let enc = encode_l1_object(obj)
+    assert std.bytes.starts_with(enc, b"TBL1")
+    let dec = decode_l1_object(enc)?
+    assert dec == obj
+    assert t_l1_corrupt(t_flip(enc, dec.index[1].byte_pos + L1_BATCH_HEADER_SIZE + 2))
+    assert t_l1_corrupt(t_flip(enc, 2))
+}
+
+test "L1 read_from_offset binary search and max_bytes" {
+    let batches: Vec<tailbird_types.StoredBatch> = [
+        t_stored(0, 5, b"0123456789".to_vec(), 10),
+        t_stored(5, 5, b"abcdefghij".to_vec(), 20),
+        t_stored(10, 5, b"ABCDEFGHIJ".to_vec(), 30),
+        t_stored(15, 5, b"klmnopqrst".to_vec(), 40),
+    ]
+    let obj = L1Object.new("orders", 0, batches)
+    assert obj.read_from_offset(0, 25).len() == 2
+    assert obj.read_from_offset(0, 10).len() == 1
+    assert obj.read_from_offset(0, 9).len() == 0
+    let from5 = obj.read_from_offset(5, 10)
+    assert from5.len() == 1
+    assert from5[0].base_offset == 5
+    let inside = obj.read_from_offset(2, 100)
+    assert inside.len() == 4
+    assert inside[0].base_offset == 0
+    let inside2 = obj.read_from_offset(7, 100)
+    assert inside2[0].base_offset == 5
+    let inside3 = obj.read_from_offset(17, 100)
+    assert inside3.len() == 1
+    assert inside3[0].base_offset == 15
+    assert obj.read_from_offset(20, 100).len() == 0
+    assert read_from_offset(obj, 10, 20).len() == 2
+}
+
+test "compact_l0_to_l1 groups sorts and builds per partition" {
+    let o1 = L0Object {
+        edge_session: 1,
+        upload_seq: 1,
+        log_group_ids: [1u32, 2u32],
+        batches: [
+            t_l0_entry("orders", 0, 1, 5, 2, b"o5".to_vec()),
+            t_l0_entry("orders", 1, 2, 3, 1, b"p3".to_vec()),
+            t_l0_entry("orders", 0, 1, 1, 4, b"o1".to_vec()),
+        ],
+    }
+    let o2 = L0Object {
+        edge_session: 2,
+        upload_seq: 0,
+        log_group_ids: [3u32],
+        batches: [
+            t_l0_entry("events", 0, 3, 2, 3, b"e2".to_vec()),
+            t_l0_entry("orders", 1, 2, 0, 1, b"p0".to_vec()),
+        ],
+    }
+    let out = compact_l0_to_l1([o1, o2])
+    assert out.len() == 3
+    assert out[0].topic == "events" && out[0].partition == 0
+    assert out[1].topic == "orders" && out[1].partition == 0
+    assert out[2].topic == "orders" && out[2].partition == 1
+    assert out[1].batches.len() == 2
+    assert out[1].batches[0].base_offset == 1
+    assert out[1].batches[1].base_offset == 5
+    assert out[1].batches[0].raw_bytes == t_bytes("o1")
+    assert out[1].min_offset == 1
+    assert out[1].max_offset == 6
+    assert out[2].batches[0].base_offset == 0
+    assert out[2].batches[1].base_offset == 3
+    assert out[2].min_offset == 0
+    assert out[2].max_offset == 3
+}
+
+test "PartitionManifest encode decode" {
+    let m = PartitionManifest {
+        topic: "orders",
+        partition: 3,
+        generation: 8,
+        segments: [
+            L1Segment { key: "l1/orders/3/a", min_offset: 0, max_offset: 9, byte_size: 1000, min_ts: 10, max_ts: 20 },
+            L1Segment { key: "l1/orders/3/b", min_offset: 10, max_offset: 19, byte_size: 2000, min_ts: 30, max_ts: 40 },
+        ],
+    }
+    let enc = encode_manifest(m)
+    assert decode_manifest(enc)? == m
+    let rejected = try {
+        decode_manifest(t_flip(enc, 10))?
+        false
+    } catch {
+        e => e is .Corrupt { .. },
+    }
+    assert rejected
+}
+
+test "compact_keyed_records newest tombstone and S11" {
+    let records: Vec<KeyedRecord> = [
+        KeyedRecord { offset: 1, timestamp_ms: 100, key: t_bytes("a"), value: .Some(t_bytes("old")) },
+        KeyedRecord { offset: 5, timestamp_ms: 150, key: t_bytes("a"), value: .Some(t_bytes("new")) },
+        KeyedRecord { offset: 2, timestamp_ms: 100, key: t_bytes("b"), value: .Some(t_bytes("b1")) },
+        KeyedRecord { offset: 6, timestamp_ms: 200, key: t_bytes("b"), value: .None },
+        KeyedRecord { offset: 3, timestamp_ms: 50, key: t_bytes("c"), value: .Some(t_bytes("c1")) },
+        KeyedRecord { offset: 7, timestamp_ms: 100, key: t_bytes("c"), value: .None },
+        KeyedRecord { offset: 4, timestamp_ms: 10, key: t_bytes("d"), value: .Some(t_bytes("d1")) },
+        KeyedRecord { offset: 8, timestamp_ms: 50, key: t_bytes("e"), value: .None },
+        KeyedRecord { offset: 9, timestamp_ms: 100, key: t_bytes("f"), value: .Some(t_bytes("f1")) },
+        KeyedRecord { offset: 10, timestamp_ms: 20, key: t_bytes("f"), value: .Some(t_bytes("f2")) },
+        KeyedRecord { offset: 11, timestamp_ms: 100, key: t_bytes("g"), value: .None },
+    ]
+    let out = compact_keyed_records(records, 100)
+    assert out.len() == 6
+    assert out[0].offset == 4 && out[0].key == t_bytes("d")
+    assert out[1].offset == 5 && out[1].key == t_bytes("a") && out[1].value is .Some
+    assert out[2].offset == 6 && out[2].key == t_bytes("b") && out[2].value is .None
+    assert out[3].offset == 7 && out[3].key == t_bytes("c") && out[3].value is .None
+    assert out[4].offset == 10 && out[4].key == t_bytes("f") && out[4].value is .Some
+    assert out[5].offset == 11 && out[5].key == t_bytes("g") && out[5].value is .None
+}
+
+test "apply_retention by age and bytes" {
+    let m = PartitionManifest {
+        topic: "orders",
+        partition: 0,
+        generation: 7,
+        segments: [
+            L1Segment { key: "s1", min_offset: 0, max_offset: 9, byte_size: 100, min_ts: 0, max_ts: 1000 },
+            L1Segment { key: "s2", min_offset: 10, max_offset: 19, byte_size: 200, min_ts: 1000, max_ts: 2000 },
+            L1Segment { key: "s3", min_offset: 20, max_offset: 29, byte_size: 300, min_ts: 2000, max_ts: 3000 },
+        ],
+    }
+    let (by_age, expired_age) = apply_retention(m, 5000, 2500, -1)
+    assert expired_age.len() == 2 && expired_age[0] == "s1" && expired_age[1] == "s2"
+    assert by_age.segments.len() == 1
+    assert by_age.segments[0].key == "s3"
+    assert by_age.generation == 7
+
+    let (at_boundary, expired_boundary) = apply_retention(m, 4000, 2000, -1)
+    assert expired_boundary.len() == 1 && expired_boundary[0] == "s1"
+    assert at_boundary.segments.len() == 2
+
+    let (by_bytes, expired_bytes) = apply_retention(m, 5000, -1, 350)
+    assert expired_bytes.len() == 2 && expired_bytes[0] == "s1" && expired_bytes[1] == "s2"
+    assert by_bytes.segments.len() == 1
+    assert by_bytes.segments[0].key == "s3"
+
+    let (exact, expired_exact) = apply_retention(m, 5000, -1, 500)
+    assert expired_exact.len() == 1 && expired_exact[0] == "s1"
+    assert exact.segments.len() == 2
+    assert exact.segments[0].key == "s2"
+
+    let (none, expired_none) = apply_retention(m, 5000, -1, 0)
+    assert none.segments.is_empty()
+    assert expired_none.len() == 3
+}
+
+test "UploadGcTracker refuses unsafe L0 deletes" {
+    let t = UploadGcTracker.new()
+    t.register_edge_session(7)
+    assert t.is_session_active(7)
+    t.track_l0_object("l0/7/5", 7, 5, [1u32, 2u32])
+    assert !t.is_l0_safe_to_delete("l0/7/5")
+    t.record_upload_closure(7, 1, 6)
+    assert !t.is_l0_safe_to_delete("l0/7/5")
+    t.record_upload_closure(7, 2, 5)
+    assert !t.is_l0_safe_to_delete("l0/7/5")
+    t.record_upload_closure(7, 2, 6)
+    assert t.is_l0_safe_to_delete("l0/7/5")
+    let safe_l0 = t.safe_l0_deletions()
+    assert safe_l0.len() == 1 && safe_l0[0] == "l0/7/5"
+
+    t.add_l0_reference("l0/7/5")
+    assert !t.is_l0_safe_to_delete("l0/7/5")
+    t.add_l0_reference("l0/7/5")
+    assert t.remove_l0_reference("l0/7/5")
+    assert !t.is_l0_safe_to_delete("l0/7/5")
+    assert t.remove_l0_reference("l0/7/5")
+    assert !t.remove_l0_reference("l0/7/5")
+    assert t.is_l0_safe_to_delete("l0/7/5")
+
+    t.track_l0_object("l0/7/6", 7, 6, [1u32, 2u32])
+    assert !t.is_l0_safe_to_delete("l0/7/6")
+    t.record_upload_closure(7, 1, 7)
+    t.record_upload_closure(7, 2, 7)
+    assert t.is_l0_safe_to_delete("l0/7/6")
+}
+
+test "UploadGcTracker Safety Rule S8 session end" {
+    let t = UploadGcTracker.new()
+    t.register_edge_session(8)
+    t.track_l0_object("l0/8/3", 8, 3, [4u32, 5u32])
+    assert !t.is_l0_safe_to_delete("l0/8/3")
+    t.record_session_end(8, 4)
+    t.record_session_end(8, 5)
+    assert !t.is_l0_safe_to_delete("l0/8/3")
+    t.end_edge_session(8)
+    assert t.is_session_ended(8)
+    assert !t.is_session_active(8)
+    assert t.is_l0_safe_to_delete("l0/8/3")
+
+    t.track_l0_object("l0/8/4", 8, 4, [4u32, 6u32])
+    assert !t.is_l0_safe_to_delete("l0/8/4")
+    t.record_session_end(8, 6)
+    assert t.is_l0_safe_to_delete("l0/8/4")
+    t.add_l0_reference("l0/8/4")
+    assert !t.is_l0_safe_to_delete("l0/8/4")
+}
+
+test "UploadGcTracker L1 deletion requires replacement and no leases" {
+    let t = UploadGcTracker.new()
+    t.commit_manifest("orders", 0, "manifests/orders/0/a", 1, ["l1/a", "l1/b"])
+    t.acquire_reader_lease("manifests/orders/0/a", "reader-1")
+    t.acquire_reader_lease("manifests/orders/0/a", "reader-1")
+    assert t.reader_lease_count("manifests/orders/0/a") == 1
+    t.acquire_reader_lease("manifests/orders/0/a", "reader-2")
+    assert t.reader_lease_count("manifests/orders/0/a") == 2
+    assert !t.is_l1_safe_to_delete("l1/a")
+
+    t.commit_manifest("orders", 0, "manifests/orders/0/b", 2, ["l1/b", "l1/c"])
+    assert !t.is_l1_safe_to_delete("l1/a")
+    assert !t.is_l1_safe_to_delete("l1/b")
+    assert !t.is_l1_safe_to_delete("l1/c")
+    assert t.end_reader_lease("manifests/orders/0/a", "reader-1")
+    assert !t.is_l1_safe_to_delete("l1/a")
+    assert t.end_reader_lease("manifests/orders/0/a", "reader-2")
+    assert !t.end_reader_lease("manifests/orders/0/a", "missing")
+    assert t.is_l1_safe_to_delete("l1/a")
+    assert !t.is_l1_safe_to_delete("l1/b")
+    assert !t.is_l1_safe_to_delete("l1/c")
+    let safe_l1 = t.safe_l1_deletions()
+    assert safe_l1.len() == 1 && safe_l1[0] == "l1/a"
+
+    t.commit_manifest("events", 0, "manifests/events/0/a", 1, ["l1/x"])
+    t.mark_manifest_replaced("manifests/events/0/a", "manifests/events/0/b")
+    assert !t.is_l1_safe_to_delete("l1/x")
+    t.mark_manifest_committed("manifests/events/0/b")
+    assert t.is_l1_safe_to_delete("l1/x")
+
+    let plan = t.plan_gc()
+    assert plan.l1_keys.contains("l1/a")
+    assert plan.l1_keys.contains("l1/x")
+}
+
+test "MemoryObjectStore operations" {
+    let s = MemoryObjectStore.new()
+    s.put("l0/1/0", b"hello".to_vec())
+    s.put("l1/t/0", b"world!!".to_vec())
+    assert s.exists("l0/1/0")
+    assert !s.exists("missing")
+    assert s.get("l0/1/0")? == t_bytes("hello")
+    assert s.get_range("l0/1/0", 1, 3)? == t_bytes("ell")
+    assert s.get_range("l0/1/0", 5, 0)?.len() == 0
+    assert s.size("l0/1/0")? == 5
+
+    let range_err = try {
+        s.get_range("l0/1/0", 4, 2)?
+        false
+    } catch {
+        e => e is .InvalidRange { .. },
+    }
+    assert range_err
+
+    s.put_if_none_match("l0/1/1", b"new".to_vec())?
+    let dup = try {
+        s.put_if_none_match("l0/1/1", b"other".to_vec())?
+        false
+    } catch {
+        e => e is .AlreadyExists { .. },
+    }
+    assert dup
+    assert s.get("l0/1/1")? == t_bytes("new")
+
+    s.put("manifests/t/0", b"m".to_vec())
+    let keys = s.list_prefix("l")
+    assert keys.len() == 3 && keys[0] == "l0/1/0" && keys[1] == "l0/1/1" && keys[2] == "l1/t/0"
+    let mk = s.list_prefix("manifests/")
+    assert mk.len() == 1 && mk[0] == "manifests/t/0"
+
+    s.delete("l0/1/0")?
+    assert !s.exists("l0/1/0")
+    let missing = try {
+        s.get("l0/1/0")?
+        false
+    } catch {
+        e => e is .NotFound { .. },
+    }
+    assert missing
+    let missing_del = try {
+        s.delete("l0/1/0")?
+        false
+    } catch {
+        e => e is .NotFound { .. },
+    }
+    assert missing_del
+}
+
+test "DiskObjectStore operations and persistence" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tailbirddisk")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let s = DiskObjectStore.new(root)
+        s.put("l0/7/0", b"hello".to_vec())?
+        s.put("l1/orders/0", b"world!!".to_vec())?
+        s.put("manifests/orders/0/m1", b"manifest".to_vec())?
+        assert s.exists("l1/orders/0")
+        assert !s.exists("l0/7/9")
+        assert s.get("l0/7/0")? == t_bytes("hello")
+        assert s.get_range("l0/7/0", 1, 3)? == t_bytes("ell")
+        assert s.size("l0/7/0")? == 5
+
+        let range_err = try {
+            s.get_range("l0/7/0", 4, 2)?
+            false
+        } catch {
+            e => e is .InvalidRange { .. },
+        }
+        assert range_err
+
+        s.put_if_none_match("l0/7/1", b"new".to_vec())?
+        let dup = try {
+            s.put_if_none_match("l0/7/1", b"other".to_vec())?
+            false
+        } catch {
+            e => e is .AlreadyExists { .. },
+        }
+        assert dup
+        assert s.get("l0/7/1")? == t_bytes("new")
+
+        let keys = s.list_prefix("l")?
+        assert keys.len() == 3 && keys[0] == "l0/7/0" && keys[1] == "l0/7/1" && keys[2] == "l1/orders/0"
+        let dmk = s.list_prefix("manifests/")?
+        assert dmk.len() == 1 && dmk[0] == "manifests/orders/0/m1"
+
+        let reopened = DiskObjectStore.new(root)
+        assert reopened.get("l1/orders/0")? == t_bytes("world!!")
+        reopened.delete("l0/7/0")?
+        assert !reopened.exists("l0/7/0")
+        let missing = try {
+            reopened.get("l0/7/0")?
+            false
+        } catch {
+            e => e is .NotFound { .. },
+        }
+        assert missing
+
+        let bad_key = try {
+            reopened.put("../escape", b"x".to_vec())?
+            false
+        } catch {
+            e => e is .InvalidKey { .. },
+        }
+        assert bad_key
+    }
+}
+
+test "storage_check and storage_move on memory and disk" {
+    provide { std.sys.MemFs } {
+        let m = MemoryObjectStore.new()
+        let manifest = encode_manifest(PartitionManifest {
+            topic: "t",
+            partition: 0,
+            generation: 1,
+            segments: [L1Segment { key: "l1/t/0/a", min_offset: 0, max_offset: 1, byte_size: 10, min_ts: 1, max_ts: 2 }],
+        })
+        m.put("manifests/t/0/m", manifest)
+        let src = ObjectStore.Memory(m)
+        assert storage_check(mut src)?
+        assert src.get("manifests/t/0/m")? == manifest
+
+        let dst = ObjectStore.Memory(MemoryObjectStore.new())
+        let moved = storage_move(mut src, mut dst)?
+        assert moved == 1
+        assert dst.get("manifests/t/0/m")? == manifest
+    }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tailbirdmove")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root1 = tmp.join("src")?
+        let root2 = tmp.join("dst")?
+        let d1 = DiskObjectStore.new(root1)
+        let l0_bytes = encode_l0_object(L0Object {
+            edge_session: 1,
+            upload_seq: 2,
+            log_group_ids: [1u32],
+            batches: [t_l0_entry("orders", 0, 1, 0, 1, b"alpha".to_vec())],
+        })
+        let l1_bytes = encode_l1_object(L1Object.new("orders", 0, [t_stored(0, 1, b"beta".to_vec(), 10)]))
+        let manifest_bytes = encode_manifest(PartitionManifest {
+            topic: "orders",
+            partition: 0,
+            generation: 1,
+            segments: [L1Segment {
+                key: "l1/orders/0/a",
+                min_offset: 0,
+                max_offset: 0,
+                byte_size: l1_bytes.len(),
+                min_ts: 10,
+                max_ts: 10,
+            }],
+        })
+        d1.put("l0/1/0", l0_bytes)?
+        d1.put("l1/orders/0/a", l1_bytes)?
+        d1.put("manifests/orders/0/m", manifest_bytes)?
+        let src = ObjectStore.Disk(d1)
+        assert storage_check(mut src)?
+        let dst = ObjectStore.Disk(DiskObjectStore.new(root2))
+        let moved = storage_move(mut src, mut dst)?
+        assert moved == 3
+        assert dst.get("l0/1/0")? == l0_bytes
+        assert dst.get("l1/orders/0/a")? == l1_bytes
+        assert dst.get("manifests/orders/0/m")? == manifest_bytes
+        assert src.get("l0/1/0")? == l0_bytes
+    }
+}
+
+priv fn t_creds() -> S3Credentials {
+    S3Credentials {
+        access_key: "AKIAIOSFODNN7EXAMPLE",
+        secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        zone: "us-east-1",
+    }
+}
+
+priv fn t_suite_creds() -> S3Credentials {
+    S3Credentials {
+        access_key: "AKIDEXAMPLE",
+        secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        zone: "us-east-1",
+        service: "service",
+    }
+}
+
+test "S3SigV4 AWS documentation examples" {
+    let c = t_creds()
+    let c_timestamp = "20130524T000000Z"
+    let h: Vec<S3Header> = [
+        S3Header.new("host", "examplebucket.s3.amazonaws.com"),
+        S3Header.new("range", "bytes=0-9"),
+        S3Header.new("x-amz-content-sha256", EMPTY_SHA256),
+        S3Header.new("x-amz-date", c_timestamp),
+    ]
+    assert signature(c, "GET", "/test.txt", "", h, EMPTY_SHA256, c_timestamp) == "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+
+    let ph = sha256_hex("Welcome to Amazon S3.")
+    let hp: Vec<S3Header> = [
+        S3Header.new("date", "Fri, 24 May 2013 00:00:00 GMT"),
+        S3Header.new("host", "examplebucket.s3.amazonaws.com"),
+        S3Header.new("x-amz-content-sha256", ph),
+        S3Header.new("x-amz-date", c_timestamp),
+        S3Header.new("x-amz-storage-class", "REDUCED_REDUNDANCY"),
+    ]
+    let path = uri_encode("/test$$file.text", true)
+    assert signature(c, "PUT", path, "", hp, ph, c_timestamp) == "98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"
+
+    let hb: Vec<S3Header> = [
+        S3Header.new("host", "examplebucket.s3.amazonaws.com"),
+        S3Header.new("x-amz-content-sha256", EMPTY_SHA256),
+        S3Header.new("x-amz-date", c_timestamp),
+    ]
+    assert signature(c, "GET", "/", "lifecycle=", hb, EMPTY_SHA256, c_timestamp) == "fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543"
+    assert signature(c, "GET", "/", "max-keys=2&prefix=J", hb, EMPTY_SHA256, c_timestamp) == "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"
+}
+
+test "S3SigV4 sign_s3_request PUT GET DELETE HEAD deterministic" {
+    let c = t_creds()
+    let host = "examplebucket.s3.amazonaws.com"
+    let stamp = "20130524T000000Z"
+    let extra = Vec.new<S3Header>()
+    let put = sign_s3_request(c, "PUT", host, "/test.txt", "", extra, EMPTY_SHA256, stamp)
+    assert put.signature == "ea04dce2c5225534613582aa88f3fa9164370b73f396ad0e8cfeda0e9ef6669e"
+    assert put.authorization == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;x-amz-content-sha256;x-amz-date,Signature=ea04dce2c5225534613582aa88f3fa9164370b73f396ad0e8cfeda0e9ef6669e"
+    assert put.headers.len() == 3
+    assert put.headers[0].name == "host"
+    assert put.headers[1].name == "x-amz-content-sha256"
+    assert put.headers[2].name == "x-amz-date"
+
+    let get = sign_s3_request(c, "GET", host, "/test.txt", "", extra, EMPTY_SHA256, stamp)
+    assert get.signature == "df548e2ce037944d03f3e68682813b093763996d597cf890ca3d9037fd231eb4"
+    assert get.authorization == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;x-amz-content-sha256;x-amz-date,Signature=df548e2ce037944d03f3e68682813b093763996d597cf890ca3d9037fd231eb4"
+    let del = sign_s3_request(c, "DELETE", host, "/test.txt", "", extra, EMPTY_SHA256, stamp)
+    assert del.signature == "6c438fd8462d72c52c853c21024341c13138927b9fa4d2863a4f639bc99f25fe"
+    assert del.authorization == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;x-amz-content-sha256;x-amz-date,Signature=6c438fd8462d72c52c853c21024341c13138927b9fa4d2863a4f639bc99f25fe"
+    let head = sign_s3_request(c, "HEAD", host, "/test.txt", "", extra, EMPTY_SHA256, stamp)
+    assert head.signature == "69463d8f0bf59cfd12d6fc9f45cd84a5323d7bf3c5bd316736a2f8e50c8959a7"
+    assert head.authorization == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;x-amz-content-sha256;x-amz-date,Signature=69463d8f0bf59cfd12d6fc9f45cd84a5323d7bf3c5bd316736a2f8e50c8959a7"
+    let spike_creds = S3Credentials { access: "AKIAIOSFODNN7EXAMPLE", secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", zone: "us-east-1" }
+    assert signature(spike_creds, "HEAD", "/test.txt", "", head.headers, EMPTY_SHA256, stamp) == head.signature
+    assert head.signature == signature(c, "HEAD", "/test.txt", "", head.headers, EMPTY_SHA256, stamp)
+    assert head.authorization == authorization(c, "HEAD", "/test.txt", "", head.headers, EMPTY_SHA256, stamp)
+
+    let body = sign_s3_request_body(c, "PUT", host, "/test.txt", "", extra, b"Welcome to Amazon S3.", stamp)
+    assert body.payload_hash == sha256_hex("Welcome to Amazon S3.")
+}
+
+priv fn t_rehash_footer(move data: Vec<u8>) -> Vec<u8> {
+    let footer = data.len() - 16
+    let crc = {
+        let d = data.view_of()
+        std.hash.crc32c(d[0..footer])
+    }
+    data.put_u32_le(footer, crc)
+    data
+}
+
+priv fn t_rehash_l1_header(move out: Vec<u8>) -> Vec<u8> {
+    let crc = {
+        let d = out.view_of()
+        std.hash.crc32c(d[0..56])
+    }
+    out.put_u32_le(56, crc)
+    out
+}
+
+priv fn t_rehash_frame(move out: Vec<u8>, start: u64, end: u64) -> Vec<u8> {
+    let crc = {
+        let d = out.view_of()
+        std.hash.crc32c_from(std.hash.crc32c(d[start..start + 4]), d[start + 8..end])
+    }
+    out.put_u32_le(start + 4, crc)
+    out
+}
+
+test "L0 buffer saturates bytes and handles clock rollback and sequence wrap" {
+    let b = L0Buffer.with_upload_seq(1, std.u64.MAX, 100, 50)
+    b.append(t_l0_entry("orders", 0, 1, 0, 1, b"abcdef".to_vec()), 1000)
+    assert b.should_flush(999) == false
+    assert b.should_flush(1050) == true
+    b.total_bytes = std.u64.MAX - 2
+    b.append(t_l0_entry("orders", 0, 1, 1, 1, b"xyz".to_vec()), 1050)
+    assert b.total_bytes == std.u64.MAX
+    let obj = b.flush(1100)
+    assert obj is .Some
+    let empty = L0Object { edge_session: 0, upload_seq: 0, log_group_ids: Vec.new(), batches: Vec.new() }
+    let o = obj ?? empty
+    assert o.upload_seq == std.u64.MAX
+    assert b.upload_seq == 0
+
+    let b2 = L0Buffer.new(1, 100, 0)
+    b2.append(t_l0_entry("orders", 0, 1, 0, 1, b"a".to_vec()), 10)
+    assert b2.should_flush(10)
+    let b3 = L0Buffer.new(1, 100, -5)
+    b3.append(t_l0_entry("orders", 0, 1, 0, 1, b"a".to_vec()), 10)
+    assert b3.should_flush(10)
+}
+
+test "L0 codec rejects malformed headers frames topics and trailing corruption" {
+    let obj = L0Object {
+        edge_session: 4,
+        upload_seq: 9,
+        log_group_ids: [2u32],
+        batches: [
+            t_l0_entry("orders", 0, 2, 0, 1, b"first".to_vec()),
+            t_l0_entry("events", 1, 2, 5, 2, b"second".to_vec()),
+        ],
+    }
+    let enc = encode_l0_object_with_refs(obj, "l0/4/9")
+    let reserved = enc.bytes.clone()
+    reserved[44] = 1
+    let bad_reserved = t_rehash_footer(reserved)
+    assert t_l0_corrupt(bad_reserved)
+
+    let flags = enc.bytes.clone()
+    let frame0 = enc.refs[0].byte_offset - L0_FRAME_HEADER_SIZE - 6
+    let frame0_end = enc.refs[0].byte_offset + enc.refs[0].byte_len.to_u64()
+    flags[frame0 + 42] = 4
+    let bad_flags = t_rehash_footer(t_rehash_frame(flags, frame0, frame0_end))
+    assert t_l0_corrupt(bad_flags)
+
+    let bad_utf8 = enc.bytes.clone()
+    bad_utf8[frame0 + L0_FRAME_HEADER_SIZE] = 255
+    let rehashed_utf8 = t_rehash_footer(bad_utf8)
+    assert t_l0_corrupt(rehashed_utf8)
+    let refs_rejected = try {
+        decode_l0_batch_refs(rehashed_utf8, "l0/4/9")?
+        false
+    } catch {
+        e => e is .Corrupt { .. },
+    }
+    assert refs_rejected
+    let range_rejected = try {
+        extract_l0_batch_range(rehashed_utf8, enc.refs[0].byte_offset, enc.refs[0].byte_len.to_u64())?
+        false
+    } catch {
+        e => e is .Corrupt { .. },
+    }
+    assert range_rejected
+
+    let later_bad = enc.bytes.clone()
+    later_bad[enc.refs[1].byte_offset + 1] = later_bad[enc.refs[1].byte_offset + 1] ^ 1
+    let scan_rejected = try {
+        extract_l0_batch_range(later_bad, enc.refs[0].byte_offset, enc.refs[0].byte_len.to_u64())?
+        false
+    } catch {
+        e => e is .Corrupt { .. },
+    }
+    assert scan_rejected
+}
+
+test "L1 offsets handle negative values overflow and index validation" {
+    let neg = L1Object.new("orders", 0, [
+        t_stored(-10, 2, b"aa".to_vec(), 10),
+        t_stored(-20, 1, b"b".to_vec(), 5),
+    ])
+    assert neg.min_offset == -20
+    assert neg.max_offset == -9
+    let neg_enc = encode_l1_object(neg)
+    let neg_dec = decode_l1_object(neg_enc)?
+    assert neg_dec == neg
+    assert neg_dec.read_from_offset(-20, 2).len() == 1
+    assert neg_dec.read_from_offset(-10, 2).len() == 1
+
+    let hi = L1Object.new("orders", 0, [
+        t_stored(std.i64.MAX, 5, b"x".to_vec(), 1),
+    ])
+    assert hi.min_offset == std.i64.MAX
+    assert hi.max_offset == std.i64.MAX
+    assert hi.read_from_offset(std.i64.MAX, 100).len() == 1
+    assert hi.read_from_offset(std.i64.MAX, 0).len() == 0
+
+    let bad_index = L1Object {
+        topic: "orders",
+        partition: 0,
+        min_offset: 0,
+        max_offset: 4,
+        batches: [t_stored(0, 5, b"abcde".to_vec(), 1)],
+        index: [OffsetIndexEntry { offset: 5, byte_pos: 70 }],
+    }
+    let bad_index_bytes = encode_l1_object(bad_index)
+    assert t_l1_corrupt(bad_index_bytes)
+
+    let empty_index = L1Object {
+        topic: "t",
+        partition: 0,
+        min_offset: 0,
+        max_offset: 0,
+        batches: Vec.new(),
+        index: [OffsetIndexEntry { offset: 0, byte_pos: 0 }],
+    }
+    let empty_index_bytes = encode_l1_object(empty_index)
+    assert t_l1_corrupt(empty_index_bytes)
+
+    let sparse = L1Object {
+        topic: "orders",
+        partition: 0,
+        min_offset: 0,
+        max_offset: 3,
+        batches: [
+            t_stored(0, 2, b"ab".to_vec(), 1),
+            t_stored(2, 2, b"cd".to_vec(), 2),
+        ],
+        index: [OffsetIndexEntry { offset: 2, byte_pos: 70 + 56 + 2 }],
+    }
+    let sparse_dec = decode_l1_object(encode_l1_object(sparse))?
+    assert sparse_dec.index.len() == 1 && sparse_dec.index[0].offset == 2
+    let too_many = L1Object {
+        topic: "orders",
+        partition: 0,
+        min_offset: 0,
+        max_offset: 1,
+        batches: [t_stored(0, 2, b"ab".to_vec(), 1)],
+        index: [
+            OffsetIndexEntry { offset: 0, byte_pos: 70 },
+            OffsetIndexEntry { offset: 0, byte_pos: 70 },
+        ],
+    }
+    assert t_l1_corrupt(encode_l1_object(too_many))
+
+    let base = L1Object.new("orders", 0, [t_stored(0, 2, b"ab".to_vec(), 1)])
+    let enc = encode_l1_object(base)
+    let overflow = enc.clone()
+    overflow.put_u64_le(40, std.u64.MAX)
+    let rehashed = t_rehash_footer(t_rehash_l1_header(overflow))
+    assert t_l1_corrupt(rehashed)
+
+    let reserved = enc.clone()
+    reserved[60] = 1
+    assert t_l1_corrupt(t_rehash_footer(t_rehash_l1_header(reserved)))
+}
+
+test "L1 decode rejects unknown batch flags and reserved fields" {
+    let obj = L1Object.new("orders", 0, [t_stored(0, 2, b"abc".to_vec(), 100)])
+    let enc = encode_l1_object(obj)
+    let frame = L1_HEADER_SIZE + "orders".len()
+    let end = frame + L1_BATCH_HEADER_SIZE + 3
+    let flags = enc.clone()
+    flags[frame + 20] = 8
+    let bad_flags = t_rehash_footer(t_rehash_frame(flags, frame, end))
+    assert t_l1_corrupt(bad_flags)
+    let reserved = enc.clone()
+    reserved[frame + 34] = 1
+    let bad_reserved = t_rehash_footer(t_rehash_frame(reserved, frame, end))
+    assert t_l1_corrupt(bad_reserved)
+}
+
+test "apply_retention handles future extreme timestamps and byte overflow" {
+    let m = PartitionManifest {
+        topic: "orders",
+        partition: 0,
+        generation: 3,
+        segments: [
+            L1Segment { key: "future", min_offset: 0, max_offset: 1, byte_size: 10, min_ts: 0, max_ts: std.i64.MAX },
+            L1Segment { key: "old", min_offset: 2, max_offset: 3, byte_size: 10, min_ts: std.i64.MIN, max_ts: std.i64.MIN },
+        ],
+    }
+    let (kept, expired) = apply_retention(m, std.i64.MIN, 0, -1)
+    assert expired.is_empty()
+    assert kept.segments.len() == 2 && kept.segments[0].key == "future"
+    let (kept2, expired2) = apply_retention(m, 0, 100, -1)
+    assert expired2.len() == 1 && expired2[0] == "old"
+    assert kept2.segments.len() == 1 && kept2.segments[0].key == "future"
+
+    let big = PartitionManifest {
+        topic: "orders",
+        partition: 0,
+        generation: 4,
+        segments: [
+            L1Segment { key: "huge", min_offset: 0, max_offset: 1, byte_size: std.u64.MAX, min_ts: 0, max_ts: 1 },
+            L1Segment { key: "tail", min_offset: 2, max_offset: 3, byte_size: 2, min_ts: 0, max_ts: 1 },
+        ],
+    }
+    let (none, expired_big) = apply_retention(big, 100, -1, 1)
+    assert none.segments.is_empty()
+    assert expired_big.len() == 2 && expired_big[0] == "huge" && expired_big[1] == "tail"
+
+    let zero_tail = PartitionManifest {
+        topic: "orders",
+        partition: 0,
+        generation: 5,
+        segments: [
+            L1Segment { key: "huge", min_offset: 0, max_offset: 1, byte_size: std.u64.MAX, min_ts: 0, max_ts: 1 },
+            L1Segment { key: "zero", min_offset: 2, max_offset: 3, byte_size: 0, min_ts: 0, max_ts: 1 },
+        ],
+    }
+    let (only_zero, expired_zero) = apply_retention(zero_tail, 100, -1, 0)
+    assert expired_zero.len() == 1 && expired_zero[0] == "huge"
+    assert only_zero.segments.len() == 1 && only_zero.segments[0].key == "zero"
+}
+
+test "compact_keyed_records empty duplicate offsets and tombstone horizon" {
+    let none: Vec<KeyedRecord> = Vec.new()
+    assert compact_keyed_records(none, 10).is_empty()
+    let records: Vec<KeyedRecord> = [
+        KeyedRecord { offset: 5, timestamp_ms: 100, key: t_bytes("a"), value: .Some(t_bytes("first")) },
+        KeyedRecord { offset: 5, timestamp_ms: 100, key: t_bytes("a"), value: .Some(t_bytes("second")) },
+        KeyedRecord { offset: 1, timestamp_ms: 9, key: t_bytes("b"), value: .None },
+        KeyedRecord { offset: 2, timestamp_ms: 10, key: t_bytes("c"), value: .None },
+    ]
+    let out = compact_keyed_records(records, 10)
+    assert out.len() == 2
+    assert out[0].offset == 2 && out[0].key == t_bytes("c") && out[0].value is .None
+    assert out[1].offset == 5 && out[1].key == t_bytes("a")
+    assert out[1].value is .Some
+    assert (out[1].value ?? t_bytes("x")) == t_bytes("second")
+}
+
+test "UploadGcTracker generation ordering and cycle safety" {
+    let t = UploadGcTracker.new()
+    t.commit_manifest("orders", 0, "m/gen2", 2, ["l1/new"])
+    t.commit_manifest("orders", 0, "m/gen1", 1, ["l1/old"])
+    assert t.is_l1_safe_to_delete("l1/old")
+    assert !t.is_l1_safe_to_delete("l1/new")
+    let safe = t.safe_l1_deletions()
+    assert safe.len() == 1 && safe[0] == "l1/old"
+    t.commit_manifest("orders", 0, "m/gen3", 3, ["l1/newer"])
+    assert t.is_l1_safe_to_delete("l1/new")
+    assert !t.is_l1_safe_to_delete("l1/newer")
+
+    let c = UploadGcTracker.new()
+    c.commit_manifest("events", 0, "c/a", 1, ["l1/x"])
+    c.commit_manifest("events", 0, "c/b", 2, ["l1/y"])
+    c.mark_manifest_replaced("c/b", "c/a")
+    assert !c.is_l1_safe_to_delete("l1/x")
+    assert !c.is_l1_safe_to_delete("l1/y")
+    assert c.safe_l1_deletions().is_empty()
+
+    let s = UploadGcTracker.new()
+    s.commit_manifest("t", 0, "s/a", 1, ["l1/self"])
+    s.mark_manifest_replaced("s/a", "s/a")
+    assert !s.is_l1_safe_to_delete("l1/self")
+
+    let e = UploadGcTracker.new()
+    e.commit_manifest("x", 0, "e/old", 2, ["l1/old"])
+    e.commit_manifest("x", 0, "e/new", 1, ["l1/new"])
+    assert !e.is_l1_safe_to_delete("l1/old")
+    e.mark_manifest_replaced("e/old", "e/new")
+    e.mark_manifest_committed("e/new")
+    assert e.is_l1_safe_to_delete("l1/old")
+    assert !e.is_l1_safe_to_delete("l1/new")
+}
+
+test "UploadGcTracker explicit replacement inherits metadata and isolates unknown commits" {
+    let t = UploadGcTracker.new()
+    t.commit_manifest("events", 0, "ev/a", 1, ["l1/x"])
+    t.mark_manifest_committed("ev/unknown")
+    assert !t.is_l1_safe_to_delete("l1/x")
+    t.mark_manifest_replaced("ev/a", "ev/b")
+    t.mark_manifest_committed("ev/b")
+    assert t.is_l1_safe_to_delete("l1/x")
+    t.commit_manifest("events", 0, "ev/c", 2, ["l1/z"])
+    assert t.is_l1_safe_to_delete("l1/x")
+    assert !t.is_l1_safe_to_delete("l1/z")
+    let plan = t.plan_gc()
+    assert plan.l1_keys.len() == 1 && plan.l1_keys[0] == "l1/x"
+}
+
+test "UploadGcTracker edge cases sessions refs and updates" {
+    let t = UploadGcTracker.new()
+    t.track_l0_object("empty", 1, 0, Vec.new())
+    assert t.is_l0_safe_to_delete("empty")
+    t.track_l0_object("obj", 1, 0, [1u32, 2u32])
+    t.record_upload_closure(1, 1, 3)
+    t.record_upload_closure(1, 1, 2)
+    assert !t.is_l0_safe_to_delete("obj")
+    t.track_l0_object("obj", 2, 0, [1u32])
+    t.record_upload_closure(2, 1, 1)
+    assert t.is_l0_safe_to_delete("obj")
+    t.track_l0_object("obj", 1, 1, [1u32, 2u32])
+    assert !t.is_l0_safe_to_delete("obj")
+    t.record_upload_closure(1, 2, 2)
+    assert t.is_l0_safe_to_delete("obj")
+    t.add_l0_reference("obj")
+    t.add_l0_reference("obj")
+    assert !t.is_l0_safe_to_delete("obj")
+    assert t.remove_l0_reference("obj")
+    assert t.remove_l0_reference("obj")
+    assert !t.remove_l0_reference("obj")
+    assert t.is_l0_safe_to_delete("obj")
+    t.register_edge_session(9)
+    t.end_edge_session(9)
+    t.register_edge_session(9)
+    assert t.is_session_ended(9)
+    assert !t.is_session_active(9)
+    t.record_session_end(9, 1)
+    assert t.is_l0_safe_to_delete("obj")
+    t.track_l0_object("sess", 9, 0, [1u32, 2u32])
+    assert !t.is_l0_safe_to_delete("sess")
+    t.record_session_end(9, 2)
+    assert t.is_l0_safe_to_delete("sess")
+    t.track_l0_object("ended", 9, 0, [1u32, 2u32])
+    assert t.is_l0_safe_to_delete("ended")
+    let plan = t.plan_gc()
+    assert plan.l0_keys.contains("empty")
+    assert plan.l0_keys.contains("obj")
+    assert plan.l0_keys.contains("sess")
+    assert plan.l0_keys.contains("ended")
+}
+
+test "MemoryObjectStore bounds len prefix and conditional edges" {
+    let s = MemoryObjectStore.new()
+    assert s.len() == 0
+    s.put("a/b", b"abc".to_vec())
+    s.put("a/c", b"z".to_vec())
+    s.put("b", Vec.new<u8>())
+    assert s.len() == 3
+    assert s.size("b")? == 0
+    assert s.get_range("a/b", 3, 0)?.len() == 0
+    let bad_off = try {
+        s.get_range("a/b", 4, 0)?
+        false
+    } catch {
+        e => e is .InvalidRange { .. },
+    }
+    assert bad_off
+    let bad_len = try {
+        s.get_range("a/b", 0, std.u64.MAX)?
+        false
+    } catch {
+        e => e is .InvalidRange { .. },
+    }
+    assert bad_len
+    let keys = s.list_prefix("a/")
+    assert keys.len() == 2 && keys[0] == "a/b" && keys[1] == "a/c"
+    assert s.list_prefix("missing").is_empty()
+    s.delete("b")?
+    assert !s.exists("b")
+    let del_missing = try {
+        s.delete("b")?
+        false
+    } catch {
+        e => e is .NotFound { .. },
+    }
+    assert del_missing
+}
+
+test "DiskObjectStore rejects directories invalid keys and supports ObjectStore wrapper" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tailbirdedge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let d = DiskObjectStore.new(root)
+        d.put("a/b", b"hello".to_vec())?
+        assert d.exists("a/b")
+        assert !d.exists("a")
+        assert !d.exists("")
+        assert !d.exists("a//b")
+        assert !d.exists("../escape")
+        let dir_get = try {
+            d.get("a")?
+            false
+        } catch {
+            e => e is .NotFound { .. },
+        }
+        assert dir_get
+        let dir_del = try {
+            d.delete("a")?
+            false
+        } catch {
+            e => e is .NotFound { .. },
+        }
+        assert dir_del
+        let dir_size = try {
+            d.size("a")?
+            false
+        } catch {
+            e => e is .NotFound { .. },
+        }
+        assert dir_size
+        assert d.list_prefix("a/")?.len() == 1
+        assert d.list_prefix("a/")?[0] == "a/b"
+        let bad_keys: Vec<str> = ["", "/x", "x/", "a//b", ".", "..", "a/../b", "a\\b"]
+        for k in bad_keys {
+            let bad = try {
+                d.put(k, b"x".to_vec())?
+                false
+            } catch {
+                e => e is .InvalidKey { .. },
+            }
+            assert bad
+        }
+        let wrapper = ObjectStore.from_disk(d)
+        assert wrapper.exists("a/b")
+        assert wrapper.get("a/b")? == t_bytes("hello")
+        assert wrapper.get_range("a/b", 1, 2)? == t_bytes("el")
+        assert wrapper.list_prefix("a/")?.len() == 1
+        let mem = ObjectStore.Memory(MemoryObjectStore.new())
+        assert storage_check(mut mem)?
+    }
+}
+
+test "storage_check preserves existing check keys" {
+    provide { std.sys.MemFs } {
+        let m = MemoryObjectStore.new()
+        m.put("tailbird/_check/object.bin", b"keep".to_vec())
+        m.put("tailbird/_check/object.bin.cond", b"keep2".to_vec())
+        let s = ObjectStore.Memory(m)
+        assert storage_check(mut s)?
+        assert s.get("tailbird/_check/object.bin")? == t_bytes("keep")
+        assert s.get("tailbird/_check/object.bin.cond")? == t_bytes("keep2")
+        assert s.list_prefix("tailbird/_check/")?.len() == 2
+    }
+}
+
+test "manifest and envelope bounds reject truncated payloads" {
+    let m = PartitionManifest {
+        topic: "orders",
+        partition: 1,
+        generation: 2,
+        segments: [
+            L1Segment { key: "seg", min_offset: 0, max_offset: 4, byte_size: 12, min_ts: 1, max_ts: 2 },
+        ],
+    }
+    let enc = encode_manifest(m)
+    let cuts: [u64; 6] = [0, 1, 16, 31, 32, enc.len() - 1]
+    for n in cuts {
+        let rejected = try {
+            decode_manifest(enc[0..n])?
+            false
+        } catch {
+            e => e is .Corrupt { .. },
+        }
+        assert rejected
+    }
+    let bad_utf8 = enc.clone()
+    let key_at = 32 + "orders".len() + 44
+    bad_utf8[key_at] = 255
+    let rehashed = t_rehash_footer(bad_utf8)
+    let rejected = try {
+        decode_manifest(rehashed)?
+        false
+    } catch {
+        e => e is .Corrupt { .. },
+    }
+    assert rejected
+}
+
+test "SigV4 URI canonical headers credentials and stamp edges" {
+    assert uri_encode("AZaz09-._~", true) == "AZaz09-._~"
+    assert uri_encode(" /+%", true) == "%20/%2B%25"
+    assert uri_encode(" /+%", false) == "%20%2F%2B%25"
+    assert uri_encode("é", true) == "%C3%A9"
+    assert canonical_header_value("  a \t  b  ") == "a b"
+    assert canonical_header_value("") == ""
+    let hs = canonical_headers([
+        S3Header.new("X-Test", " b  c "),
+        S3Header.new("A", "1"),
+        S3Header.new("x-test", "a"),
+    ])
+    assert hs.len() == 2
+    assert hs[0].name == "a" && hs[0].value == "1"
+    assert hs[1].name == "x-test" && hs[1].value == "b c,a"
+
+    let c = S3Credentials { access: "AK", secret: "SK", zone: "us-east-1" }
+    let alias = S3Credentials { access_key: "AK", secret_key: "SK", zone: "us-east-1" }
+    let mixed = S3Credentials { access: "AK", secret_key: "SK", zone: "us-east-1" }
+    let stamp = "20130524T000000Z"
+    let headers = Vec.new<S3Header>()
+    let sig = signature(c, "GET", "/", "", headers, EMPTY_SHA256, stamp)
+    assert signature(alias, "GET", "/", "", headers, EMPTY_SHA256, stamp) == sig
+    assert signature(mixed, "GET", "/", "", headers, EMPTY_SHA256, stamp) == sig
+
+    let empty_put = sign_s3_request_body(c, "PUT", "h", "/k", "", headers, Vec.new<u8>(), stamp)
+    assert empty_put.payload_hash == EMPTY_SHA256
+    assert empty_put.signature == sign_s3_request(c, "PUT", "h", "/k", "", headers, EMPTY_SHA256, stamp).signature
+    let body_put = sign_s3_request_body(c, "PUT", "h", "/k", "", headers, b"data", stamp)
+    assert body_put.payload_hash == sha256_hex("data")
+    assert body_put.signature != empty_put.signature
+
+    let extra: Vec<S3Header> = [S3Header.new("X-Amz-Meta", "  a  b ")]
+    let signed = sign_s3_request(c, "GET", "h", "/k", "", extra, EMPTY_SHA256, stamp)
+    assert signed.canonical_request.contains("\nx-amz-meta:a b\n")
+    assert signed.authorization.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-meta")
+
+    let odd_stamp = "1234567é9"
+    let odd_sig = signature(c, "GET", "/", "", headers, EMPTY_SHA256, odd_stamp)
+    assert odd_sig.len() == 64
+
+    let empty_headers = Vec.new<S3Header>()
+    let sorted_q = canonical_request_text("GET", "/", "b=2&a=1", empty_headers, EMPTY_SHA256)
+    assert sorted_q.contains("\n/\na=1&b=2\n")
+    let dup_q = canonical_request_text("GET", "/", "a=2&a=1", empty_headers, EMPTY_SHA256)
+    assert dup_q.contains("\n/\na=1&a=2\n")
+    let bare_q = canonical_request_text("GET", "/", "flag", empty_headers, EMPTY_SHA256)
+    assert bare_q.contains("\n/\nflag=\n")
+    let encoded_q = canonical_request_text("GET", "/", "x=%2f&prefix=a%20b&raw=a b", empty_headers, EMPTY_SHA256)
+    assert encoded_q.contains("\n/\nprefix=a%20b&raw=a%20b&x=%2F\n")
+}
+
+test "DiskObjectStore durable exclusive publish over MemFs" {
+    provide { std.sys.MemFs } {
+        let d = DiskObjectStore.new("memroot")
+        d.put("a/b", b"abc".to_vec())?
+        assert d.exists("a/b")
+        assert !d.exists("a")
+        assert d.get("a/b")? == t_bytes("abc")
+        d.put_if_none_match("c", b"one".to_vec())?
+        assert d.get("c")? == t_bytes("one")
+        let dup = try {
+            d.put_if_none_match("c", b"two".to_vec())?
+            false
+        } catch {
+            e => e is .AlreadyExists { .. },
+        }
+        assert dup
+        assert d.get("c")? == t_bytes("one")
+        d.delete("c")?
+        assert !d.exists("c")
+        assert d.list_prefix("")?.len() == 1
+    }
+}
+
+test "L0 decode rejects duplicate and out-of-order log groups and footer crc" {
+    let obj = L0Object {
+        edge_session: 4,
+        upload_seq: 1,
+        log_group_ids: [1u32, 2u32],
+        batches: [
+            t_l0_entry("orders", 0, 1, 0, 1, b"one".to_vec()),
+            t_l0_entry("events", 1, 2, 10, 1, b"two".to_vec()),
+        ],
+    }
+    let enc = encode_l0_object(obj)
+    let dup = enc.clone()
+    dup.put_u32_le(52, 1u32)
+    let dup_bad = t_rehash_footer(dup)
+    assert t_l0_corrupt(dup_bad)
+    let refs_rejected = try {
+        decode_l0_batch_refs(dup_bad, "k")?
+        false
+    } catch {
+        e => e is .Corrupt { .. },
+    }
+    assert refs_rejected
+    let range_rejected = try {
+        extract_l0_batch_range(dup_bad, L0_HEADER_SIZE + 8 + L0_FRAME_HEADER_SIZE + 6, 3)?
+        false
+    } catch {
+        e => e is .Corrupt { .. },
+    }
+    assert range_rejected
+
+    let swap = enc.clone()
+    swap.put_u32_le(48, 2u32)
+    swap.put_u32_le(52, 1u32)
+    assert t_l0_corrupt(t_rehash_footer(swap))
+
+    let bad_footer = enc.clone()
+    bad_footer.put_u32_le(enc.len() - 16, 0u32)
+    assert t_l0_corrupt(bad_footer)
+
+    let payload_at = L0_HEADER_SIZE + 8 + L0_FRAME_HEADER_SIZE + 6
+    let bad_payload = enc.clone()
+    bad_payload[payload_at] = bad_payload[payload_at] ^ 1
+    let rehashed_footer_only = t_rehash_footer(bad_payload)
+    assert t_l0_corrupt(rehashed_footer_only)
+}
+
+test "L1 decode rejects unordered batches and index entries" {
+    let obj = L1Object.new("orders", 0, [
+        t_stored(0, 2, b"ab".to_vec(), 10),
+        t_stored(10, 2, b"cd".to_vec(), 20),
+    ])
+    let enc = encode_l1_object(obj)
+    let frame0 = L1_HEADER_SIZE + "orders".len()
+    let frame1 = frame0 + L1_BATCH_HEADER_SIZE + 2
+    let frame1_end = frame1 + L1_BATCH_HEADER_SIZE + 2
+    let dup_off = enc.clone()
+    dup_off.put_u64_le(frame1 + 8, 0u64)
+    let dup_off_bad = t_rehash_footer(t_rehash_frame(dup_off, frame1, frame1_end))
+    assert t_l1_corrupt(dup_off_bad)
+    let order_off = enc.clone()
+    order_off.put_u64_le(frame1 + 8, 5u64)
+    let order_off_bad = t_rehash_footer(t_rehash_frame(order_off, frame1, frame1_end))
+    assert t_l1_corrupt(order_off_bad)
+
+    let index_start = enc.len() - 16 - 32
+    let dup_index = enc.clone()
+    let first_byte_pos = {
+        let d = enc.view_of()
+        std.bytes.load_u64_le(d, index_start + 8)
+    }
+    dup_index.put_u64_le(index_start + 24, first_byte_pos)
+    assert t_l1_corrupt(t_rehash_footer(dup_index))
+    let order_index = enc.clone()
+    order_index.put_u64_le(index_start + 16, 0u64)
+    assert t_l1_corrupt(t_rehash_footer(order_index))
+    let order_pos = enc.clone()
+    order_pos.put_u64_le(index_start + 24, frame0)
+    assert t_l1_corrupt(t_rehash_footer(order_pos))
+
+    let bad_min = enc.clone()
+    bad_min.put_u64_le(16, 1u64)
+    assert t_l1_corrupt(t_rehash_footer(t_rehash_l1_header(bad_min)))
+    let bad_max = enc.clone()
+    bad_max.put_u64_le(24, 12u64)
+    assert t_l1_corrupt(t_rehash_footer(t_rehash_l1_header(bad_max)))
+
+    let bad_footer = enc.clone()
+    bad_footer.put_u32_le(enc.len() - 16, 0u32)
+    assert t_l1_corrupt(bad_footer)
+    let payload_at = frame0 + L1_BATCH_HEADER_SIZE
+    let bad_payload = enc.clone()
+    bad_payload[payload_at] = bad_payload[payload_at] ^ 1
+    assert t_l1_corrupt(t_rehash_footer(bad_payload))
+}
+
+test "manifest decode rejects unordered segments and timestamps" {
+    let m = PartitionManifest {
+        topic: "orders",
+        partition: 0,
+        generation: 1,
+        segments: [
+            L1Segment { key: "s1", min_offset: 0, max_offset: 9, byte_size: 20, min_ts: 1, max_ts: 10 },
+            L1Segment { key: "s2", min_offset: 10, max_offset: 19, byte_size: 30, min_ts: 11, max_ts: 20 },
+        ],
+    }
+    let enc = encode_manifest(m)
+    let seg0 = 32 + "orders".len()
+    let seg1 = seg0 + 44 + 2
+    let dup = enc.clone()
+    dup.put_u64_le(seg1 + 4, 5u64)
+    let rejected_dup = try {
+        decode_manifest(t_rehash_footer(dup))?
+        false
+    } catch {
+        e => e is .Corrupt { .. },
+    }
+    assert rejected_dup
+    let order = enc.clone()
+    order.put_u64_le(seg1 + 4, 9u64)
+    let rejected_order = try {
+        decode_manifest(t_rehash_footer(order))?
+        false
+    } catch {
+        e => e is .Corrupt { .. },
+    }
+    assert rejected_order
+    let invert = enc.clone()
+    invert.put_u64_le(seg0 + 4, 100u64)
+    let rejected_invert = try {
+        decode_manifest(t_rehash_footer(invert))?
+        false
+    } catch {
+        e => e is .Corrupt { .. },
+    }
+    assert rejected_invert
+    let ts = enc.clone()
+    ts.put_u64_le(seg0 + 28, 100u64)
+    let rejected_ts = try {
+        decode_manifest(t_rehash_footer(ts))?
+        false
+    } catch {
+        e => e is .Corrupt { .. },
+    }
+    assert rejected_ts
+}
+
+test "apply_retention negative limits clock skew and boundaries" {
+    let m = PartitionManifest {
+        topic: "orders",
+        partition: 0,
+        generation: 2,
+        segments: [
+            L1Segment { key: "old", min_offset: 0, max_offset: 4, byte_size: 10, min_ts: 0, max_ts: 100 },
+            L1Segment { key: "new", min_offset: 5, max_offset: 9, byte_size: 10, min_ts: 50, max_ts: 500 },
+        ],
+    }
+    let (skew, expired_skew) = apply_retention(m, 400, 10, -2)
+    assert expired_skew.len() == 1 && expired_skew[0] == "old"
+    assert skew.segments.len() == 1 && skew.segments[0].key == "new"
+    let (infinite_age, expired_age) = apply_retention(m, 100000, -2, -1)
+    assert expired_age.is_empty() && infinite_age.segments.len() == 2
+    let (infinite_bytes, expired_bytes) = apply_retention(m, 100000, -1, -2)
+    assert expired_bytes.is_empty() && infinite_bytes.segments.len() == 2
+    let (huge_age, expired_huge) = apply_retention(m, 100000, std.i64.MAX, -1)
+    assert expired_huge.is_empty() && huge_age.segments.len() == 2
+    let (zero_bytes, expired_zero) = apply_retention(m, 10, -100, 0)
+    assert expired_zero.len() == 2 && expired_zero[0] == "old" && expired_zero[1] == "new"
+    assert zero_bytes.segments.is_empty()
+    let (exact, expired_exact) = apply_retention(m, 501, 400, -1)
+    assert expired_exact.len() == 1 && expired_exact[0] == "old"
+    assert exact.segments.len() == 1 && exact.segments[0].key == "new"
+}
+
+test "compact_keyed_records negative offsets and tie order" {
+    let records: Vec<KeyedRecord> = [
+        KeyedRecord { offset: -5, timestamp_ms: 50, key: t_bytes("a"), value: .Some(t_bytes("x")) },
+        KeyedRecord { offset: -10, timestamp_ms: 100, key: t_bytes("b"), value: .None },
+        KeyedRecord { offset: -5, timestamp_ms: 20, key: t_bytes("c"), value: .Some(t_bytes("y")) },
+        KeyedRecord { offset: -20, timestamp_ms: 10, key: t_bytes("d"), value: .Some(t_bytes("z")) },
+    ]
+    let out = compact_keyed_records(records, 100)
+    assert out.len() == 4
+    assert out[0].offset == -20 && out[0].key == t_bytes("d")
+    assert out[1].offset == -10 && out[1].key == t_bytes("b")
+    assert out[2].offset == -5 && out[2].key == t_bytes("a")
+    assert out[3].offset == -5 && out[3].key == t_bytes("c")
+}
+
+test "UploadGcTracker orphan objects duplicate keys and active sessions" {
+    let t = UploadGcTracker.new()
+    assert !t.is_l0_safe_to_delete("l0/missing")
+    assert !t.is_l1_safe_to_delete("l1/missing")
+    let empty = t.plan_gc()
+    assert empty.l0_keys.is_empty() && empty.l1_keys.is_empty()
+    t.register_edge_session(5)
+    t.track_l0_object("l0/5/1", 5, 1, [7u32])
+    assert !t.is_l0_safe_to_delete("l0/5/1")
+    t.record_upload_closure(5, 7, 2)
+    assert t.is_l0_safe_to_delete("l0/5/1")
+    t.commit_manifest("orders", 0, "m/a", 1, ["l1/shared"])
+    t.commit_manifest("orders", 0, "m/b", 2, ["l1/shared", "l1/new"])
+    t.commit_manifest("orders", 0, "m/c", 3, ["l1/shared"])
+    let safe = t.safe_l1_deletions()
+    assert safe.len() == 1 && safe[0] == "l1/new"
+    assert !t.is_l1_safe_to_delete("l1/shared")
+    assert !t.is_l1_safe_to_delete("l1/orphan")
+    t.acquire_reader_lease("m/b", "lease")
+    let blocked = t.safe_l1_deletions()
+    assert blocked.len() == 0
+    assert t.release_reader_lease("m/b", "lease")
+    assert t.safe_l1_deletions().len() == 1
+}
+
+test "S3SigV4 official AWS test suite vectors" {
+    let c = t_suite_creds()
+    let stamp = "20150830T123600Z"
+    let empty_headers = Vec.new<S3Header>()
+    let base_headers: Vec<S3Header> = [
+        S3Header.new("Host", "example.amazonaws.com"),
+        S3Header.new("X-Amz-Date", stamp),
+    ]
+    let expected_creq = "GET\n/\n\nhost:example.amazonaws.com\nx-amz-date:20150830T123600Z\n\nhost;x-amz-date\n${EMPTY_SHA256}"
+    assert canonical_request_text("GET", "/", "", base_headers, EMPTY_SHA256) == expected_creq
+    let get_vanilla = signature(c, "GET", "/", "", base_headers, EMPTY_SHA256, stamp)
+    assert get_vanilla == "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"
+    assert signature(c, "GET", "", "", base_headers, EMPTY_SHA256, stamp) == get_vanilla
+    assert signature(c, "GET", "/%E1%88%B4", "", base_headers, EMPTY_SHA256, stamp) == signature(c, "GET", "/ሴ", "", base_headers, EMPTY_SHA256, stamp)
+    assert authorization(c, "GET", "/", "", base_headers, EMPTY_SHA256, stamp).contains("Signature=$get_vanilla")
+    let vanilla_signed = sign_s3_request(c, "GET", "example.amazonaws.com", "/", "", empty_headers, EMPTY_SHA256, stamp)
+    assert vanilla_signed.string_to_sign == "AWS4-HMAC-SHA256\n20150830T123600Z\n20150830/us-east-1/service/aws4_request\n${sha256_hex(vanilla_signed.canonical_request)}"
+    assert vanilla_signed.canonical_request == canonical_request_text("GET", "/", "", [
+        S3Header.new("Host", "example.amazonaws.com"),
+        S3Header.new("X-Amz-Content-Sha256", EMPTY_SHA256),
+        S3Header.new("X-Amz-Date", stamp),
+    ], EMPTY_SHA256)
+    assert sign_s3_request(c, "GET", "example.amazonaws.com", "", "", empty_headers, EMPTY_SHA256, stamp).canonical_request == vanilla_signed.canonical_request
+
+    assert signature(c, "GET", "/", "Param2=value2&Param1=value1", base_headers, EMPTY_SHA256, stamp) == "b97d918cfa904a5beff61c982a1b6f458b799221646efd99d3219ec94cdf2500"
+    assert signature(c, "GET", "/", "Param1=value2&Param1=Value1", base_headers, EMPTY_SHA256, stamp) == "eedbc4e291e521cf13422ffca22be7d2eb8146eecf653089df300a15b2382bd1"
+    assert signature(c, "GET", "/", "Param1=value2&Param1=value1", base_headers, EMPTY_SHA256, stamp) == "5772eed61e12b33fae39ee5e7012498b51d56abc0abb7c60486157bd471c4694"
+    assert signature(c, "GET", "/", "ሴ=bar", base_headers, EMPTY_SHA256, stamp) == "2cdec8eed098649ff3a119c94853b13c643bcf08f8b0a1d91e12c9027818dd04"
+    assert signature(c, "GET", "/-._~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", "", base_headers, EMPTY_SHA256, stamp) == "07ef7494c76fa4850883e2b006601f940f8a34d404d0cfa977f52a65bbf5f24f"
+    assert signature(c, "GET", "/ሴ", "", base_headers, EMPTY_SHA256, stamp) == "8318018e0b0f223aa2bbf98705b62bb787dc9c0e678f255a891fd03141be5d85"
+    assert canonical_request_text("GET", "/ሴ", "", base_headers, EMPTY_SHA256).contains("\n/%E1%88%B4\n")
+    assert signature(c, "POST", "/", "", base_headers, EMPTY_SHA256, stamp) == "5da7c1a2acd57cee7505fc6676e4e544621c30862966e37dddb68e92efbe5d6b"
+
+    let trim_headers: Vec<S3Header> = [
+        S3Header.new("Host", "example.amazonaws.com"),
+        S3Header.new("My-Header1", "value1"),
+        S3Header.new("My-Header2", "\"a   b   c\""),
+        S3Header.new("X-Amz-Date", stamp),
+    ]
+    assert signature(c, "GET", "/", "", trim_headers, EMPTY_SHA256, stamp) == "acc3ed3afb60bb290fc8d2dd0098b9911fcaa05412b367055dee359757a9c736"
+    let multiline_headers: Vec<S3Header> = [
+        S3Header.new("Host", "example.amazonaws.com"),
+        S3Header.new("My-Header1", "value1\n  value2\n     value3"),
+        S3Header.new("X-Amz-Date", stamp),
+    ]
+    assert canonical_request_text("GET", "/", "", multiline_headers, EMPTY_SHA256).contains("my-header1:value1,value2,value3\n")
+    assert signature(c, "GET", "/", "", multiline_headers, EMPTY_SHA256, stamp) == "ba17b383a53190154eb5fa66a1b836cc297cc0a3d70a5d00705980573d8ff790"
+    let duplicate_headers: Vec<S3Header> = [
+        S3Header.new("Host", "example.amazonaws.com"),
+        S3Header.new("My-Header1", "value2"),
+        S3Header.new("My-Header1", "value2"),
+        S3Header.new("My-Header1", "value1"),
+        S3Header.new("X-Amz-Date", stamp),
+    ]
+    assert canonical_request_text("GET", "/", "", duplicate_headers, EMPTY_SHA256).contains("my-header1:value2,value2,value1\n")
+    assert signature(c, "GET", "/", "", duplicate_headers, EMPTY_SHA256, stamp) == "c9d5ea9f3f72853aea855b47ea873832890dbdd183b4468f858259531a5138ea"
+    let order_headers: Vec<S3Header> = [
+        S3Header.new("Host", "example.amazonaws.com"),
+        S3Header.new("My-Header1", "value4"),
+        S3Header.new("My-Header1", "value1"),
+        S3Header.new("My-Header1", "value3"),
+        S3Header.new("My-Header1", "value2"),
+        S3Header.new("X-Amz-Date", stamp),
+    ]
+    assert signature(c, "GET", "/", "", order_headers, EMPTY_SHA256, stamp) == "08c7e5a9acfcfeb3ab6b2185e75ce8b1deb5e634ec47601a50643f830c755c01"
+
+    let token = "AQoDYXdzEPT//////////wEXAMPLEtc764bNrC9SAPBSM22wDOk4x4HIZ8j4FZTwdQWLWsKWHGBuFqwAeMicRXmxfpSPfIeoIYRqTflfKD8YUuwthAx7mSEI/qkPpKPi/kMcGdQrmGdeehM4IC1NtBmUpp2wUE8phUZampKsburEDy0KPkyQDYwT7WZ0wq5VSXDvp75YU9HFvlRd8Tx6q6fE8YQcHNVXAkiY9q6d+xo0rKwT38xVqr7ZD0u0iPPkUL64lIZbqBAz+scqKmlzm8FDrypNC9Yjc8fPOLn9FX9KSYvKTr4rvx3iSIlTJabIQwj2ICCR/oLxBA=="
+    let tc = S3Credentials {
+        access_key: "AKIDEXAMPLE",
+        secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        zone: "us-east-1",
+        service: "service",
+        session_token: token.clone(),
+    }
+    assert signature(tc, "POST", "/", "", base_headers, EMPTY_SHA256, stamp) == "85d96828115b5dc0cfc3bd16ad9e210dd772bbebba041836c64533a82be05ead"
+    let explicit_headers: Vec<S3Header> = [
+        S3Header.new("Host", "example.amazonaws.com"),
+        S3Header.new("X-Amz-Date", stamp),
+        S3Header.new("X-Amz-Security-Token", token),
+    ]
+    assert signature(c, "POST", "/", "", explicit_headers, EMPTY_SHA256, stamp) == "85d96828115b5dc0cfc3bd16ad9e210dd772bbebba041836c64533a82be05ead"
+    let sts_signed_headers: Vec<S3Header> = [
+        S3Header.new("Host", "example.amazonaws.com"),
+        S3Header.new("X-Amz-Content-Sha256", EMPTY_SHA256),
+        S3Header.new("X-Amz-Date", stamp),
+        S3Header.new("X-Amz-Security-Token", token),
+    ]
+    let sts = sign_s3_request(tc, "POST", "example.amazonaws.com", "/", "", empty_headers, EMPTY_SHA256, stamp)
+    assert sts.signature == signature(tc, "POST", "/", "", sts_signed_headers, EMPTY_SHA256, stamp)
+    assert sts.authorization.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token")
+    assert sts.headers.len() == 4
+    assert sts.headers[3].name == "x-amz-security-token" && sts.headers[3].value == token
+    let explicit_token: Vec<S3Header> = [S3Header.new("X-Amz-Security-Token", token)]
+    let sts_explicit = sign_s3_request(tc, "POST", "example.amazonaws.com", "/", "", explicit_token, EMPTY_SHA256, stamp)
+    assert sts_explicit.signature == sts.signature
+    assert sts_explicit.headers.len() == 4
+    assert sts_explicit.headers[3].value == token
+}
+
+test "SigV4 URI encoding canonical query and path edges" {
+    assert uri_encode("/a b/%2f/%zz/é", true) == "/a%20b/%2F/%25zz/%C3%A9"
+    assert uri_encode(uri_encode("/a b/é", true), true) == "/a%20b/%C3%A9"
+    assert uri_encode("a/b?c=d&e", false) == "a%2Fb%3Fc%3Dd%26e"
+    assert uri_encode("AZaz09-._~", true) == "AZaz09-._~"
+    assert uri_encode("", true) == "/"
+    assert uri_encode("", false) == ""
+    assert uri_encode("/a%7eb/%20/%2520/%2f", true) == "/a~b/%20/%2520/%2F"
+    let empty_headers = Vec.new<S3Header>()
+    let empty_path = canonical_request_text("GET", "", "", empty_headers, EMPTY_SHA256)
+    assert empty_path == "GET\n/\n\n\n\n${EMPTY_SHA256}"
+    let raw_path = canonical_request_text("GET", r#"/test$$file.text"#, "", empty_headers, EMPTY_SHA256)
+    let encoded_path = canonical_request_text("GET", "/test%24%24file.text", "", empty_headers, EMPTY_SHA256)
+    assert raw_path == encoded_path
+    assert raw_path.contains("\n/test%24%24file.text\n")
+    let q = canonical_request_text("GET", "/", "b=2&a=2&a=1&a=&=empty&&flag&k=&k&&x=%2f&x=a%20b&raw=a b", empty_headers, EMPTY_SHA256)
+    assert q.contains("\n/\n=empty&a=&a=1&a=2&b=2&flag=&k=&k=&raw=a%20b&x=%2F&x=a%20b\n")
+    let tie = canonical_request_text("GET", "/", "a=2&a=z&a=A", empty_headers, EMPTY_SHA256)
+    assert tie.contains("\n/\na=2&a=A&a=z\n")
+}
+
+test "SigV4 canonical headers duplicates multiline and sorting" {
+    assert canonical_header_value("\t a\t\tb  \r\n  c\n") == "a b,c"
+    assert canonical_header_value("a\n\nb") == "a,b"
+    assert canonical_header_value("  a \t  b  ") == "a b"
+    assert canonical_header_value("") == ""
+    let hs = canonical_headers([
+        S3Header.new("X-Zed", " 4 "),
+        S3Header.new("host", "example"),
+        S3Header.new("A-Header", "1"),
+        S3Header.new("x-zed", "2\t\t3"),
+        S3Header.new("X-Zed", "5"),
+        S3Header.new("a-header", "0"),
+    ])
+    assert hs.len() == 3
+    assert hs[0].name == "a-header" && hs[0].value == "1,0"
+    assert hs[1].name == "host" && hs[1].value == "example"
+    assert hs[2].name == "x-zed" && hs[2].value == "4,2 3,5"
+    let c = t_creds()
+    let empty_headers = Vec.new<S3Header>()
+    let short_sig = signature(c, "GET", "/", "", empty_headers, EMPTY_SHA256, "1234")
+    assert short_sig.len() == 64
+    let unicode_stamp = signature(c, "GET", "/", "", empty_headers, EMPTY_SHA256, "1234567é9")
+    assert unicode_stamp.len() == 64
+}
+
+test "DiskObjectStore rejects traversal NUL and symlink parents" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tailbirdsec")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let d = DiskObjectStore.new(root)
+        let nul_key = std.text.from_utf8_slice(b"a\x00b")?
+        let bad_keys: Vec<str> = [
+            "",
+            "/",
+            "/abs",
+            "../etc/passwd",
+            "..",
+            ".",
+            "./x",
+            "a/../b",
+            "a/./b",
+            "a//b",
+            "a/",
+            "a\\b",
+            "a\\..\\b",
+            nul_key,
+        ]
+        for k in bad_keys {
+            let put_bad = try {
+                d.put(k, b"x".to_vec())?
+                false
+            } catch {
+                e => e is .InvalidKey { .. },
+            }
+            assert put_bad
+            let cond_bad = try {
+                d.put_if_none_match(k, b"x".to_vec())?
+                false
+            } catch {
+                e => e is .InvalidKey { .. },
+            }
+            assert cond_bad
+            let get_bad = try {
+                d.get(k)?
+                false
+            } catch {
+                e => e is .InvalidKey { .. },
+            }
+            assert get_bad
+            let range_bad = try {
+                d.get_range(k, 0, 1)?
+                false
+            } catch {
+                e => e is .InvalidKey { .. },
+            }
+            assert range_bad
+            let del_bad = try {
+                d.delete(k)?
+                false
+            } catch {
+                e => e is .InvalidKey { .. },
+            }
+            assert del_bad
+            let size_bad = try {
+                d.size(k)?
+                false
+            } catch {
+                e => e is .InvalidKey { .. },
+            }
+            assert size_bad
+            assert !d.exists(k)
+        }
+        assert d.list_prefix("")?.is_empty()
+
+        let outside = tmp.join("outside")?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.symlink(outside, "$root/link")?
+        let escaped_put = try {
+            d.put("link/escape", b"pwn".to_vec())?
+            false
+        } catch {
+            e => e is .InvalidKey { .. },
+        }
+        assert escaped_put
+        let escaped_cond = try {
+            d.put_if_none_match("link/escape", b"pwn".to_vec())?
+            false
+        } catch {
+            e => e is .InvalidKey { .. },
+        }
+        assert escaped_cond
+        assert !(std.sys.Fs.exists("$outside/escape") ?? false)
+        let escaped_get = try {
+            d.get("link/escape")?
+            false
+        } catch {
+            e => e is .InvalidKey { .. },
+        }
+        assert escaped_get
+        let escaped_del = try {
+            d.delete("link/escape")?
+            false
+        } catch {
+            e => e is .InvalidKey { .. },
+        }
+        assert escaped_del
+        assert !d.exists("link/escape")
+    }
+}
+
+test "DiskObjectStore atomic writes full reads and temp cleanup" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tailbirdatomic")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let d = DiskObjectStore.new(root)
+        let big = Vec.with_capacity<u8>(140000)
+        for i in 0..140000u64 {
+            big.push(((i * 37 + 11) % 251).to_u8())
+        }
+        d.put("big/object.bin", big)?
+        assert d.get("big/object.bin")? == big
+        assert d.size("big/object.bin")? == 140000
+        assert d.get_range("big/object.bin", 65530, 40)? == big[65530..65570].to_vec()
+        d.put("big/object.bin", b"short".to_vec())?
+        assert d.get("big/object.bin")? == b"short"
+        d.put_if_none_match("cond/key", b"first".to_vec())?
+        let collision = try {
+            d.put_if_none_match("cond/key", b"second".to_vec())?
+            false
+        } catch {
+            e => e is .AlreadyExists { .. },
+        }
+        assert collision
+        assert d.get("cond/key")? == t_bytes("first")
+        assert d.get_range("cond/key", 1, 3)? == t_bytes("irs")
+        d.put("empty/key", Vec.new<u8>())?
+        assert d.exists("empty/key")
+        assert d.size("empty/key")? == 0
+        assert d.get("empty/key")?.is_empty()
+        assert d.get_range("empty/key", 0, 0)?.is_empty()
+        let before = d.list_prefix("")?
+        assert before.len() == 3 && before[0] == "big/object.bin" && before[1] == "cond/key" && before[2] == "empty/key"
+        let failed_put = try {
+            d.put("big", b"boom".to_vec())?
+            false
+        } catch {
+            e => e is .Io { .. },
+        }
+        assert failed_put
+        let failed_cond = try {
+            d.put_if_none_match("big", b"boom".to_vec())?
+            false
+        } catch {
+            e => e is .AlreadyExists { .. },
+        }
+        assert failed_cond
+        for e in std.sys.Fs.list(root)? {
+            assert !e.name.contains(".blood-tmp-")
+        }
+        for e in std.sys.Fs.list("$root/big")? {
+            assert !e.name.contains(".blood-tmp-")
+        }
+        let after = d.list_prefix("")?
+        assert after.len() == before.len() && after[0] == before[0] && after[1] == before[1] && after[2] == before[2]
+    }
+}
+
+test "DiskObjectStore list sorted relative keys skips hidden and temp files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tailbirdlist")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let d = DiskObjectStore.new(root)
+        d.put("z/2", t_bytes("z2"))?
+        d.put("a/1", t_bytes("a1"))?
+        d.put("m/3", t_bytes("m3"))?
+        std.sys.Fs.write("$root/.hidden", t_bytes("h"))?
+        std.sys.Fs.write("$root/z/.hidden-child", t_bytes("h"))?
+        std.sys.Fs.write("$root/z/.x.blood-tmp-1-0", t_bytes("t"))?
+        std.sys.Fs.write("$root/z/scratch.tmp", t_bytes("t"))?
+        std.sys.Fs.make_dir_all("$root/.secret")?
+        std.sys.Fs.write("$root/.secret/file", t_bytes("s"))?
+        let keys = d.list_prefix("")?
+        assert keys.len() == 3
+        assert keys[0] == "a/1" && keys[1] == "m/3" && keys[2] == "z/2"
+        let zkeys = d.list_prefix("z/")?
+        assert zkeys.len() == 1 && zkeys[0] == "z/2"
+        assert d.get("a/1")? == t_bytes("a1")
+    }
+}
+
+test "storage_check detects corrupt L0 L1 and manifest objects" {
+    provide { std.sys.MemFs } {
+        let l0 = encode_l0_object(L0Object {
+            edge_session: 1,
+            upload_seq: 2,
+            log_group_ids: [3u32],
+            batches: [t_l0_entry("orders", 0, 3, 0, 1, b"l0-body".to_vec())],
+        })
+        let l1 = encode_l1_object(L1Object.new("orders", 0, [t_stored(0, 1, b"l1-body".to_vec(), 10)]))
+        let manifest = encode_manifest(PartitionManifest {
+            topic: "orders",
+            partition: 0,
+            generation: 1,
+            segments: [L1Segment {
+                key: "l1/orders/0/a",
+                min_offset: 0,
+                max_offset: 0,
+                byte_size: l1.len(),
+                min_ts: 10,
+                max_ts: 10,
+            }],
+        })
+        let store = ObjectStore.Memory(MemoryObjectStore.new())
+        store.put("l0/1/2", l0)?
+        store.put("l1/orders/0/a", l1)?
+        store.put("manifests/orders/0/m", manifest)?
+        assert storage_check(mut store)?
+        assert store.get("l0/1/2")? == l0
+        assert store.get("l1/orders/0/a")? == l1
+        assert store.get("manifests/orders/0/m")? == manifest
+
+        store.put("l0/1/2", t_flip(l0, 12))?
+        let bad_l0 = try {
+            let _ = storage_check(mut store)?
+            false
+        } catch {
+            e => e is .Corrupt { .. },
+        }
+        assert bad_l0
+        assert store.list_prefix("tailbird/_check/")?.is_empty()
+        store.put("l0/1/2", l0)?
+
+        store.put("l1/orders/0/a", t_flip(l1, 2))?
+        let bad_l1 = try {
+            let _ = storage_check(mut store)?
+            false
+        } catch {
+            e => e is .Corrupt { .. },
+        }
+        assert bad_l1
+        store.put("l1/orders/0/a", l1)?
+
+        store.put("manifests/orders/0/m", t_flip(manifest, 10))?
+        let bad_manifest = try {
+            let _ = storage_check(mut store)?
+            false
+        } catch {
+            e => e is .Corrupt { .. },
+        }
+        assert bad_manifest
+        store.put("manifests/orders/0/m", manifest)?
+        assert storage_check(mut store)?
+    }
+}
+
+test "storage_move is idempotent preserves exact bytes and skips temp files" {
+    provide { std.sys.MemFs } {
+        let m = MemoryObjectStore.new()
+        m.put("data/a", b"\x00\x01\xff".to_vec())
+        m.put("data/b", t_bytes("payload-b"))
+        let src = ObjectStore.Memory(m)
+        let dst = ObjectStore.Memory(MemoryObjectStore.new())
+        assert storage_move(mut src, mut dst)? == 2
+        assert dst.get("data/a")? == b"\x00\x01\xff".to_vec()
+        assert dst.get("data/b")? == t_bytes("payload-b")
+        assert storage_move(mut src, mut dst)? == 2
+        assert dst.list_prefix("")?.len() == 2
+        assert dst.get("data/a")? == b"\x00\x01\xff".to_vec()
+        assert dst.get("data/b")? == t_bytes("payload-b")
+    }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tailbirdmove2")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let src_root = tmp.join("src")?
+        let dst_root = tmp.join("dst")?
+        let s = DiskObjectStore.new(src_root)
+        let data_a = b"\x00\x01\x02\xff\xfe".to_vec()
+        let data_b = t_bytes("exact-bytes")
+        s.put("data/a", data_a)?
+        s.put("data/b", data_b)?
+        let src = ObjectStore.Disk(s)
+        std.sys.Fs.write("$src_root/.hidden", t_bytes("skip"))?
+        std.sys.Fs.write("$src_root/data/.leftover.blood-tmp-9-1", t_bytes("skip"))?
+        let dst = ObjectStore.Disk(DiskObjectStore.new(dst_root))
+        assert storage_move(mut src, mut dst)? == 2
+        assert dst.get("data/a")? == data_a
+        assert dst.get("data/b")? == data_b
+        assert src.get("data/a")? == data_a
+        assert storage_move(mut src, mut dst)? == 2
+        assert dst.get("data/a")? == data_a
+        assert dst.get("data/b")? == data_b
+        assert dst.list_prefix("")?.len() == 2
+        assert !dst.exists(".hidden")
+        assert !dst.exists("data/.leftover.blood-tmp-9-1")
+    }
+}
+
+test "compact_keyed_records sorted path equal offsets and edge keys" {
+    let records: Vec<KeyedRecord> = [
+        KeyedRecord { offset: 1, timestamp_ms: 0, key: Vec.new(), value: .Some(t_bytes("v0")) },
+        KeyedRecord { offset: 2, timestamp_ms: 5, key: t_bytes("a"), value: .Some(Vec.new()) },
+        KeyedRecord { offset: 5, timestamp_ms: 10, key: t_bytes("b"), value: .None },
+        KeyedRecord { offset: 5, timestamp_ms: 20, key: t_bytes("c"), value: .Some(t_bytes("c1")) },
+        KeyedRecord { offset: 5, timestamp_ms: 30, key: t_bytes("a"), value: .Some(t_bytes("a2")) },
+        KeyedRecord { offset: 9, timestamp_ms: 10, key: t_bytes("b"), value: .None },
+        KeyedRecord { offset: 10, timestamp_ms: 9, key: t_bytes("d"), value: .None },
+    ]
+    let out = compact_keyed_records(records, 10)
+    assert out.len() == 4
+    assert out[0].offset == 1 && out[0].key.len() == 0
+    assert out[1].offset == 5 && out[1].key == t_bytes("c")
+    assert out[2].offset == 5 && out[2].key == t_bytes("a") && out[2].timestamp_ms == 30
+    assert out[2].value is .Some && (out[2].value ?? t_bytes("x")) == t_bytes("a2")
+    assert out[3].offset == 9 && out[3].key == t_bytes("b") && out[3].value is .None
+}
+
+test "compact_keyed_records unordered same offset tie follows input index" {
+    let records: Vec<KeyedRecord> = [
+        KeyedRecord { offset: 7, timestamp_ms: 30, key: t_bytes("z"), value: .Some(t_bytes("z1")) },
+        KeyedRecord { offset: 2, timestamp_ms: 10, key: t_bytes("a"), value: .Some(t_bytes("a1")) },
+        KeyedRecord { offset: 7, timestamp_ms: 20, key: t_bytes("a"), value: .Some(t_bytes("a2")) },
+        KeyedRecord { offset: 7, timestamp_ms: 40, key: t_bytes("m"), value: .None },
+    ]
+    let out = compact_keyed_records(records, 30)
+    assert out.len() == 3
+    assert out[0].offset == 7 && out[0].key == t_bytes("z")
+    assert out[1].offset == 7 && out[1].key == t_bytes("a")
+    assert out[2].offset == 7 && out[2].key == t_bytes("m")
+}
+
+test "UploadGcTracker safety horizon boundaries and monotonic closure" {
+    let t = UploadGcTracker.new()
+    t.track_l0_object("l0/edge5", 4, 5, [1u32, 2u32])
+    t.track_l0_object("l0/edge6", 4, 6, [1u32, 2u32])
+    t.track_l0_object("l0/edge7", 4, 7, [1u32, 2u32])
+    t.record_upload_closure(4, 1, 6)
+    t.record_upload_closure(4, 2, 6)
+    assert t.is_l0_safe_to_delete("l0/edge5")
+    assert !t.is_l0_safe_to_delete("l0/edge6")
+    assert !t.is_l0_safe_to_delete("l0/edge7")
+    t.record_upload_closure(4, 1, 3)
+    assert t.is_l0_safe_to_delete("l0/edge5")
+    t.record_upload_closure(4, 1, 7)
+    t.record_upload_closure(4, 2, 8)
+    assert t.is_l0_safe_to_delete("l0/edge6")
+    assert !t.is_l0_safe_to_delete("l0/edge7")
+    let safe = t.safe_l0_deletions()
+    assert safe.len() == 2 && safe[0] == "l0/edge5" && safe[1] == "l0/edge6"
+    t.end_edge_session(4)
+    t.record_session_end(4, 1)
+    assert !t.is_l0_safe_to_delete("l0/edge7")
+    t.record_session_end(4, 2)
+    assert t.is_l0_safe_to_delete("l0/edge7")
+}
+
+test "UploadGcTracker pinned manifest lease release and overlap" {
+    let t = UploadGcTracker.new()
+    t.commit_manifest("orders", 0, "p/a", 1, ["l1/pin"])
+    t.commit_manifest("orders", 0, "p/b", 2, ["l1/next"])
+    assert t.is_l1_safe_to_delete("l1/pin")
+    assert !t.is_l1_safe_to_delete("l1/next")
+    t.acquire_reader_lease("p/a", "r1")
+    t.acquire_reader_lease("p/a", "r2")
+    assert !t.is_l1_safe_to_delete("l1/pin")
+    assert t.safe_l1_deletions().is_empty()
+    assert t.release_reader_lease("p/a", "r1")
+    assert !t.is_l1_safe_to_delete("l1/pin")
+    assert t.safe_l1_deletions().is_empty()
+    assert t.release_reader_lease("p/a", "r2")
+    assert t.is_l1_safe_to_delete("l1/pin")
+    let safe = t.safe_l1_deletions()
+    assert safe.len() == 1 && safe[0] == "l1/pin"
+    t.commit_manifest("orders", 0, "p/c", 3, ["l1/next", "l1/next"])
+    assert !t.is_l1_safe_to_delete("l1/next")
+    t.commit_manifest("orders", 0, "p/d", 4, ["l1/pin"])
+    let safe2 = t.safe_l1_deletions()
+    assert safe2.len() == 1 && safe2[0] == "l1/next"
+    assert !t.is_l1_safe_to_delete("l1/pin")
+}
+
+test "UploadGcTracker duplicate object keys updates and empty manifest" {
+    let t = UploadGcTracker.new()
+    t.track_l0_object("dup", 1, 1, [1u32])
+    t.record_upload_closure(1, 1, 2)
+    assert t.is_l0_safe_to_delete("dup")
+    t.track_l0_object("dup", 1, 5, [1u32, 2u32])
+    assert !t.is_l0_safe_to_delete("dup")
+    t.record_upload_closure(1, 2, 6)
+    assert !t.is_l0_safe_to_delete("dup")
+    t.record_upload_closure(1, 1, 6)
+    assert t.is_l0_safe_to_delete("dup")
+    let l0 = t.safe_l0_deletions()
+    assert l0.len() == 1 && l0[0] == "dup"
+
+    let m = UploadGcTracker.new()
+    m.commit_manifest("orders", 0, "empty/a", 1, ["l1/old", "l1/old"])
+    assert !m.is_l1_safe_to_delete("l1/old")
+    let empty_keys = Vec.new<str>()
+    m.commit_manifest("orders", 0, "empty/b", 2, empty_keys)
+    assert m.is_l1_safe_to_delete("l1/old")
+    assert !m.is_l1_safe_to_delete("l1/never")
+    let l1 = m.safe_l1_deletions()
+    assert l1.len() == 1 && l1[0] == "l1/old"
+    assert m.plan_gc().l1_keys[0] == "l1/old"
+}
+
+test "UploadGcTracker overlapping references dedup and pins" {
+    let t = UploadGcTracker.new()
+    t.track_l0_object("l0/overlap", 3, 1, [9u32])
+    t.record_upload_closure(3, 9, 2)
+    t.add_l0_reference("l0/overlap")
+    t.add_l0_reference("l0/overlap")
+    let _ = t.remove_l0_reference("l0/overlap")
+    assert !t.is_l0_safe_to_delete("l0/overlap")
+    let _ = t.remove_l0_reference("l0/overlap")
+    assert t.is_l0_safe_to_delete("l0/overlap")
+    let l0 = t.safe_l0_deletions()
+    assert l0.len() == 1 && l0[0] == "l0/overlap"
+    t.commit_manifest("orders", 0, "over/a", 1, ["l1/overlap", "l1/overlap"])
+    t.commit_manifest("orders", 0, "over/b", 2, ["l1/overlap"])
+    assert !t.is_l1_safe_to_delete("l1/overlap")
+    t.commit_manifest("orders", 0, "over/c", 3, Vec.new<str>())
+    assert t.is_l1_safe_to_delete("l1/overlap")
+    let l1 = t.safe_l1_deletions()
+    assert l1.len() == 1 && l1[0] == "l1/overlap"
+}
+
+test "SigV4 extra official vectors query encoding and token precedence" {
+    let c = t_suite_creds()
+    let stamp = "20150830T123600Z"
+    let base_headers: Vec<S3Header> = [
+        S3Header.new("Host", "example.amazonaws.com"),
+        S3Header.new("X-Amz-Date", stamp),
+    ]
+    assert signature(c, "GET", "/", "Param1=value1", base_headers, EMPTY_SHA256, stamp) == "a67d582fa61cc504c4bae71f336f98b97f1ea3c7a6bfe1b6e45aec72011b9aeb"
+    assert signature(c, "GET", "/", "-._~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz=-._~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", base_headers, EMPTY_SHA256, stamp) == "9c3e54bfcdf0b19771a7f523ee5669cdf59bc7cc0884027167c21bb143a40197"
+    let sort_headers: Vec<S3Header> = [
+        S3Header.new("Host", "example.amazonaws.com"),
+        S3Header.new("My-Header1", "value1"),
+        S3Header.new("X-Amz-Date", stamp),
+    ]
+    assert signature(c, "POST", "/", "", sort_headers, EMPTY_SHA256, stamp) == "c5410059b04c1ee005303aed430f6e6645f61f4dc9e1461ec8f8916fdf18852c"
+    let value_headers: Vec<S3Header> = [
+        S3Header.new("Host", "example.amazonaws.com"),
+        S3Header.new("My-Header1", "VALUE1"),
+        S3Header.new("X-Amz-Date", stamp),
+    ]
+    assert signature(c, "POST", "/", "", value_headers, EMPTY_SHA256, stamp) == "cdbc9802e29d2942e5e10b5bccfdd67c5f22c7c4e8ae67b53629efa58b974b7d"
+    let form = sha256_hex("Param1=value1")
+    let form_headers: Vec<S3Header> = [
+        S3Header.new("Content-Type", "application/x-www-form-urlencoded"),
+        S3Header.new("Host", "example.amazonaws.com"),
+        S3Header.new("X-Amz-Date", stamp),
+    ]
+    assert signature(c, "POST", "/", "", form_headers, form, stamp) == "ff11897932ad3f4e8b18135d722051e5ac45fc38421b1da7b9d196a0fe09473a"
+    let form_params: Vec<S3Header> = [
+        S3Header.new("Content-Type", "application/x-www-form-urlencoded; charset=utf8"),
+        S3Header.new("Host", "example.amazonaws.com"),
+        S3Header.new("X-Amz-Date", stamp),
+    ]
+    assert signature(c, "POST", "/", "", form_params, form, stamp) == "1a72ec8f64bd914b0e42e42607c7fbce7fb2c7465f63e3092b3b0d39fa77a6fe"
+
+    let empty_headers = Vec.new<S3Header>()
+    let canonical_q = canonical_request_text("GET", "/", "a%31=2&a1=1&a1=&a=&flag&flag=z&x=%2b&x=+", empty_headers, EMPTY_SHA256)
+    assert canonical_q.contains("\n/\na=&a1=&a1=1&a1=2&flag=&flag=z&x=%2B&x=%2B\n")
+    let special_path = canonical_request_text("GET", "/%2e%2e/a%20b/%7e/%2f%2F/%zz/%E1%88%B4", "", empty_headers, EMPTY_SHA256)
+    assert special_path.contains("\n/../a%20b/~/%2F%2F/%25zz/%E1%88%B4\n")
+
+    let token_creds = S3Credentials {
+        access_key: "AKIDEXAMPLE",
+        secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        zone: "us-east-1",
+        service: "service",
+        security_token: "tok-123",
+    }
+    let auto = sign_s3_request(token_creds, "GET", "example.amazonaws.com", "/", "", empty_headers, EMPTY_SHA256, stamp)
+    assert auto.headers.len() == 4
+    assert auto.headers[3].name == "x-amz-security-token" && auto.headers[3].value == "tok-123"
+    assert auto.authorization.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token")
+    let explicit_headers: Vec<S3Header> = [S3Header.new("X-Amz-Security-Token", "tok-123")]
+    let explicit = sign_s3_request(token_creds, "GET", "example.amazonaws.com", "/", "", explicit_headers, EMPTY_SHA256, stamp)
+    assert explicit.headers.len() == 4
+    assert explicit.signature == auto.signature
+    assert signature(token_creds, "GET", "/", "", auto.headers, EMPTY_SHA256, stamp) == auto.signature
+    let override_headers: Vec<S3Header> = [S3Header.new("x-amz-security-token", "other")]
+    let overridden = sign_s3_request(token_creds, "GET", "example.amazonaws.com", "/", "", override_headers, EMPTY_SHA256, stamp)
+    assert overridden.headers.len() == 4
+    assert overridden.headers[3].value == "other"
+    assert overridden.signature != auto.signature
+}
+
+test "DiskObjectStore rejects final symlink targets and preserves outside files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tailbirdsymfinal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let out_tmp = std.r#test.TempDir.with_prefix("tailbirdsymout")?
+        defer std.r#test.TempDir.close_quiet(move out_tmp)
+        let root = tmp.path()
+        let d = DiskObjectStore.new(root)
+        let outside = out_tmp.path()
+        let outside_file = "$outside/secret.bin"
+        let outside_missing = "$outside/missing.bin"
+        std.sys.Fs.write(outside_file, t_bytes("secret"))?
+        std.sys.Fs.symlink(outside_file, "$root/linkfile")?
+        std.sys.Fs.symlink(outside_missing, "$root/dangling")?
+        let keys: Vec<str> = ["linkfile", "dangling"]
+        for k in keys {
+            let put_bad = try {
+                d.put(k, b"pwn".to_vec())?
+                false
+            } catch {
+                e => e is .InvalidKey { .. },
+            }
+            assert put_bad
+            let cond_bad = try {
+                d.put_if_none_match(k, b"pwn".to_vec())?
+                false
+            } catch {
+                e => e is .InvalidKey { .. },
+            }
+            assert cond_bad
+            let get_bad = try {
+                d.get(k)?
+                false
+            } catch {
+                e => e is .InvalidKey { .. },
+            }
+            assert get_bad
+            let range_bad = try {
+                d.get_range(k, 0, 1)?
+                false
+            } catch {
+                e => e is .InvalidKey { .. },
+            }
+            assert range_bad
+            let size_bad = try {
+                d.size(k)?
+                false
+            } catch {
+                e => e is .InvalidKey { .. },
+            }
+            assert size_bad
+            let del_bad = try {
+                d.delete(k)?
+                false
+            } catch {
+                e => e is .InvalidKey { .. },
+            }
+            assert del_bad
+            assert !d.exists(k)
+        }
+        assert std.sys.Fs.read_text(outside_file)? == "secret"
+        assert !(std.sys.Fs.exists(outside_missing) ?? false)
+        assert d.list_prefix("")?.is_empty()
+
+        d.put("plain", b"file".to_vec())?
+        let child_put = try {
+            d.put("plain/child", b"x".to_vec())?
+            false
+        } catch {
+            e => e is .Io { .. },
+        }
+        assert child_put
+        let child_get = try {
+            d.get("plain/child")?
+            false
+        } catch {
+            e => e is .Io { .. },
+        }
+        assert child_get
+        assert !d.exists("plain/child")
+        assert d.get("plain")? == t_bytes("file")
+    }
+}
+
+test "DiskObjectStore get_range handles boundaries empty ranges overflow and missing keys" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tailbirdrange")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let d = DiskObjectStore.new(root)
+        d.put("r/obj", b"abcdef".to_vec())?
+        assert d.get_range("r/obj", 0, 0)?.is_empty()
+        assert d.get_range("r/obj", 3, 0)?.is_empty()
+        assert d.get_range("r/obj", 6, 0)?.is_empty()
+        assert d.get_range("r/obj", 0, 6)? == t_bytes("abcdef")
+        assert d.get_range("r/obj", 1, 5)? == t_bytes("bcdef")
+        assert d.get_range("r/obj", 5, 1)? == t_bytes("f")
+        let cases: Vec<(u64, u64)> = [(6u64, 1u64), (7u64, 0u64), (0u64, 7u64), (std.u64.MAX, 0u64), (0u64, std.u64.MAX), (3u64, std.u64.MAX)]
+        for c in cases {
+            let bad = try {
+                d.get_range("r/obj", c.0, c.1)?
+                false
+            } catch {
+                e => match e {
+                    .InvalidRange { offset: o, length: l, size: sz } => o == c.0 && l == c.1 && sz == 6u64,
+                    _ => false,
+                },
+            }
+            assert bad
+        }
+        let missing = try {
+            d.get_range("r/missing", 0, 0)?
+            false
+        } catch {
+            e => e is .NotFound { .. },
+        }
+        assert missing
+        let dir_missing = try {
+            d.get_range("r", 0, 0)?
+            false
+        } catch {
+            e => e is .NotFound { .. },
+        }
+        assert dir_missing
+    }
+}
+
+test "DiskObjectStore conditional puts preserve content and clean temp files on errors" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tailbirdcond")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let d = DiskObjectStore.new(root)
+        d.put_if_none_match("cond/a", b"first".to_vec())?
+        let dup = try {
+            d.put_if_none_match("cond/a", b"second".to_vec())?
+            false
+        } catch {
+            e => e is .AlreadyExists { .. },
+        }
+        assert dup
+        assert d.get("cond/a")? == t_bytes("first")
+        assert d.size("cond/a")? == 5
+        d.put("cond/a", b"updated".to_vec())?
+        assert d.get("cond/a")? == t_bytes("updated")
+        std.sys.Fs.make_dir_all("$root/blocked")?
+        let dir_put = try {
+            d.put("blocked", b"x".to_vec())?
+            false
+        } catch {
+            e => e is .Io { .. },
+        }
+        assert dir_put
+        let dir_cond = try {
+            d.put_if_none_match("blocked", b"x".to_vec())?
+            false
+        } catch {
+            e => e is .AlreadyExists { .. },
+        }
+        assert dir_cond
+        let nested_dir_fail = try {
+            d.put("cond/a/child", b"x".to_vec())?
+            false
+        } catch {
+            e => e is .Io { .. },
+        }
+        assert nested_dir_fail
+        assert d.get("cond/a")? == t_bytes("updated")
+        for e in std.sys.Fs.list(root)? {
+            assert !e.name.contains(".blood-tmp-")
+        }
+        for e in std.sys.Fs.list("$root/cond")? {
+            assert !e.name.contains(".blood-tmp-")
+        }
+        let keys = d.list_prefix("")?
+        assert keys.len() == 1 && keys[0] == "cond/a"
+    }
+}
+
+test "MemoryObjectStore get_range rejects missing and overflowing ranges" {
+    let s = MemoryObjectStore.new()
+    s.put("k", b"abcdef".to_vec())
+    assert s.get_range("k", 0, 0)?.is_empty()
+    assert s.get_range("k", 6, 0)?.is_empty()
+    assert s.get_range("k", 2, 4)? == t_bytes("cdef")
+    let cases: Vec<(u64, u64)> = [(6u64, 1u64), (7u64, 0u64), (0u64, 7u64), (std.u64.MAX, 0u64), (0u64, std.u64.MAX), (2u64, std.u64.MAX)]
+    for c in cases {
+        let bad = try {
+            s.get_range("k", c.0, c.1)?
+            false
+        } catch {
+            e => match e {
+                .InvalidRange { offset: o, length: l, size: sz } => o == c.0 && l == c.1 && sz == 6u64,
+                _ => false,
+            },
+        }
+        assert bad
+    }
+    let missing = try {
+        s.get_range("missing", 0, 0)?
+        false
+    } catch {
+        e => e is .NotFound { .. },
+    }
+    assert missing
+}

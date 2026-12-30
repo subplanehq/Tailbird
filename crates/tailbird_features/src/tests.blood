@@ -1,0 +1,757 @@
+namespace tailbird_features
+
+test "schema registry version deletion preserves soft deleted numbering and hard deletes references" {
+    let reg = SchemaRegistry.new()
+    let s1 = "{\"type\":\"record\",\"name\":\"User\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"}]}"
+    let s2 = "{\"type\":\"record\",\"name\":\"User\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"email\",\"type\":\"string\",\"default\":\"\"}]}"
+    let body1 = "{\"schema\":${json_quote(s1)}}"
+    let body2 = "{\"schema\":${json_quote(s2)}}"
+
+    assert reg.handle_http("POST", "/subjects/users-value/versions", body1).status == 200
+    assert reg.handle_http("POST", "/subjects/users-value/versions", body2).status == 200
+    let latest = reg.handle_http("GET", "/subjects/users-value/versions/latest", "")
+    assert latest.status == 200
+    assert latest.body.contains("\"version\":2")
+    assert latest.body.contains("\"id\":2")
+
+    reg.set_subject_compatibility("users-value", CompatibilityMode.None)
+    let del1 = reg.handle_http("DELETE", "/subjects/users-value/versions/1", "")
+    assert del1.status == 200 && del1.body == "1"
+    assert reg.handle_http("GET", "/subjects/users-value/versions", "").body == "[2]"
+    assert reg.handle_http("GET", "/subjects/users-value/versions/1", "").status == 404
+    assert reg.handle_http("GET", "/schemas/ids/1", "").status == 200
+    assert reg.effective_compatibility("users-value") is CompatibilityMode.None
+
+    let del2 = reg.handle_http("DELETE", "/subjects/users-value/versions/latest?permanent=true", "")
+    assert del2.status == 200 && del2.body == "2"
+    assert reg.handle_http("GET", "/subjects", "").body == "[]"
+    assert reg.handle_http("GET", "/subjects/users-value/versions", "").status == 404
+    assert reg.handle_http("GET", "/schemas/ids/2", "").status == 200
+    assert reg.effective_compatibility("users-value") is CompatibilityMode.Backward
+    assert reg.schema_count() == 2
+
+    let revived = reg.handle_http("POST", "/subjects/users-value/versions", body1)
+    assert revived.status == 200 && revived.body == "{\"id\":1}"
+    assert reg.handle_http("GET", "/subjects/users-value/versions", "").body == "[3]"
+
+    let reg2 = SchemaRegistry.new()
+    assert reg2.handle_http("POST", "/subjects/orders-value/versions", body1).status == 200
+    assert reg2.handle_http("POST", "/subjects/orders-value/versions", body2).status == 200
+    assert reg2.handle_http("DELETE", "/subjects/orders-value/versions/1", "").body == "1"
+    let hard1 = reg2.handle_http("DELETE", "/subjects/orders-value/versions/1?permanent=true", "")
+    assert hard1.status == 200 && hard1.body == "1"
+    assert reg2.handle_http("GET", "/schemas/ids/1", "").status == 404
+    assert reg2.handle_http("GET", "/subjects/orders-value/versions", "").body == "[2]"
+    let hard2 = reg2.handle_http("DELETE", "/subjects/orders-value/versions/2?permanent=true", "")
+    assert hard2.status == 200 && hard2.body == "2"
+    assert reg2.handle_http("GET", "/subjects", "").body == "[]"
+    assert reg2.handle_http("GET", "/schemas/ids/2", "").status == 404
+    assert reg2.schema_count() == 0
+
+    let missing_version = reg2.handle_http("DELETE", "/subjects/orders-value/versions/9", "")
+    assert missing_version.status == 404 && missing_version.body.contains("40401")
+    let bad_version = reg2.handle_http("DELETE", "/subjects/orders-value/versions/nope", "")
+    assert bad_version.status == 404
+
+    let reg3 = SchemaRegistry.new()
+    assert reg3.register("p-value", .Avro, s1) == .Ok(1)
+    assert reg3.register("p-value", .Avro, s2) == .Ok(2)
+    assert reg3.handle_http("DELETE", "/subjects/p-value/versions/latest?permanent=true", "").body == "2"
+    assert reg3.handle_http("GET", "/schemas/ids/2", "").status == 200
+    assert reg3.handle_http("GET", "/subjects/p-value/versions", "").body == "[1]"
+    let s3 = "{\"type\":\"record\",\"name\":\"User\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"email\",\"type\":\"string\",\"default\":\"\"},{\"name\":\"name\",\"type\":\"string\",\"default\":\"\"}]}"
+    assert reg3.register("p-value", .Avro, s3) == .Ok(3)
+    assert reg3.handle_http("GET", "/subjects/p-value/versions", "").body == "[1,3]"
+}
+
+test "schema registry percent decoded routes and escaped json fields" {
+    let reg = SchemaRegistry.new()
+    let schema = "{\"type\":\"record\",\"name\":\"Topic\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"}]}"
+    let body = "{\"schema\":${json_quote(schema)}}"
+    let reg1 = reg.handle_http("POST", "/subjects/my%20topic-value/versions", body)
+    assert reg1.status == 200 && reg1.body == "{\"id\":1}"
+    assert reg.handle_http("GET", "/subjects", "").body == "[\"my topic-value\"]"
+    assert reg.handle_http("GET", "/subjects/my%20topic-value/versions", "").body == "[1]"
+    let latest = reg.handle_http("GET", "/subjects/my%20topic-value/versions/latest", "")
+    assert latest.status == 200
+    assert json_extract_string(latest.body, "subject") == .Some("my topic-value")
+    assert latest.body.contains("\"version\":1")
+
+    let weird = "weird\"sub\\line\nctrl\t"
+    let weird_path = "weird%22sub%5Cline%0Actrl%09"
+    let reg2 = reg.handle_http("POST", "/subjects/${weird_path}/versions", body)
+    assert reg2.status == 200 && reg2.body == "{\"id\":1}"
+    let subjects = reg.handle_http("GET", "/subjects", "")
+    assert is_valid_json(subjects.body)
+    assert subjects.body.contains(json_quote(weird))
+    let record = reg.handle_http("GET", "/subjects/${weird_path}/versions/latest", "")
+    assert record.status == 200 && is_valid_json(record.body)
+    assert json_extract_string(record.body, "subject") == .Some(weird.clone())
+    assert json_extract_string(record.body, "schema") == .Some(schema)
+    let missing = reg.handle_http("GET", "/subjects/${weird_path}/versions/9", "")
+    assert missing.status == 404 && is_valid_json(missing.body)
+    assert json_extract_string(missing.body, "message") == .Some("Version 9 not found for subject '$weird'.")
+
+    let pb = "syntax = \"proto3\";\n// note \"quoted\" \\\nmessage Weird {\n  string x = 1;\n}\n"
+    let pb_body = "{\"schema\":${json_quote(pb)},\"schemaType\":\"PROTOBUF\"}"
+    let pb_reg = reg.handle_http("POST", "/subjects/escaped%20schema/versions", pb_body)
+    assert pb_reg.status == 200 && pb_reg.body == "{\"id\":2}"
+    let by_id = reg.handle_http("GET", "/schemas/ids/2", "")
+    assert by_id.status == 200 && is_valid_json(by_id.body)
+    assert json_extract_string(by_id.body, "schema") == .Some(pb.clone())
+    let pb_record = reg.handle_http("GET", "/subjects/escaped%20schema/versions/latest", "")
+    assert pb_record.status == 200 && json_extract_string(pb_record.body, "schema") == .Some(pb.clone())
+
+    let encoded_delete = reg.handle_http("DELETE", "/subjects/my%20topic-value/versions/1", "")
+    assert encoded_delete.status == 200 && encoded_delete.body == "1"
+    assert reg.handle_http("DELETE", "/subjects/weird%22sub%5Cline%0Actrl%09?pretty=1&permanent=TRUE", "").status == 200
+    assert reg.handle_http("GET", "/subjects", "").body == "[\"escaped schema\"]"
+    let permanent_encoded = reg.handle_http("DELETE", "/subjects/escaped%20schema?permanent=yes", "")
+    assert permanent_encoded.status == 200 && permanent_encoded.body == "[1]"
+    assert reg.handle_http("GET", "/schemas/ids/2", "").status == 404
+}
+
+test "schema registry malformed json bodies return clean errors" {
+    let reg = SchemaRegistry.new()
+    let malformed = ["", "{", "{\"schema\":", "{\"schema\":\"x\",}", "[]", "[", "\"unterminated", "null"]
+    for body in malformed {
+        let reply = reg.handle_http("POST", "/subjects/x/versions", body)
+        assert reply.status == 422
+        assert reply.content_type == "application/json"
+        assert is_valid_json(reply.body)
+        assert reply.body.contains("\"error_code\":42201")
+    }
+    let bad_type = reg.handle_http("POST", "/subjects/x/versions", "{\"schema\":\"x\",\"schemaType\":\"THRIFT\"}")
+    assert bad_type.status == 422 && is_valid_json(bad_type.body) && bad_type.body.contains("42202")
+    let numeric_type = reg.handle_http("POST", "/subjects/x/versions", "{\"schema\":\"x\",\"schemaType\":123}")
+    assert numeric_type.status == 422 && is_valid_json(numeric_type.body) && numeric_type.body.contains("42202")
+    let bad_schema = reg.handle_http("POST", "/subjects/x/versions", "{\"schema\":123}")
+    assert bad_schema.status == 422 && is_valid_json(bad_schema.body) && bad_schema.body.contains("42201")
+
+    let malformed_cfg = ["", "{", "{\"compatibility\":", "{\"compatibility\":\"BOGUS\",}"]
+    for body in malformed_cfg {
+        let reply = reg.handle_http("PUT", "/config", body)
+        assert reply.status == 422
+        assert is_valid_json(reply.body)
+        assert reply.body.contains("42203")
+    }
+    let quoted_cfg = reg.handle_http("PUT", "/config", json_quote("BAD\n\"x\""))
+    assert quoted_cfg.status == 422 && is_valid_json(quoted_cfg.body)
+    assert json_extract_string(quoted_cfg.body, "message") == .Some("Unsupported compatibility level: BAD\n\"x\"")
+    let compat_bad_body = reg.handle_http("POST", "/compatibility/subjects/x/versions/latest", "{")
+    assert compat_bad_body.status == 422 && is_valid_json(compat_bad_body.body) && compat_bad_body.body.contains("42201")
+    assert reg.schema_count() == 0
+    assert reg.subject_count() == 0
+}
+
+test "admin rest routes decode paths and escape user controlled json fields" {
+    let api = AdminApi.new()
+    let topic_name = "orders\"\\line\nctrl\tx"
+    let create_body = "{\"name\":${json_quote(topic_name)},\"partitions\":2,\"cleanup_policy\":${json_quote("Compact\t\"x\"")}}"
+    let created = api.handle_http(HttpRequest.new("POST", "/api/v1/topics", create_body))
+    assert created.status == 201 && is_valid_json(created.body)
+    assert json_extract_string(created.body, "name") == .Some(topic_name.clone())
+    assert json_extract_string(created.body, "cleanup_policy") == .Some("Compact\t\"x\"")
+    let duplicate = api.handle_http(HttpRequest.new("POST", "/api/v1/topics", create_body))
+    assert duplicate.status == 409 && is_valid_json(duplicate.body)
+    assert json_extract_string(duplicate.body, "message") == .Some("Topic already exists: $topic_name")
+
+    let encoded_topic = "orders%22%5Cline%0Actrl%09x"
+    let one = api.handle_http(HttpRequest.new("GET", "/api/v1/topics/${encoded_topic}", ""))
+    assert one.status == 200 && json_extract_string(one.body, "name") == .Some(topic_name.clone())
+    let list = api.handle_http(HttpRequest.new("GET", "/api/v1/topics", ""))
+    assert list.status == 200 && is_valid_json(list.body) && list.body.contains(json_quote(topic_name))
+    let missing = api.handle_http(HttpRequest.new("GET", "/api/v1/topics/missing%20name", ""))
+    assert missing.status == 404 && is_valid_json(missing.body)
+    assert json_extract_string(missing.body, "message") == .Some("Topic not found: missing name")
+
+    let group_id = "billing\"\\\n\tx"
+    let group_body = "{\"group_id\":${json_quote(group_id)},\"state\":${json_quote("Stable\"x")},\"topics\":[${json_quote(topic_name)}]}"
+    let group = api.handle_http(HttpRequest.new("POST", "/api/v1/groups", group_body))
+    assert group.status == 201 && is_valid_json(group.body)
+    assert json_extract_string(group.body, "group_id") == .Some(group_id.clone())
+    let encoded_group = "billing%22%5C%0A%09x"
+    let one_group = api.handle_http(HttpRequest.new("GET", "/api/v1/groups/${encoded_group}", ""))
+    assert one_group.status == 200 && json_extract_string(one_group.body, "group_id") == .Some(group_id.clone())
+    let groups = api.handle_http(HttpRequest.new("GET", "/api/v1/groups", ""))
+    assert groups.status == 200 && is_valid_json(groups.body) && groups.body.contains(json_quote(group_id))
+
+    let key = "k\"\\\n\t"
+    let value = "v\r\n\u{1}\""
+    let message_body = "{\"topic\":${json_quote(topic_name)},\"key\":${json_quote(key)},\"value\":${json_quote(value)}}"
+    let message = api.handle_http(HttpRequest.new("POST", "/api/v1/messages", message_body))
+    assert message.status == 201 && is_valid_json(message.body)
+    assert json_extract_string(message.body, "key") == .Some(key)
+    assert json_extract_string(message.body, "value") == .Some(value.clone())
+    let messages = api.handle_http(HttpRequest.new("GET", "/api/v1/messages", ""))
+    assert messages.status == 200 && is_valid_json(messages.body) && messages.body.contains(json_quote(value))
+
+    let dot_topic = api.handle_http(HttpRequest.new("POST", "/api/v1/topics", "{\"name\":\"my.topic\",\"partitions\":1}"))
+    assert dot_topic.status == 201
+    assert api.handle_http(HttpRequest.new("GET", "/api/v1/topics/my.topic", "")).status == 200
+    let deleted = api.handle_http(HttpRequest.new("DELETE", "/api/v1/topics/${encoded_topic}", ""))
+    assert deleted.status == 200 && is_valid_json(deleted.body)
+    assert json_extract_string(deleted.body, "deleted") == .Some(topic_name)
+    let wrong_method = api.handle_http(HttpRequest.new("POST", "/api/v1/topics/${encoded_topic}", "{}"))
+    assert wrong_method.status == 405 && is_valid_json(wrong_method.body)
+
+    let bad_bodies = ["", "{", "{\"name\":\"a\",}", "[]", "{\"name\":123}", "{\"name\":\"a\",\"partitions\":0}"]
+    for body in bad_bodies {
+        let reply = api.handle_http(HttpRequest.new("POST", "/api/v1/topics", body))
+        assert reply.status == 400 && reply.content_type == "application/json" && is_valid_json(reply.body)
+        assert reply.body.contains("\"error_code\":400")
+    }
+    let bad_group = api.handle_http(HttpRequest.new("POST", "/api/v1/groups", "{\"group_id\":\"g\",\"topics\":[\"a\",]}"))
+    assert bad_group.status == 400 && is_valid_json(bad_group.body)
+    let bad_message = api.handle_http(HttpRequest.new("POST", "/api/v1/messages", "{\"topic\":\"t\",\"key\":\"k\",}"))
+    assert bad_message.status == 400 && is_valid_json(bad_message.body)
+}
+
+test "json parser and extractor handle escapes nesting and malformed input" {
+    assert is_valid_json(r#"{"s":"line\nquote\"slash\\tab\tend"}"#)
+    assert json_extract_string(r#"{"s":"line\nquote\"slash\\tab\tend"}"#, "s") == .Some("line\nquote\"slash\\tab\tend")
+    assert json_extract_string(r#"{"s":"\u0041\u00e9\uD83D\uDE00"}"#, "s") == .Some("Aé😀")
+    assert json_extract_string(r#"{"s":"\/\b\f\r"}"#, "s") == .Some("/\u{8}\u{c}\r")
+    let nested = r#"{"note":"{[\"topic\":1]}","nested":{"topic":"inner","list":[{"topic":"deep"},[1,2,{"topic":"deeper"}]]},"topic":"outer"}"#
+    assert is_valid_json(nested)
+    assert json_extract_string(nested, "topic") == .Some("outer")
+    assert json_has_key(nested, "note")
+    assert !json_has_key(nested, "inner")
+    assert json_extract_string(r#"{"s":"brace } ] \" { [ \" ok"}"#, "s") == .Some("brace } ] \" { [ \" ok")
+    assert is_valid_json("{}")
+    assert is_valid_json("[]")
+    assert is_valid_json(" \t\r\n { \"a\" : [ 1 , -2.5e3 , true , false , null ] } \n")
+    assert !is_valid_json("")
+    assert !is_valid_json(" \t\n")
+    assert json_extract_string("", "s").is_none()
+    assert json_extract_string("   ", "s").is_none()
+    assert json_extract_u64("", "n").is_none()
+    assert json_extract_bool("", "b").is_none()
+    assert !json_has_key("", "s")
+    assert !is_valid_json(r#"{"s":"unterminated"#)
+    assert !is_valid_json(r#"{"s":"bad\q"}"#)
+    assert !is_valid_json(r#"{"s":"bad\u12"}"#)
+    assert !is_valid_json(r#"{"s":"bad\u12G4"}"#)
+    assert !is_valid_json(r#"{"s":"\uD800"}"#)
+    assert !is_valid_json(r#"{"s":"\uDC00"}"#)
+    assert !is_valid_json(r#"{"s":"\uD800\u0041"}"#)
+    assert !is_valid_json(r#"{"s":"\uD83D\uDE00"} x"#)
+    assert !is_valid_json("{\"s\":\"raw\nnewline\"}")
+    assert !is_valid_json("{\"s\":\"raw\ttab\"}")
+    assert !is_valid_json(r#"{"a":1,}"#)
+    assert !is_valid_json(r#"{"a":1"#)
+    assert !is_valid_json(r#"{"a":1} trailing"#)
+    assert !is_valid_json(r#"{"a":1}{"b":2}"#)
+    assert !is_valid_json(r#"{"a":[1,2,]}"#)
+    assert !is_valid_json(r#"{"a":tru}"#)
+    assert !is_valid_json(r#"{"a":01}"#)
+    assert !is_valid_json(r#"{"a":+1}"#)
+    assert !is_valid_json(r#"{"a":.5}"#)
+    assert !is_valid_json(r#"{"a":1e}"#)
+    assert !is_valid_json(r#"{"a":1.}"#)
+    assert !is_valid_json(r#"{"a":1e+}"#)
+    assert json_extract_string(r#"{"s":"bad\q"}"#, "s").is_none()
+    assert json_extract_string(r#"{"s":"\uD800"}"#, "s").is_none()
+    assert json_extract_string(r#"{"s":"\uD83D\uDE00"}"#, "s") == .Some("😀")
+    assert json_extract_string(r#"{"s":"ok"}"#, "s") == .Some("ok")
+}
+
+test "json numeric extractors enforce unsigned bounds and canonical form" {
+    assert json_extract_u64(r#"{"n":0}"#, "n") == .Some(0u64)
+    assert json_extract_u64(r#"{"n":18446744073709551615}"#, "n") == .Some(18446744073709551615u64)
+    assert json_extract_u64(r#"{"n":18446744073709551616}"#, "n").is_none()
+    assert json_extract_u64(r#"{"n":99999999999999999999999999999999999999999999999999}"#, "n").is_none()
+    assert json_extract_u64(r#"{"n":-1}"#, "n").is_none()
+    assert json_extract_u64(r#"{"n":-0}"#, "n").is_none()
+    assert json_extract_u64(r#"{"n":-9223372036854775808}"#, "n").is_none()
+    assert json_extract_u64(r#"{"n":01}"#, "n").is_none()
+    assert json_extract_u64(r#"{"n":1.0}"#, "n").is_none()
+    assert json_extract_u64(r#"{"n":1e2}"#, "n").is_none()
+    assert json_extract_u64(r#"{"n":"5"}"#, "n").is_none()
+    assert is_valid_json(r#"{"n":18446744073709551616}"#)
+    assert is_valid_json(r#"{"n":-1.25e-10}"#)
+    assert parse_u64_str("18446744073709551615") == .Some(18446744073709551615u64)
+    assert parse_u64_str("18446744073709551616").is_none()
+    assert parse_u64_str("-1").is_none()
+    assert parse_u64_str("").is_none()
+    assert parse_u32_str("4294967295") == .Some(4294967295u32)
+    assert parse_u32_str("4294967296").is_none()
+}
+
+test "json nesting depth is bounded" {
+    let ok_buf = std.bytes.Bytes.with_capacity(256)
+    let i: u64 = 0
+    while i < 100 {
+        ok_buf.push_byte(91)
+        i += 1
+    }
+    while i > 0 {
+        ok_buf.push_byte(93)
+        i -= 1
+    }
+    let ok_json = ok_buf.into_str() ?? ""
+    assert is_valid_json(ok_json)
+    let deep_buf = std.bytes.Bytes.with_capacity(512)
+    let j: u64 = 0
+    while j < 200 {
+        deep_buf.push_byte(91)
+        j += 1
+    }
+    while j > 0 {
+        deep_buf.push_byte(93)
+        j -= 1
+    }
+    let deep_json = deep_buf.into_str() ?? ""
+    assert !is_valid_json(deep_json)
+}
+
+test "production prometheus render matches into buffer output" {
+    let m = MetricsRegistry.new()
+    m.record_produce(120)
+    m.record_produce(80)
+    m.record_fetch(64)
+    m.set_active_connections(3)
+    m.set_topics(4)
+    m.set_partitions(12)
+    m.set_raft_term(7)
+    m.inc_wal_flush()
+    m.set_schema_count(2)
+    m.set_consumer_lag(9)
+    let out = std.bytes.Bytes.with_capacity(1536)
+    m.render_prometheus_into(mut out)
+    let into_text = out.into_str() ?? ""
+    let direct = m.render_prometheus()
+    assert into_text == direct
+    assert into_text == render_prometheus(m)
+    assert direct.contains("tailbird_produce_requests_total 2\n")
+    assert direct.contains("tailbird_bytes_in_total 200\n")
+    assert direct.contains("tailbird_active_connections 3\n")
+    assert direct.contains("tailbird_consumer_lag 9\n")
+    assert direct.ends_with("\n")
+
+    let m2 = MetricsRegistry.new()
+    m2.set_consumer_lag(18446744073709551615)
+    let max_text = m2.render_prometheus()
+    assert max_text.contains("tailbird_consumer_lag 18446744073709551615\n")
+    assert max_text.contains("tailbird_produce_requests_total 0\n")
+    let appended = std.bytes.Bytes.with_capacity(1600)
+    appended.push_str("prefix:")
+    m2.render_prometheus_into(mut appended)
+    let appended_text = appended.into_str() ?? ""
+    assert appended_text.starts_with("prefix:# HELP tailbird_produce_requests_total")
+    assert appended_text.contains("tailbird_consumer_lag 18446744073709551615\n")
+}
+
+test "production admin fast path serializes topics groups cluster and metrics accurately" {
+    let api = AdminApi.new()
+    let weird_topic = "z\"\\\n"
+    let weird_cleanup = "Compact\t\"x\""
+    let _ = api.add_topic(TopicInfo { name: "mid", partitions: 7, replication_factor: 3 })
+    let _ = api.add_topic(TopicInfo { name: weird_topic.clone(), partitions: 1, replication_factor: 2, cleanup_policy: weird_cleanup.clone(), kind: "Object" })
+    let _ = api.add_topic(TopicInfo { name: "alpha", partitions: 3, replication_factor: 1 })
+    let topics = api.handle_http(HttpRequest.new("GET", "/api/v1/topics", ""))
+    assert topics.status == 200 && topics.content_type == "application/json"
+    assert is_valid_json(topics.body)
+    let expected_topics = "[{\"name\":\"alpha\",\"partitions\":3,\"replication_factor\":1,\"cleanup_policy\":\"Delete\",\"kind\":\"Replicated\"},{\"name\":\"mid\",\"partitions\":7,\"replication_factor\":3,\"cleanup_policy\":\"Delete\",\"kind\":\"Replicated\"},{\"name\":${json_quote(weird_topic)},\"partitions\":1,\"replication_factor\":2,\"cleanup_policy\":${json_quote(weird_cleanup)},\"kind\":\"Object\"}]"
+    assert topics.body == expected_topics
+    let one = api.handle_http(HttpRequest.new("GET", "/api/v1/topics/alpha", ""))
+    assert one.status == 200
+    assert one.body == "{\"name\":\"alpha\",\"partitions\":3,\"replication_factor\":1,\"cleanup_policy\":\"Delete\",\"kind\":\"Replicated\"}"
+
+    let group_id = "team\"\\\n"
+    let group_state = "Stable\"x"
+    let group_topic = "events\t\"1\""
+    let _ = api.add_group(ConsumerGroupInfo { group_id: group_id.clone(), state: group_state.clone(), members: 2, lag: 9, topics: ["orders", group_topic.clone()] })
+    let groups = api.handle_http(HttpRequest.new("GET", "/api/v1/groups", ""))
+    assert groups.status == 200 && groups.content_type == "application/json"
+    assert is_valid_json(groups.body)
+    let expected_groups = "[{\"group_id\":${json_quote(group_id)},\"state\":${json_quote(group_state)},\"members\":2,\"lag\":9,\"topics\":[${json_quote("orders")},${json_quote(group_topic)}]}]"
+    assert groups.body == expected_groups
+
+    let cluster = api.handle_http(HttpRequest.new("GET", "/api/v1/cluster", ""))
+    assert cluster.status == 200 && is_valid_json(cluster.body)
+    assert cluster.body == "{\"cluster_id\":\"tailbird-cluster-1\",\"node_id\":1,\"host\":\"127.0.0.1\",\"kafka_port\":9092,\"http_port\":8080,\"status\":\"ok\",\"version\":\"0.1.0\",\"ready\":true,\"topics_count\":3,\"groups_count\":1,\"schema_count\":0,\"active_connections\":0,\"consumer_lag\":9}"
+    api.set_ready(false)
+    let not_ready_cluster = api.handle_http(HttpRequest.new("GET", "/api/v1/cluster", ""))
+    assert json_extract_bool(not_ready_cluster.body, "ready") == .Some(false)
+
+    let metrics = api.handle_http(HttpRequest.new("GET", "/metrics", ""))
+    assert metrics.status == 200
+    assert metrics.content_type == "text/plain; version=0.0.4"
+    assert metrics.body.contains("tailbird_topics 3\n")
+    assert metrics.body.contains("tailbird_partitions 11\n")
+    assert metrics.body.contains("tailbird_consumer_lag 9\n")
+    assert metrics.body == api.metrics.render_prometheus()
+}
+
+test "production admin list serializer sorts large topic maps" {
+    let api = AdminApi.new()
+    let names = ["t16", "t00", "t08", "t01", "t15", "t02", "t14", "t03", "t13", "t04", "t12", "t05", "t11", "t06", "t10", "t07", "t09"]
+    for n in names {
+        let _ = api.add_topic(TopicInfo { name: n.clone(), partitions: 1, replication_factor: 1 })
+    }
+    let reply = api.handle_http(HttpRequest.new("GET", "/api/v1/topics", ""))
+    assert reply.status == 200 && is_valid_json(reply.body)
+    assert reply.body.starts_with("[{\"name\":\"t00\"")
+    assert reply.body.ends_with("{\"name\":\"t16\",\"partitions\":1,\"replication_factor\":1,\"cleanup_policy\":\"Delete\",\"kind\":\"Replicated\"}]")
+    assert reply.body.contains("{\"name\":\"t08\"")
+}
+
+test "hardening iceberg snapshots schema routing and manifest dedup" {
+    let sink = IcebergSink.new()
+    let mapping = TableMapping.new(" events ", " analytics.events ", " s3://bucket/events/ ")
+    assert mapping.topic == "events"
+    assert mapping.table == "analytics.events"
+    assert mapping.location == "s3://bucket/events/"
+    let mapping = mapping.with_field("id", "string", true)
+    let mapping = mapping.with_field("amount", "int", false)
+    let mapping = mapping.with_field("ts", "timestamp", false)
+    assert mapping.fields.len() == 3
+    assert mapping.clone().with_error_table("   ").error_table == "analytics.events_errors"
+    assert mapping.clone().with_error_table(" custom.dlq ").error_table == "custom.dlq"
+    assert sink.register_table(mapping)
+    assert !sink.register_table(mapping)
+    assert !sink.register_table(TableMapping.new("bad1", "db.", "s3://b/bad1"))
+    assert !sink.register_table(TableMapping.new("bad2", "db..x", "s3://b/bad2"))
+    let bad_field = TableMapping.new("bad3", "db.bad3", "s3://b/bad3")
+    bad_field.fields.push(IcebergField { id: 0, name: "id", type_name: "string", required: true })
+    assert !sink.register_table(bad_field)
+
+    assert sink.commit("events", 0, 0, "tailbird", "{\"amount\":1}") is .RoutedToError { .. }
+    assert sink.flush("events", 1000) is .None
+    assert sink.commit("events", 0, 0, "tailbird", "{\"id\":\"a\"}") is .Duplicate { .. }
+    assert sink.flush("events", 1000) is .None
+
+    let c1 = sink.commit("events", 0, 1, "k1", "{\"id\":\"a\",\"amount\":5,\"ts\":\"2026-01-01T00:00:00Z\"}")
+    assert match c1 {
+        .Committed { sequence_number, .. } => sequence_number == 1
+        _ => false
+    }
+    assert sink.commit("events", 0, 2, "k2", "{\"id\":\"b\",\"amount\":\"bad\"}") is .RoutedToError { .. }
+    assert sink.commit("events", 0, 2, "k2", "{\"id\":\"b\"}") is .Duplicate { .. }
+    let snap1 = sink.flush("events", 1000) ?? IcebergSnapshot { snapshot_id: 0, sequence_number: 0, timestamp_ms: 0, operation: "", added_records: 0, added_files: 0, added_bytes: 0 }
+    assert snap1.sequence_number == 1
+    assert snap1.added_records == 1
+    assert snap1.added_files == 1
+    assert snap1.snapshot_id >= 1000000000i64
+    assert sink.flush("events", 2000) is .None
+
+    assert sink.commit("events", 0, 1, "k1", "{\"id\":\"dup\"}") is .Duplicate { .. }
+    assert sink.flush("events", 2000) is .None
+    assert sink.commit("events", 0, 3, "k3", "{\"id\":\"c\",\"ts\":123}") is .Committed { .. }
+    let snap2 = sink.flush("events", 500) ?? snap1
+    assert snap2.snapshot_id > snap1.snapshot_id
+    assert snap2.sequence_number == 2
+    assert snap2.timestamp_ms >= snap1.timestamp_ms
+    let after = sink.table_for("events") ?? mapping
+    assert after.snapshots.len() == 2
+    assert after.records_since_snapshot == 0 && after.bytes_since_snapshot == 0
+    let meta = sink.render_metadata_json("events")
+    assert is_valid_json(meta)
+    assert meta.contains("s3://bucket/events/metadata/snap-${snap1.snapshot_id}-1.avro")
+    assert meta.contains("s3://bucket/events/metadata/snap-${snap2.snapshot_id}-1.avro")
+    assert meta.contains("\"last-sequence-number\":2")
+    assert sink.error_records.len() == 2
+
+    let other = IcebergSink.new()
+    assert other.map_topic_with_error_table(TopicSinkSpec { topic: "raw", table: "ops.raw", location: "s3://b/raw" })
+    assert other.error_table_for("raw") == "ops.raw_errors"
+    assert other.commit_record("raw", 0, 0, "k", "bad", false) is .RoutedToError { .. }
+    assert other.error_records_for_topic("raw")[0].error_table == "ops.raw_errors"
+
+    let manual = TableMapping.new("manual", "db.manual", "s3://b/manual")
+    manual.current_snapshot_id = 5000000000i64
+    manual.snapshots.push(IcebergSnapshot { snapshot_id: 5000000000i64, sequence_number: 9i64, timestamp_ms: 10i64, operation: "append", added_records: 1u64, added_files: 1u64, added_bytes: 1u64 })
+    assert other.register_table(manual)
+    let mc = other.commit_record("manual", 0, 0, "k", "{}", true)
+    assert match mc {
+        .Committed { sequence_number, .. } => sequence_number == 10
+        _ => false
+    }
+    let msnap = other.flush("manual", 20) ?? snap1
+    assert msnap.snapshot_id > 5000000000i64
+    assert msnap.sequence_number == 10
+
+    let full = TableMapping.new("full", "db.full", "s3://b/full")
+    full.current_snapshot_id = 9223372036854775807i64
+    assert other.register_table(full)
+    assert other.commit_record("full", 0, 0, "k", "{}", true) is .Committed { .. }
+    assert other.flush("full", 30) is .None
+    assert other.table_for("full").is_some()
+
+    let max_seq = TableMapping.new("seqmax", "db.seqmax", "s3://b/seqmax")
+    max_seq.snapshots.push(IcebergSnapshot { snapshot_id: 6000000000i64, sequence_number: 9223372036854775807i64, timestamp_ms: 1i64, operation: "append", added_records: 1u64, added_files: 1u64, added_bytes: 1u64 })
+    max_seq.current_snapshot_id = 6000000000i64
+    assert other.register_table(max_seq)
+    let exhausted = other.commit_record("seqmax", 0, 0, "k", "{}", true)
+    assert match exhausted {
+        .RoutedToError { reason, .. } => reason == "sequence number exhausted"
+        _ => false
+    }
+    assert other.watermark("seqmax", 0) == 0
+}
+
+test "hardening region links cycles transitions and offset monotonicity" {
+    let mgr = RegionLinkManager.new()
+    assert mgr.create_link("a-b", "a", "b", ["t"])
+    assert mgr.create_link("b-c", "b", "c", ["t"])
+    assert mgr.create_link("c-d", "c", "d", ["t"])
+    assert mgr.create_link("d-e", "d", "e", ["t"])
+    assert !mgr.create_link("e-a", "e", "a", ["t"])
+    assert !mgr.create_link("d-a", "d", "a", ["t"])
+    assert mgr.create_link("a-d", "a", "d", ["t"])
+    assert !mgr.create_link("d-b", "d", "b", ["t"])
+    assert mgr.pause("d-e")
+    assert !mgr.create_link("e-a", "e", "a", ["t"])
+    assert mgr.delete_link("d-e")
+    assert mgr.create_link("e-a", "e", "a", ["t"])
+    assert !mgr.create_link("dup-topic", "x", "y", ["t", "t"])
+    assert !mgr.create_link("padded-topic", "x", "y", ["t "])
+    assert !mgr.create_link(" padded-name", "x", "y", ["t"])
+    assert !mgr.add_link(RegionLink.single(SingleLinkSpec { name: "ok", source_cluster: "x", target_cluster: "y", topic: "" }))
+
+    let mgr2 = RegionLinkManager.new()
+    assert mgr2.create_link("link", "a", "b", ["t", "t2"])
+    assert mgr2.update_source_watermark("link", 5)
+    assert mgr2.update_source_watermark("link", 5)
+    assert !mgr2.update_source_watermark("link", 4)
+    assert mgr2.replicate("link", "t", 0, "tailbird", "v0") is .Replicated { .. }
+    assert mgr2.replicate("link", "t", 2, "k2", "v2") is .Replicated { .. }
+    assert mgr2.replicate("link", "t2", 0, "o0", "w0") is .Replicated { .. }
+    assert mgr2.replicate("link", "t", 2, "dup", "v") is .Rejected { .. }
+    assert mgr2.replicate("link", "t", 1, "old", "v") is .Rejected { .. }
+    assert mgr2.replicate("link", "t2", 1, "o1", "w1") is .Replicated { .. }
+    let l = mgr2.link("link") ?? RegionLink.single(SingleLinkSpec { name: "none", source_cluster: "", target_cluster: "", topic: "" })
+    assert l.topic_offsets.len() == 2
+    assert l.last_replicated_offset == 2
+    assert l.replicated.len() == 4
+    assert l.lag == 2
+    assert mgr2.begin_transaction("link", 7)
+    assert mgr2.begin_transaction("link", 7)
+    assert mgr2.pause("link")
+    assert !mgr2.begin_transaction("link", 8)
+    assert mgr2.failover("link")
+    let failed = mgr2.link("link") ?? l
+    assert failed.state is .FailedOver
+    assert failed.writable
+    assert failed.open_transactions.len() == 0
+    assert failed.aborted_transactions == 1
+    assert !mgr2.pause("link")
+    assert !mgr2.resume("link")
+    assert !mgr2.failover("link")
+    assert mgr2.replicate("link", "t", 3, "k", "v") is .Rejected { .. }
+    assert mgr2.client_write("link", "local", "value")
+    let final = mgr2.link("link") ?? failed
+    assert final.client_writes.len() == 1
+    assert final.client_writes[0].offset == 3
+}
+
+test "hardening transforms order malformed payloads and chained pipelines" {
+    let engine = TransformEngine.new()
+    let p = TransformPipeline.new(TransformPipelineSpec { name: "hard", source_topic: "raw", target_topic: "default", dead_letter_topic: "raw.dlq" })
+    let p = p.with_rule(.AddHeader { name: "h1", value: "1" })
+    let p = p.with_rule(.RouteByPrefix { prefix: "pay.", topic: "payments" })
+    let p = p.with_rule(.MaskField("secret"))
+    let p = p.with_rule(.DropIfContains { needle: "forbidden" })
+    let p = p.with_rule(.AddHeader { name: "h2", value: "2" })
+    assert engine.register(p)
+    let kept = engine.run("hard", "pay.1", "{\"secret\":\"forbidden\"}")
+    assert kept.emitted.len() == 1
+    assert kept.emitted[0].topic == "payments"
+    assert kept.emitted[0].value == "{\"secret\":\"***\"}"
+    assert kept.emitted[0].headers.len() == 2
+    assert kept.emitted[0].headers[0].name == "h1" && kept.emitted[0].headers[1].name == "h2"
+    let dropped = engine.run("hard", "pay.2", "{\"secret\":\"x\",\"note\":\"forbidden\"}")
+    assert dropped.dropped == 1 && dropped.emitted.len() == 0
+    assert engine.dropped == 1
+    let bad = engine.run("hard", "pay.3", "{broken")
+    assert bad.dead_lettered == 1 && bad.dead_letter_topic == "raw.dlq"
+    assert engine.dead_letters.len() == 1
+    assert engine.dead_letters[0].value == "{broken"
+    let bad_kv = engine.run("hard", "pay.4", "secret:value")
+    assert bad_kv.dead_lettered == 1
+    assert engine.dead_letters.len() == 2
+
+    let chain = TransformPipeline.new(TransformPipelineSpec { name: "both", source_topic: "src", target_topic: "out", dead_letter_topic: "src.dlq" })
+    let chain = chain.with_rule(.MaskField("email"))
+    let chain = chain.with_rule(.MaskField("token"))
+    assert engine.register(chain)
+    let json_res = engine.run("both", "k", "{\"email\":\"a@b\",\"token\":\"t\"}")
+    assert json_res.emitted.len() == 1
+    assert json_res.emitted[0].value == "{\"email\":\"***\",\"token\":\"***\"}"
+    let kv_res = engine.process("both", "k", "email=a@b&token=t") ?? TransformRecord { key: "", value: "", topic: "", headers: [] }
+    assert kv_res.value == "email=***&token=***"
+    let second_bad = engine.run("both", "k", "{\"email\":\"a@b\"}")
+    assert second_bad.dead_lettered == 1
+    assert engine.dead_letters.len() == 3
+    assert engine.dead_letters[2].value == "{\"email\":\"***\"}"
+    assert engine.process("both", "k", "{\"missing\":1}").is_none()
+    assert engine.dead_letters.len() == 4
+
+    let routes = TransformPipeline.new(TransformPipelineSpec { name: "routes", source_topic: "src", target_topic: "default-out", dead_letter_topic: "src.dlq" })
+    let routes = routes.with_rule(.RouteByPrefix { prefix: "pay.", topic: "payments" })
+    let routes = routes.with_rule(.RouteByPrefix { prefix: "pay.card.", topic: "cards" })
+    assert engine.register(routes)
+    let r1 = engine.run("routes", "pay.card.1", "v")
+    assert r1.emitted[0].topic == "cards"
+    let r2 = engine.run("routes", "pay.bank.1", "v")
+    assert r2.emitted[0].topic == "payments"
+    let r3 = engine.run("routes", "other", "v")
+    assert r3.emitted[0].topic == "default-out"
+    assert apply_transform(.MaskField("secret"), "k", "{\"secret\":") is .DeadLetter { .. }
+    assert apply_transform(.MaskField("secret"), "k", "nope") is .DeadLetter { .. }
+}
+
+test "hardening console html escapes all fields and refresh endpoints match" {
+    let html = console_html()
+    assert html.contains("escHtml(t.partitions)")
+    assert html.contains("escHtml(t.replication_factor)")
+    assert html.contains("escHtml(t.cleanup_policy)")
+    assert html.contains("escHtml(m.offset)")
+    assert html.contains("escHtml(g.members)")
+    assert html.contains("escHtml(g.lag)")
+    assert html.contains("escHtml(p.target_topic)")
+    assert html.contains("escHtml(t.topic)")
+    assert html.contains("escHtml(t.last_sequence_number)")
+    assert html.contains("escHtml(t.records_committed)")
+    assert html.contains("escHtml(l.last_replicated_offset)")
+    assert html.contains("escHtml(l.lag)")
+    assert html.contains("escHtml(l.writable ? 'yes' : 'no')")
+    assert html.contains("topics.ok ? topics.data : []")
+    for ep in ["/api/v1/cluster", "/api/v1/topics", "/api/v1/groups", "/subjects", "/metrics"] {
+        assert html.contains(ep)
+    }
+    let api = AdminApi.new()
+    assert api.add_topic(TopicInfo { name: "console-topic", partitions: 2, cleanup_policy: "Compact" })
+    assert api.add_group(ConsumerGroupInfo { group_id: "console-group", state: "Stable", members: 1, lag: 3, topics: ["console-topic"] })
+    api.record_message("console-topic", "k", "v")
+    let s1 = "{\"type\":\"record\",\"name\":\"Console\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"}]}"
+    let body = "{\"schema\":${json_quote(s1)}}"
+    assert api.handle_http(HttpRequest.new("POST", "/subjects/console-value/versions", body)).status == 200
+    let cluster = api.handle_http(HttpRequest.new("GET", "/api/v1/cluster", ""))
+    assert cluster.status == 200 && is_valid_json(cluster.body)
+    assert json_extract_string(cluster.body, "cluster_id") == .Some("tailbird-cluster-1")
+    assert json_extract_u64(cluster.body, "topics_count") == .Some(1u64)
+    assert json_extract_u64(cluster.body, "schema_count") == .Some(1u64)
+    assert cluster.body.contains("\"active_connections\":")
+    assert cluster.body.contains("\"consumer_lag\":3")
+    assert is_valid_json(api.handle_http(HttpRequest.new("GET", "/api/v1/topics", "")).body)
+    assert is_valid_json(api.handle_http(HttpRequest.new("GET", "/api/v1/groups", "")).body)
+    assert is_valid_json(api.handle_http(HttpRequest.new("GET", "/subjects", "")).body)
+    let metrics = api.handle_http(HttpRequest.new("GET", "/metrics", ""))
+    assert metrics.status == 200 && metrics.body.contains("tailbird_consumer_lag 3")
+    let page = api.handle_http(HttpRequest.new("GET", "/", ""))
+    assert page.status == 200
+    assert page.content_type == "text/html; charset=utf-8"
+    assert page.body == html
+    let query_page = api.handle_http(HttpRequest.new("GET", "/?refresh=1", ""))
+    assert query_page.status == 200 && query_page.body == html
+}
+
+test "cached compatibility checks match full parsing across modes and schema types" {
+    let modes = [
+        CompatibilityMode.Backward,
+        CompatibilityMode.Forward,
+        CompatibilityMode.Full,
+        CompatibilityMode.BackwardTransitive,
+        CompatibilityMode.ForwardTransitive,
+        CompatibilityMode.FullTransitive,
+    ]
+    let avro_old = "{\"type\":\"record\",\"name\":\"U\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"}]}"
+    let avro_added_req = "{\"type\":\"record\",\"name\":\"U\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"email\",\"type\":\"string\"}]}"
+    let avro_added_def = "{\"type\":\"record\",\"name\":\"U\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"email\",\"type\":\"string\",\"default\":\"\"}]}"
+    let avro_removed = "{\"type\":\"record\",\"name\":\"U\",\"fields\":[]}"
+    let avro_changed = "{\"type\":\"record\",\"name\":\"U\",\"fields\":[{\"name\":\"id\",\"type\":\"string\"}]}"
+    let avro_candidates = [avro_added_req, avro_added_def.clone(), avro_removed, avro_changed]
+    for mode in modes {
+        for candidate in avro_candidates {
+            let reg = SchemaRegistry.new()
+            assert result_id(reg.register("avro-value", .Avro, avro_old)) == 1
+            let rec = reg.schemas[0]
+            assert match rec.parsed_fields {
+                .Some(fields) => fields == extract_schema_fields(.Avro, avro_old),
+                .None => false,
+            }
+            reg.set_subject_compatibility("avro-value", mode)
+            let want = is_schema_compatible(mode, .Avro, avro_old, .Avro, candidate)
+            assert reg.check_compatible("avro-value", "latest", .Avro, candidate) == .Ok(want)
+        }
+    }
+
+    let js_old = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}},\"required\":[\"id\"]}"
+    let js_added_req = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"email\":{\"type\":\"string\"}},\"required\":[\"id\",\"email\"]}"
+    let js_added_opt = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"email\":{\"type\":\"string\"}},\"required\":[\"id\"]}"
+    let js_changed = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}"
+    let js_candidates = [js_added_req, js_added_opt.clone(), js_changed]
+    for mode in modes {
+        for candidate in js_candidates {
+            let reg = SchemaRegistry.new()
+            assert result_id(reg.register("json-value", .Json, js_old)) == 1
+            let rec = reg.schemas[0]
+            assert match rec.parsed_fields {
+                .Some(fields) => fields == extract_schema_fields(.Json, js_old),
+                .None => false,
+            }
+            reg.set_subject_compatibility("json-value", mode)
+            let want = is_schema_compatible(mode, .Json, js_old, .Json, candidate)
+            assert reg.check_compatible("json-value", "latest", .Json, candidate) == .Ok(want)
+        }
+    }
+
+    let pb_old = "syntax = \"proto3\";\nmessage User {\n  string id = 1;\n}\n"
+    let pb_added = "syntax = \"proto3\";\nmessage User {\n  string id = 1;\n  string email = 2;\n}\n"
+    let pb_changed = "syntax = \"proto3\";\nmessage User {\n  int32 id = 1;\n}\n"
+    let pb_candidates = [pb_added.clone(), pb_changed.clone()]
+    for mode in modes {
+        for candidate in pb_candidates {
+            let reg = SchemaRegistry.new()
+            assert result_id(reg.register("proto-value", .Protobuf, pb_old)) == 1
+            let rec = reg.schemas[0]
+            assert match rec.parsed_fields {
+                .Some(fields) => fields == extract_schema_fields(.Protobuf, pb_old),
+                .None => false,
+            }
+            reg.set_subject_compatibility("proto-value", mode)
+            let want = is_schema_compatible(mode, .Protobuf, pb_old, .Protobuf, candidate)
+            assert reg.check_compatible("proto-value", "latest", .Protobuf, candidate) == .Ok(want)
+        }
+    }
+
+    let transitive = [
+        CompatibilityMode.BackwardTransitive,
+        CompatibilityMode.ForwardTransitive,
+        CompatibilityMode.FullTransitive,
+    ]
+    for mode in transitive {
+        let reg_avro = SchemaRegistry.new()
+        reg_avro.set_subject_compatibility("avro-trans", CompatibilityMode.None)
+        assert result_id(reg_avro.register("avro-trans", .Avro, avro_old)) == 1
+        assert result_id(reg_avro.register("avro-trans", .Avro, avro_added_def)) == 2
+        reg_avro.set_subject_compatibility("avro-trans", mode)
+        for candidate in avro_candidates {
+            let want = is_schema_compatible(mode, .Avro, avro_old, .Avro, candidate) && is_schema_compatible(mode, .Avro, avro_added_def, .Avro, candidate)
+            assert reg_avro.check_compatible("avro-trans", "latest", .Avro, candidate) == .Ok(want)
+        }
+
+        let reg_json = SchemaRegistry.new()
+        reg_json.set_subject_compatibility("json-trans", CompatibilityMode.None)
+        assert result_id(reg_json.register("json-trans", .Json, js_old)) == 1
+        assert result_id(reg_json.register("json-trans", .Json, js_added_opt)) == 2
+        reg_json.set_subject_compatibility("json-trans", mode)
+        for candidate in js_candidates {
+            let want = is_schema_compatible(mode, .Json, js_old, .Json, candidate) && is_schema_compatible(mode, .Json, js_added_opt, .Json, candidate)
+            assert reg_json.check_compatible("json-trans", "latest", .Json, candidate) == .Ok(want)
+        }
+
+        let reg_pb = SchemaRegistry.new()
+        reg_pb.set_subject_compatibility("proto-trans", CompatibilityMode.None)
+        assert result_id(reg_pb.register("proto-trans", .Protobuf, pb_old)) == 1
+        assert result_id(reg_pb.register("proto-trans", .Protobuf, pb_added)) == 2
+        reg_pb.set_subject_compatibility("proto-trans", mode)
+        let pb_more = "syntax = \"proto3\";\nmessage User {\n  string id = 1;\n  string email = 2;\n  string name = 3;\n}\n"
+        for candidate in [pb_added.clone(), pb_more, pb_changed.clone()] {
+            let want = is_schema_compatible(mode, .Protobuf, pb_old, .Protobuf, candidate) && is_schema_compatible(mode, .Protobuf, pb_added, .Protobuf, candidate)
+            assert reg_pb.check_compatible("proto-trans", "latest", .Protobuf, candidate) == .Ok(want)
+        }
+    }
+}

@@ -1,0 +1,213 @@
+namespace tailbird_features
+
+@derive(Eq, Show)
+pub struct MetricsRegistry {
+    pub produce_requests: u64 = 0
+    pub fetch_requests: u64 = 0
+    pub bytes_in: u64 = 0
+    pub bytes_out: u64 = 0
+    pub active_connections: u64 = 0
+    pub topics: u64 = 0
+    pub partitions: u64 = 0
+    pub raft_term: u64 = 0
+    pub wal_flushes: u64 = 0
+    pub schema_count: u64 = 0
+    pub consumer_lag: u64 = 0
+}
+
+pub fn MetricsRegistry.new() -> MetricsRegistry {
+    MetricsRegistry {}
+}
+
+@inline
+pub fn MetricsRegistry.record_produce(mut m: MetricsRegistry, bytes: u64) {
+    m.produce_requests += 1
+    m.bytes_in += bytes
+}
+
+@inline
+pub fn MetricsRegistry.inc_fetch_request(mut m: MetricsRegistry) {
+    m.fetch_requests += 1
+}
+
+@inline
+pub fn MetricsRegistry.record_fetch(mut m: MetricsRegistry, bytes: u64) {
+    m.fetch_requests += 1
+    m.bytes_out += bytes
+}
+
+@inline
+pub fn MetricsRegistry.add_bytes_in(mut m: MetricsRegistry, bytes: u64) {
+    m.bytes_in += bytes
+}
+
+@inline
+pub fn MetricsRegistry.add_bytes_out(mut m: MetricsRegistry, bytes: u64) {
+    m.bytes_out += bytes
+}
+
+@inline
+pub fn MetricsRegistry.set_active_connections(mut m: MetricsRegistry, n: u64) {
+    m.active_connections = n
+}
+
+@inline
+pub fn MetricsRegistry.set_topics(mut m: MetricsRegistry, n: u64) {
+    m.topics = n
+}
+
+@inline
+pub fn MetricsRegistry.set_partitions(mut m: MetricsRegistry, n: u64) {
+    m.partitions = n
+}
+
+@inline
+pub fn MetricsRegistry.set_raft_term(mut m: MetricsRegistry, term: u64) {
+    m.raft_term = term
+}
+
+@inline
+pub fn MetricsRegistry.inc_wal_flush(mut m: MetricsRegistry) {
+    m.wal_flushes += 1
+}
+
+@inline
+pub fn MetricsRegistry.set_schema_count(mut m: MetricsRegistry, n: u64) {
+    m.schema_count = n
+}
+
+@inline
+pub fn MetricsRegistry.set_consumer_lag(mut m: MetricsRegistry, lag: u64) {
+    m.consumer_lag = lag
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn append_metric_text(mut v: Vec<u8>, s: str) {
+    let n = s.len()
+    if n == 0 { return }
+    let old = v.len()
+    let new_len = old + n
+    v.resize_u8(new_len, 0u8)
+    let items: [u8] = v.view_of_mut()
+    let d: [u8] = s
+    if new_len <= items.len() {
+        let i: u64 = 0
+        while i < n {
+            items[old + i] = d[i]
+            i += 1
+        }
+    }
+}
+
+@inline(never)
+priv fn append_metric_u64(mut v: Vec<u8>, x: u64) {
+    v.push_u64(x)
+}
+
+@inline(never)
+priv fn append_metric_newline(mut v: Vec<u8>) {
+    v.push_byte(10u8)
+}
+
+@inline(never)
+priv fn render_metrics_vec(mut v: Vec<u8>, m: MetricsRegistry) {
+    append_metric_text(mut v, "# HELP tailbird_produce_requests_total Total produce requests received by the node\n# TYPE tailbird_produce_requests_total counter\ntailbird_produce_requests_total ")
+    append_metric_u64(mut v, m.produce_requests)
+    append_metric_newline(mut v)
+    append_metric_text(mut v, "# HELP tailbird_fetch_requests_total Total fetch requests served by the node\n# TYPE tailbird_fetch_requests_total counter\ntailbird_fetch_requests_total ")
+    append_metric_u64(mut v, m.fetch_requests)
+    append_metric_newline(mut v)
+    append_metric_text(mut v, "# HELP tailbird_bytes_in_total Total record bytes received from producers\n# TYPE tailbird_bytes_in_total counter\ntailbird_bytes_in_total ")
+    append_metric_u64(mut v, m.bytes_in)
+    append_metric_newline(mut v)
+    append_metric_text(mut v, "# HELP tailbird_bytes_out_total Total record bytes sent to consumers\n# TYPE tailbird_bytes_out_total counter\ntailbird_bytes_out_total ")
+    append_metric_u64(mut v, m.bytes_out)
+    append_metric_newline(mut v)
+    append_metric_text(mut v, "# HELP tailbird_active_connections Number of active client connections\n# TYPE tailbird_active_connections gauge\ntailbird_active_connections ")
+    append_metric_u64(mut v, m.active_connections)
+    append_metric_newline(mut v)
+    append_metric_text(mut v, "# HELP tailbird_topics Number of topics in the cluster\n# TYPE tailbird_topics gauge\ntailbird_topics ")
+    append_metric_u64(mut v, m.topics)
+    append_metric_newline(mut v)
+    append_metric_text(mut v, "# HELP tailbird_partitions Number of partitions in the cluster\n# TYPE tailbird_partitions gauge\ntailbird_partitions ")
+    append_metric_u64(mut v, m.partitions)
+    append_metric_newline(mut v)
+    append_metric_text(mut v, "# HELP tailbird_raft_term Current Raft term across log groups\n# TYPE tailbird_raft_term gauge\ntailbird_raft_term ")
+    append_metric_u64(mut v, m.raft_term)
+    append_metric_newline(mut v)
+    append_metric_text(mut v, "# HELP tailbird_wal_flushes_total Total WAL flushes completed\n# TYPE tailbird_wal_flushes_total counter\ntailbird_wal_flushes_total ")
+    append_metric_u64(mut v, m.wal_flushes)
+    append_metric_newline(mut v)
+    append_metric_text(mut v, "# HELP tailbird_schema_count Number of registered schemas\n# TYPE tailbird_schema_count gauge\ntailbird_schema_count ")
+    append_metric_u64(mut v, m.schema_count)
+    append_metric_newline(mut v)
+    append_metric_text(mut v, "# HELP tailbird_consumer_lag Total consumer lag in messages\n# TYPE tailbird_consumer_lag gauge\ntailbird_consumer_lag ")
+    append_metric_u64(mut v, m.consumer_lag)
+    append_metric_newline(mut v)
+}
+
+@inline(never)
+pub fn MetricsRegistry.render_prometheus_into(m: MetricsRegistry, mut out: std.bytes.Bytes) {
+    out.with_vec(|mut v| {
+        render_metrics_vec(mut v, m)
+    })
+}
+
+pub fn MetricsRegistry.render_prometheus(m: MetricsRegistry) -> str {
+    let b = std.bytes.Bytes.with_capacity(1536)
+    m.render_prometheus_into(mut b)
+    b.into_str_lossy()
+}
+
+pub fn render_prometheus(m: MetricsRegistry) -> str {
+    m.render_prometheus()
+}
+
+test "prometheus output includes all metrics with HELP and TYPE" {
+    let m = MetricsRegistry.new()
+    m.record_produce(120)
+    m.record_produce(80)
+    m.record_fetch(64)
+    m.set_active_connections(3)
+    m.set_topics(4)
+    m.set_partitions(12)
+    m.set_raft_term(7)
+    m.inc_wal_flush()
+    m.inc_wal_flush()
+    m.set_schema_count(2)
+    m.set_consumer_lag(9)
+
+    let out = render_prometheus(m)
+    assert out.contains("# HELP tailbird_produce_requests_total ")
+    assert out.contains("# TYPE tailbird_produce_requests_total counter")
+    assert out.contains("tailbird_produce_requests_total 2\n")
+    assert out.contains("tailbird_fetch_requests_total 1\n")
+    assert out.contains("tailbird_bytes_in_total 200\n")
+    assert out.contains("tailbird_bytes_out_total 64\n")
+    assert out.contains("tailbird_active_connections 3\n")
+    assert out.contains("tailbird_topics 4\n")
+    assert out.contains("tailbird_partitions 12\n")
+    assert out.contains("tailbird_raft_term 7\n")
+    assert out.contains("tailbird_wal_flushes_total 2\n")
+    assert out.contains("tailbird_schema_count 2\n")
+    assert out.contains("tailbird_consumer_lag 9\n")
+    assert out.ends_with("\n")
+    assert out.contains("# TYPE tailbird_active_connections gauge")
+    assert m.render_prometheus() == out
+}
+
+test "fresh metrics render zero values legally" {
+    let m = MetricsRegistry.new()
+    let out = m.render_prometheus()
+    assert out.starts_with("# HELP tailbird_produce_requests_total")
+    assert out.contains("tailbird_bytes_in_total 0\n")
+    assert out.contains("tailbird_bytes_out_total 0\n")
+    assert out.contains("tailbird_wal_flushes_total 0\n")
+    m.add_bytes_in(5)
+    m.add_bytes_out(6)
+    assert m.bytes_in == 5 && m.bytes_out == 6
+    m.inc_fetch_request()
+    assert m.fetch_requests == 1
+    assert m.render_prometheus().contains("tailbird_fetch_requests_total 1\n")
+}

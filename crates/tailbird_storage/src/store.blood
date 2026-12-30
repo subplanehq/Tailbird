@@ -1,0 +1,608 @@
+namespace tailbird_storage
+
+pub struct MemoryObjectStore {
+    pub objects: Map<str, Vec<u8>>
+}
+
+pub fn MemoryObjectStore.new() -> MemoryObjectStore {
+    MemoryObjectStore { objects: Map.new() }
+}
+
+@inline
+pub fn MemoryObjectStore.len(s: MemoryObjectStore) -> u64 {
+    s.objects.len()
+}
+
+pub fn MemoryObjectStore.put(mut s: MemoryObjectStore, key: str, data: Vec<u8>) {
+    s.objects.insert(key.clone(), data.clone())
+}
+
+pub fn MemoryObjectStore.put_if_none_match(mut s: MemoryObjectStore, key: str, data: Vec<u8>) -> () fails { ObjectError } {
+    if s.objects.contains_str(key) {
+        fail .AlreadyExists { key: key.clone() }
+    }
+    s.objects.insert(key.clone(), data.clone())
+}
+
+pub fn MemoryObjectStore.get(s: MemoryObjectStore, key: str) -> Vec<u8> fails { ObjectError } {
+    let .Some(v) = s.objects.lookup_str(key) else { fail .NotFound { key: key.clone() } }
+    v
+}
+
+pub fn MemoryObjectStore.get_range(s: MemoryObjectStore, key: str, offset: u64, len: u64) -> Vec<u8> fails { ObjectError } {
+    let .Some(v) = s.objects.get_view_str(key) else { fail .NotFound { key: key.clone() } }
+    let size = v.len()
+    if offset > size || len > size - offset {
+        fail .InvalidRange { offset: offset, length: len, size: size }
+    }
+    v[offset..offset + len].to_vec()
+}
+
+pub fn MemoryObjectStore.delete(mut s: MemoryObjectStore, key: str) -> () fails { ObjectError } {
+    if s.objects.remove(key) is .None {
+        fail .NotFound { key: key.clone() }
+    }
+}
+
+pub fn MemoryObjectStore.list_prefix(s: MemoryObjectStore, prefix: str) -> Vec<str> {
+    let out = Vec.with_capacity<str>(s.objects.len())
+    for k in s.objects.keys_view() {
+        if k.starts_with(prefix) {
+            out.push(k.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+@inline
+pub fn MemoryObjectStore.exists(s: MemoryObjectStore, key: str) -> bool {
+    s.objects.contains_str(key)
+}
+
+pub fn MemoryObjectStore.size(s: MemoryObjectStore, key: str) -> u64 fails { ObjectError } {
+    let .Some(v) = s.objects.get_view_str(key) else { fail .NotFound { key: key.clone() } }
+    v.len()
+}
+
+pub struct DiskObjectStore {
+    pub root: str
+}
+
+pub fn DiskObjectStore.new(root: str) -> DiskObjectStore {
+    DiskObjectStore { root: root.clone() }
+}
+
+priv fn disk_key_ok(key: str) -> bool {
+    if key.is_empty() {
+        return false
+    }
+    let raw: [u8] = key
+    let n = raw.len()
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || raw[i] == 47 {
+            let seg_len = i - seg_start
+            if seg_len == 0 {
+                return false
+            }
+            if raw[seg_start] == 46 {
+                if seg_len == 1 {
+                    return false
+                }
+                if seg_len == 2 && raw[seg_start + 1] == 46 {
+                    return false
+                }
+            }
+            if i == n {
+                break
+            }
+            seg_start = i + 1
+        } else {
+            let c = raw[i]
+            if c == 0 || c == 92 {
+                return false
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn disk_path(root: str, key: str) -> str fails { ObjectError } {
+    if !disk_key_ok(key) {
+        fail .InvalidKey { key: key.clone() }
+    }
+    "$root/$key"
+}
+
+priv fn disk_check_parents(root: str, key: str) -> () needs { std.sys.Fs } fails { ObjectError } {
+    let raw: [u8] = key
+    let full = "$root/$key"
+    let base = root.len() + 1
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == 47 {
+            let p = full[0..base + i].clone()
+            let st = try {
+                std.sys.Fs.stat(p)?
+            } catch {
+                e => {
+                    if e.kind is .NotFound {
+                        return
+                    }
+                    fail .Io { path: p.clone(), reason: "stat failed" }
+                },
+            }
+            if st.kind is .Symlink {
+                fail .InvalidKey { key: key.clone() }
+            }
+            if !(st.kind is .Dir) {
+                fail .Io { path: p.clone(), reason: "parent not dir" }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn disk_present(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.stat(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn disk_reject_symlink(key: str, path: str) -> () needs { std.sys.Fs } fails { ObjectError } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => { return }
+    }
+    if st.kind is .Symlink {
+        fail .InvalidKey { key: key.clone() }
+    }
+}
+
+priv fn disk_cleanup_tmp(path: std.path.OsPath) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove_os(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn disk_regular(root: str, key: str) -> (str, std.sys.Stat) needs { std.sys.Fs } fails { ObjectError } {
+    let path = disk_path(root, key)?
+    disk_check_parents(root, key)?
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => { fail .NotFound { key: key.clone() } }
+    }
+    if st.kind is .Symlink {
+        fail .InvalidKey { key: key.clone() }
+    }
+    if !(st.kind is .File) {
+        fail .NotFound { key: key.clone() }
+    }
+    (path, st)
+}
+
+priv fn disk_existing_path(root: str, key: str) -> str needs { std.sys.Fs } fails { ObjectError } {
+    let (path, _) = disk_regular(root, key)?
+    path
+}
+
+priv fn disk_sync_dir(path: str) needs { std.sys.Fs } fails { ObjectError } {
+    let parent = std.path.parent(path) ?? "/"
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+    } catch {
+        std.sys.IoError { .. } => { fail .Io { path: parent.clone(), reason: "dir sync failed" } }
+    }
+}
+
+priv fn disk_ensure_parent(path: str) -> () needs { std.sys.Fs } fails { ObjectError } {
+    let parent = std.path.parent(path) ?? "/"
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+    } catch {
+        std.sys.IoError { .. } => { fail .Io { path: parent.clone(), reason: "make_dir_all failed" } }
+    }
+}
+
+priv fn disk_write_synced(move fd: std.os.Fd, data: [u8], path: str) -> () needs { std.sys.Fs } fails { ObjectError } {
+    defer std.sys.Fs.close_quiet(move fd)
+    let at: u64 = 0
+    while at < data.len() {
+        let remaining = data.len() - at
+        let written = try {
+            std.sys.Fs.write_at(fd, at, data[at..])?
+        } catch {
+            std.sys.IoError { .. } => { fail .Io { path: path.clone(), reason: "write failed" } }
+        }
+        if written == 0 || written > remaining {
+            fail .Io { path: path.clone(), reason: "short write" }
+        }
+        at += written
+    }
+    let size = try {
+        std.sys.Fs.size(fd)?
+    } catch {
+        std.sys.IoError { .. } => { fail .Io { path: path.clone(), reason: "size failed" } }
+    }
+    if size != data.len() {
+        fail .Io { path: path.clone(), reason: "size mismatch" }
+    }
+    try {
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch {
+        std.sys.IoError { .. } => { fail .Io { path: path.clone(), reason: "sync failed" } }
+    }
+}
+
+pub fn DiskObjectStore.put(mut s: DiskObjectStore, key: str, data: Vec<u8>) -> () needs { std.sys.Fs } fails { ObjectError } {
+    let path = disk_path(s.root, key)?
+    disk_check_parents(s.root, key)?
+    disk_ensure_parent(path)?
+    disk_reject_symlink(key, path)?
+    let af = try {
+        std.sys.AtomicFile.create(path, 420u32)?
+    } catch {
+        std.sys.IoError { .. } => { fail .Io { path: path.clone(), reason: "create failed" } }
+    }
+    let (tmp, fd) = std.sys.AtomicFile.into_parts(move af)
+    errdefer disk_cleanup_tmp(tmp)
+    disk_write_synced(move fd, data, path)?
+    let target = std.path.OsPath.from_str(path)
+    try {
+        std.sys.Fs.rename_os(tmp, target)?
+    } catch {
+        std.sys.IoError { .. } => { fail .Io { path: path.clone(), reason: "rename failed" } }
+    }
+    disk_sync_dir(path)?
+}
+
+pub fn DiskObjectStore.put_if_none_match(mut s: DiskObjectStore, key: str, data: Vec<u8>) -> () needs { std.sys.Fs } fails { ObjectError } {
+    let path = disk_path(s.root, key)?
+    disk_check_parents(s.root, key)?
+    disk_ensure_parent(path)?
+    disk_reject_symlink(key, path)?
+    if disk_present(path) {
+        fail .AlreadyExists { key: key.clone() }
+    }
+    let af = try {
+        std.sys.AtomicFile.create(path, 420u32)?
+    } catch {
+        std.sys.IoError { .. } => { fail .Io { path: path.clone(), reason: "create failed" } }
+    }
+    let (tmp, fd) = std.sys.AtomicFile.into_parts(move af)
+    errdefer disk_cleanup_tmp(tmp)
+    disk_write_synced(move fd, data, path)?
+    let target = std.path.OsPath.from_str(path)
+    let linked = try {
+        std.sys.Fs.link_os(tmp, target)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    disk_cleanup_tmp(tmp)
+    if !linked {
+        if disk_present(path) {
+            fail .AlreadyExists { key: key.clone() }
+        }
+        fail .Io { path: path.clone(), reason: "link failed" }
+    }
+    disk_sync_dir(path)?
+}
+
+pub fn DiskObjectStore.get(s: DiskObjectStore, key: str) -> Vec<u8> needs { std.sys.Fs } fails { ObjectError } {
+    let (path, st) = disk_regular(s.root, key)?
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        std.sys.IoError { .. } => { fail .Io { path: path.clone(), reason: "open failed" } }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.with_capacity(st.len)
+    loop {
+        let n = try {
+            std.sys.Fs.read_some(fd, mut out)?
+        } catch {
+            std.sys.IoError { .. } => { fail .Io { path: path.clone(), reason: "read failed" } }
+        }
+        if n == 0 {
+            break
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn DiskObjectStore.get_range(s: DiskObjectStore, key: str, offset: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { ObjectError } {
+    let path = disk_existing_path(s.root, key)?
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        std.sys.IoError { .. } => { fail .Io { path: path.clone(), reason: "open failed" } }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = try {
+        std.sys.Fs.size(fd)?
+    } catch {
+        std.sys.IoError { .. } => { fail .Io { path: path.clone(), reason: "size failed" } }
+    }
+    if offset > size || len > size - offset {
+        fail .InvalidRange { offset: offset, length: len, size: size }
+    }
+    if len == 0 {
+        return Vec.new()
+    }
+    try {
+        std.sys.Fs.read_exact_at(fd, offset, len)?
+    } catch {
+        std.sys.IoError { .. } => { fail .Io { path: path.clone(), reason: "read failed" } }
+    }
+}
+
+pub fn DiskObjectStore.delete(mut s: DiskObjectStore, key: str) -> () needs { std.sys.Fs } fails { ObjectError } {
+    let path = disk_existing_path(s.root, key)?
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { .. } => { fail .Io { path: path.clone(), reason: "remove failed" } }
+    }
+    disk_sync_dir(path)?
+}
+
+pub fn DiskObjectStore.exists(s: DiskObjectStore, key: str) -> bool needs { std.sys.Fs } {
+    if !disk_key_ok(key) {
+        return false
+    }
+    let parent_res: Result<(), ObjectError> = try disk_check_parents(s.root, key)
+    if parent_res.is_err() {
+        return false
+    }
+    let st = try {
+        std.sys.Fs.stat("${s.root}/$key")?
+    } catch {
+        std.sys.IoError { .. } => { return false }
+    }
+    st.kind is .File
+}
+
+priv fn disk_skip_name(name: str) -> bool {
+    name.starts_with(".") || name.contains(".blood-tmp-") || name.ends_with(".tmp")
+}
+
+priv fn disk_walk(dir: str, rel_prefix: str, filter: str, mut out: Vec<str>) -> () needs { std.sys.Fs } fails { ObjectError } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => { fail .Io { path: dir.clone(), reason: "list failed" } }
+    }
+    for e in entries {
+        if disk_skip_name(e.name) {
+            continue
+        }
+        let rel = if rel_prefix.is_empty() { e.name.clone() } else { "$rel_prefix/${e.name}" }
+        if e.kind is .Dir {
+            if filter.is_empty() || rel.starts_with(filter) || filter.starts_with(rel) {
+                disk_walk("$dir/${e.name}", rel, filter, mut out)?
+            }
+        } else if e.kind is .File && rel.starts_with(filter) {
+            out.push(rel)
+        }
+    }
+}
+
+pub fn DiskObjectStore.list_prefix(s: DiskObjectStore, prefix: str) -> Vec<str> needs { std.sys.Fs } fails { ObjectError } {
+    let out = Vec.new<str>()
+    if (std.sys.Fs.exists(s.root) ?? false) {
+        disk_walk(s.root, "", prefix, mut out)?
+    }
+    out.sort()
+    out
+}
+
+pub fn DiskObjectStore.size(s: DiskObjectStore, key: str) -> u64 needs { std.sys.Fs } fails { ObjectError } {
+    let (_, st) = disk_regular(s.root, key)?
+    st.len
+}
+
+pub enum ObjectStore {
+    Memory(MemoryObjectStore)
+    Disk(DiskObjectStore)
+}
+
+pub fn ObjectStore.from_disk(d: DiskObjectStore) -> ObjectStore {
+    ObjectStore.Disk(d.clone())
+}
+
+priv fn store_put_op(mut s: ObjectStore, key: str, data: Vec<u8>, exclusive: bool) -> () needs { std.sys.Fs } fails { ObjectError } {
+    let err: Option<ObjectError> = match move s {
+        .Memory(mm) => {
+            let r: Option<ObjectError> = try {
+                if exclusive { mm.put_if_none_match(key, data)? } else { mm.put(key, data) }
+                .None
+            } catch {
+                e => .Some(e)
+            }
+            s = ObjectStore.Memory(mm)
+            r
+        }
+        .Disk(dd) => {
+            let r: Option<ObjectError> = try {
+                if exclusive { dd.put_if_none_match(key, data)? } else { dd.put(key, data)? }
+                .None
+            } catch {
+                e => .Some(e)
+            }
+            s = ObjectStore.Disk(dd)
+            r
+        }
+    }
+    if err is .Some(e) {
+        fail e
+    }
+}
+
+pub fn ObjectStore.put(mut s: ObjectStore, key: str, data: Vec<u8>) -> () needs { std.sys.Fs } fails { ObjectError } {
+    store_put_op(mut s, key, data, false)?
+}
+
+pub fn ObjectStore.put_if_none_match(mut s: ObjectStore, key: str, data: Vec<u8>) -> () needs { std.sys.Fs } fails { ObjectError } {
+    store_put_op(mut s, key, data, true)?
+}
+
+pub fn ObjectStore.get(s: ObjectStore, key: str) -> Vec<u8> needs { std.sys.Fs } fails { ObjectError } {
+    match s {
+        .Memory(mm) => mm.get(key)?,
+        .Disk(dd) => dd.get(key)?,
+    }
+}
+
+pub fn ObjectStore.get_range(s: ObjectStore, key: str, offset: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { ObjectError } {
+    match s {
+        .Memory(mm) => mm.get_range(key, offset, len)?,
+        .Disk(dd) => dd.get_range(key, offset, len)?,
+    }
+}
+
+pub fn ObjectStore.delete(mut s: ObjectStore, key: str) -> () needs { std.sys.Fs } fails { ObjectError } {
+    let err: Option<ObjectError> = match move s {
+        .Memory(mm) => {
+            let r: Option<ObjectError> = try {
+                mm.delete(key)?
+                .None
+            } catch {
+                e => .Some(e)
+            }
+            s = ObjectStore.Memory(mm)
+            r
+        }
+        .Disk(dd) => {
+            let r: Option<ObjectError> = try {
+                dd.delete(key)?
+                .None
+            } catch {
+                e => .Some(e)
+            }
+            s = ObjectStore.Disk(dd)
+            r
+        }
+    }
+    if err is .Some(e) {
+        fail e
+    }
+}
+
+pub fn ObjectStore.list_prefix(s: ObjectStore, prefix: str) -> Vec<str> needs { std.sys.Fs } fails { ObjectError } {
+    match s {
+        .Memory(mm) => mm.list_prefix(prefix),
+        .Disk(dd) => dd.list_prefix(prefix)?,
+    }
+}
+
+pub fn ObjectStore.exists(s: ObjectStore, key: str) -> bool needs { std.sys.Fs } {
+    match s {
+        .Memory(mm) => mm.exists(key),
+        .Disk(dd) => dd.exists(key),
+    }
+}
+
+@inline(never)
+priv fn verify_free_key(store: ObjectStore, base: str) -> str needs { std.sys.Fs } {
+    loop (n: u64 = 0) {
+        let key = if n == 0 { base.clone() } else { "${base}.${n}" }
+        if !store.exists(key) && !store.exists("${key}.cond") {
+            break key
+        }
+        continue(n + 1)
+    }
+}
+
+@inline(never)
+priv fn verify_storage_objects(store: ObjectStore) -> () needs { std.sys.Fs } fails { ObjectError } {
+    let l0_keys = store.list_prefix("l0/")?
+    for k in l0_keys {
+        let data = store.get(k)?
+        validate_l0_bytes(data)?
+    }
+    let l1_keys = store.list_prefix("l1/")?
+    for k in l1_keys {
+        let data = store.get(k)?
+        validate_l1_bytes(data)?
+    }
+    let manifest_keys = store.list_prefix("manifests/")?
+    for k in manifest_keys {
+        let data = store.get(k)?
+        validate_manifest_bytes(data)?
+    }
+}
+
+@inline(never)
+priv fn verify_storage_basic(mut store: ObjectStore, key: str) -> () needs { std.sys.Fs } fails { ObjectError } {
+    let data = std.bytes.of_str("hello tailbird storage")
+    store.put(key, data)?
+    assert store.exists(key)
+    if store.get(key)? != data {
+        fail .Corrupt { at: 0, reason: "storage_check get mismatch" }
+    }
+    if store.get_range(key, 2, 5)? != data[2..7].to_vec() {
+        fail .Corrupt { at: 0, reason: "storage_check get_range mismatch" }
+    }
+    if !store.list_prefix("tailbird/_check/")?.contains(key) {
+        fail .Corrupt { at: 0, reason: "storage_check list_prefix missing key" }
+    }
+}
+
+@inline(never)
+priv fn verify_storage_conditional(mut store: ObjectStore, key: str) -> () needs { std.sys.Fs } fails { ObjectError } {
+    let key2 = "${key}.cond"
+    let d2 = std.bytes.of_str("first")
+    store.put_if_none_match(key2, d2)?
+    let dup = try {
+        store.put_if_none_match(key2, d2)?
+        false
+    } catch {
+        ObjectError.AlreadyExists(_) => true,
+        e => fail e,
+    }
+    if !dup {
+        fail .Corrupt { at: 0, reason: "storage_check put_if_none_match did not fail" }
+    }
+    if store.get(key2)? != d2 {
+        fail .Corrupt { at: 0, reason: "storage_check conditional body mismatch" }
+    }
+    store.delete(key2)?
+    if store.exists(key2) {
+        fail .Corrupt { at: 0, reason: "storage_check delete left key" }
+    }
+    store.delete(key)?
+    if store.exists(key) {
+        fail .Corrupt { at: 0, reason: "storage_check delete left key" }
+    }
+}
+
+pub fn storage_check(mut store: ObjectStore) -> bool needs { std.sys.Fs } fails { ObjectError } {
+    verify_storage_objects(store)?
+    let key = verify_free_key(store, "tailbird/_check/object.bin")
+    verify_storage_basic(mut store, key)?
+    verify_storage_conditional(mut store, key)?
+    true
+}
+
+pub fn storage_move(mut source: ObjectStore, mut dest: ObjectStore) -> u64 needs { std.sys.Fs } fails { ObjectError } {
+    let keys = source.list_prefix("")?
+    let count: u64 = 0
+    for k in keys {
+        let data = source.get(k)?
+        dest.put(k, data)?
+        count += 1
+    }
+    count
+}

@@ -1,0 +1,1363 @@
+namespace tailbird_proto
+
+priv fn ops_log_dirs_req_roundtrip(req: DescribeLogDirsRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(64)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: DescribeLogDirsRequest = DescribeLogDirsRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn ops_log_dirs_resp_roundtrip(resp: DescribeLogDirsResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(128)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: DescribeLogDirsResponse = DescribeLogDirsResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+priv fn ops_desc_quotas_req_roundtrip(req: DescribeClientQuotasRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(128)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: DescribeClientQuotasRequest = DescribeClientQuotasRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn ops_desc_quotas_resp_roundtrip(resp: DescribeClientQuotasResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(256)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: DescribeClientQuotasResponse = DescribeClientQuotasResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+priv fn ops_alter_quotas_req_roundtrip(req: AlterClientQuotasRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(256)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: AlterClientQuotasRequest = AlterClientQuotasRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn ops_alter_quotas_resp_roundtrip(resp: AlterClientQuotasResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(256)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: AlterClientQuotasResponse = AlterClientQuotasResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+priv fn ops_producers_req_roundtrip(req: DescribeProducersRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(64)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: DescribeProducersRequest = DescribeProducersRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn ops_producers_resp_roundtrip(resp: DescribeProducersResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(256)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: DescribeProducersResponse = DescribeProducersResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+priv fn ops_dtp_req_roundtrip(req: DescribeTopicPartitionsRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(128)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: DescribeTopicPartitionsRequest = DescribeTopicPartitionsRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn ops_dtp_resp_roundtrip(resp: DescribeTopicPartitionsResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(256)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: DescribeTopicPartitionsResponse = DescribeTopicPartitionsResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ops_bomb_log_dirs_req_v0(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = DescribeLogDirsRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ops_bomb_log_dirs_req_v2(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = DescribeLogDirsRequest.decode(mut r, 2)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ops_bomb_log_dirs_resp_v0(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = DescribeLogDirsResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ops_bomb_log_dirs_resp_v2(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = DescribeLogDirsResponse.decode(mut r, 2)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ops_bomb_desc_quotas_req_v0(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = DescribeClientQuotasRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ops_bomb_desc_quotas_req_v1(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = DescribeClientQuotasRequest.decode(mut r, 1)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ops_bomb_desc_quotas_resp_v0(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = DescribeClientQuotasResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ops_bomb_desc_quotas_resp_v1(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = DescribeClientQuotasResponse.decode(mut r, 1)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ops_bomb_alter_quotas_req_v0(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = AlterClientQuotasRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ops_bomb_alter_quotas_req_v1(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = AlterClientQuotasRequest.decode(mut r, 1)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ops_bomb_alter_quotas_resp_v0(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = AlterClientQuotasResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ops_bomb_alter_quotas_resp_v1(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = AlterClientQuotasResponse.decode(mut r, 1)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ops_bomb_producers_req_v0(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = DescribeProducersRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ops_bomb_producers_resp_v0(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = DescribeProducersResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ops_bomb_dtp_req_v0(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = DescribeTopicPartitionsRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ops_bomb_dtp_resp_v0(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = DescribeTopicPartitionsResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+test "api ops keys and flexible thresholds" {
+    assert API_DESCRIBE_LOG_DIRS == 35
+    assert API_DESCRIBE_CLIENT_QUOTAS == 48
+    assert API_ALTER_CLIENT_QUOTAS == 49
+    assert API_DESCRIBE_PRODUCERS == 61
+    assert API_DESCRIBE_TOPIC_PARTITIONS == 75
+
+    assert !is_flexible_version(API_DESCRIBE_LOG_DIRS, 0)
+    assert !is_flexible_version(API_DESCRIBE_LOG_DIRS, 1)
+    assert is_flexible_version(API_DESCRIBE_LOG_DIRS, 2)
+    assert is_flexible_version(API_DESCRIBE_LOG_DIRS, 3)
+    assert is_flexible_version(API_DESCRIBE_LOG_DIRS, 4)
+    assert !is_flexible_version(API_DESCRIBE_CLIENT_QUOTAS, 0)
+    assert is_flexible_version(API_DESCRIBE_CLIENT_QUOTAS, 1)
+    assert !is_flexible_version(API_ALTER_CLIENT_QUOTAS, 0)
+    assert is_flexible_version(API_ALTER_CLIENT_QUOTAS, 1)
+    assert is_flexible_version(API_DESCRIBE_PRODUCERS, 0)
+    assert is_flexible_version(API_DESCRIBE_TOPIC_PARTITIONS, 0)
+
+    assert response_header_version(API_DESCRIBE_LOG_DIRS, 0) == 0
+    assert response_header_version(API_DESCRIBE_LOG_DIRS, 1) == 0
+    assert response_header_version(API_DESCRIBE_LOG_DIRS, 2) == 1
+    assert response_header_version(API_DESCRIBE_LOG_DIRS, 4) == 1
+    assert response_header_version(API_DESCRIBE_CLIENT_QUOTAS, 0) == 0
+    assert response_header_version(API_DESCRIBE_CLIENT_QUOTAS, 1) == 1
+    assert response_header_version(API_ALTER_CLIENT_QUOTAS, 0) == 0
+    assert response_header_version(API_ALTER_CLIENT_QUOTAS, 1) == 1
+    assert response_header_version(API_DESCRIBE_PRODUCERS, 0) == 1
+    assert response_header_version(API_DESCRIBE_TOPIC_PARTITIONS, 0) == 1
+}
+
+test "describe log dirs v0 v1 v2 v3 v4 roundtrip" {
+    let versions: Vec<i16> = []
+    versions.push(0)
+    versions.push(1)
+    versions.push(2)
+    versions.push(3)
+    versions.push(4)
+
+    let partitions: Vec<i32> = []
+    partitions.push(0)
+    partitions.push(2)
+    let empty_parts: Vec<i32> = []
+    let topics: Vec<DescribeLogDirsTopic> = []
+    topics.push(DescribeLogDirsTopic { topic: "orders", partitions })
+    topics.push(DescribeLogDirsTopic { topic: "events", partitions: empty_parts })
+    let req = DescribeLogDirsRequest { topics: .Some(topics) }
+    let req_none = DescribeLogDirsRequest { topics: .None }
+    let empty_topics: Vec<DescribeLogDirsTopic> = []
+    let req_empty = DescribeLogDirsRequest { topics: .Some(empty_topics) }
+    for v in versions {
+        assert ops_log_dirs_req_roundtrip(req, v)?
+        assert ops_log_dirs_req_roundtrip(req_none, v)?
+        assert ops_log_dirs_req_roundtrip(req_empty, v)?
+    }
+
+    let parts: Vec<DescribeLogDirsPartition> = []
+    parts.push(DescribeLogDirsPartition {
+        partition_index: 0
+        partition_size: 100
+        offset_lag: 5
+        is_future_key: false
+    })
+    parts.push(DescribeLogDirsPartition {
+        partition_index: 2
+        partition_size: 2048
+        offset_lag: 0
+        is_future_key: true
+    })
+    let empty_parts_resp: Vec<DescribeLogDirsPartition> = []
+    let resp_topics: Vec<DescribeLogDirsResponseTopic> = []
+    resp_topics.push(DescribeLogDirsResponseTopic { name: "orders", partitions: parts })
+    resp_topics.push(DescribeLogDirsResponseTopic { name: "events", partitions: empty_parts_resp })
+    let results: Vec<DescribeLogDirsResult> = []
+    results.push(DescribeLogDirsResult { error_code: 0, log_dir: "/logs", topics: resp_topics })
+    let empty_topics_resp: Vec<DescribeLogDirsResponseTopic> = []
+    results.push(DescribeLogDirsResult { error_code: 56, log_dir: "/data", topics: empty_topics_resp })
+    let resp = DescribeLogDirsResponse { throttle_time_ms: 3, results: results.clone() }
+    assert resp.error_code == 0
+    assert resp.results[0].total_bytes == -1
+    assert resp.results[0].usable_bytes == -1
+    for v in versions {
+        assert ops_log_dirs_resp_roundtrip(resp, v)?
+    }
+
+    let resp_err = DescribeLogDirsResponse { throttle_time_ms: 3, error_code: 58, results }
+    assert ops_log_dirs_resp_roundtrip(resp_err, 3)?
+    assert ops_log_dirs_resp_roundtrip(resp_err, 4)?
+
+    let v4_results: Vec<DescribeLogDirsResult> = []
+    v4_results.push(DescribeLogDirsResult {
+        error_code: 0
+        log_dir: "/logs"
+        topics: []
+        total_bytes: 1000
+        usable_bytes: 500
+    })
+    let resp_v4 = DescribeLogDirsResponse { throttle_time_ms: 9, error_code: 0, results: v4_results }
+    assert ops_log_dirs_resp_roundtrip(resp_v4, 4)?
+    assert ops_log_dirs_resp_roundtrip(DescribeLogDirsResponse { throttle_time_ms: 0, results: [] }, 4)?
+}
+
+test "describe log dirs exact wire bytes" {
+    let parts: Vec<i32> = []
+    parts.push(7)
+    let topics: Vec<DescribeLogDirsTopic> = []
+    topics.push(DescribeLogDirsTopic { topic: "t", partitions: parts })
+    let req = DescribeLogDirsRequest { topics: .Some(topics) }
+
+    let w0 = WireWriter.new()
+    req.encode(mut w0, 0)
+    let b0: Vec<u8> = w0.into_vec()
+    let e0: Vec<u8> = b"\x00\x00\x00\x01\x00\x01\x74\x00\x00\x00\x01\x00\x00\x00\x07"
+    assert b0 == e0
+
+    let w2 = WireWriter.new()
+    req.encode(mut w2, 2)
+    let b2: Vec<u8> = w2.into_vec()
+    let e2: Vec<u8> = b"\x02\x02\x74\x02\x00\x00\x00\x07\x00\x00"
+    assert b2 == e2
+
+    let req_null = DescribeLogDirsRequest { topics: .None }
+    let wn0 = WireWriter.new()
+    req_null.encode(mut wn0, 0)
+    let bn0: Vec<u8> = wn0.into_vec()
+    let en0: Vec<u8> = b"\xff\xff\xff\xff"
+    assert bn0 == en0
+
+    let wn2 = WireWriter.new()
+    req_null.encode(mut wn2, 2)
+    let bn2: Vec<u8> = wn2.into_vec()
+    let en2: Vec<u8> = b"\x00\x00"
+    assert bn2 == en2
+
+    let rparts: Vec<DescribeLogDirsPartition> = []
+    rparts.push(DescribeLogDirsPartition {
+        partition_index: 0
+        partition_size: 100
+        offset_lag: 5
+        is_future_key: false
+    })
+    let rtopics: Vec<DescribeLogDirsResponseTopic> = []
+    rtopics.push(DescribeLogDirsResponseTopic { name: "t", partitions: rparts })
+    let results: Vec<DescribeLogDirsResult> = []
+    results.push(DescribeLogDirsResult { error_code: 0, log_dir: "/logs", topics: rtopics })
+    let resp = DescribeLogDirsResponse { throttle_time_ms: 3, results }
+
+    let w3 = WireWriter.new()
+    resp.encode(mut w3, 0)
+    let b3: Vec<u8> = w3.into_vec()
+    let e3: Vec<u8> = b"\x00\x00\x00\x03\x00\x00\x00\x01\x00\x00\x00\x05\x2f\x6c\x6f\x67\x73\x00\x00\x00\x01\x00\x01\x74\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x64\x00\x00\x00\x00\x00\x00\x00\x05\x00"
+    assert b3 == e3
+
+    let w4 = WireWriter.new()
+    resp.encode(mut w4, 2)
+    let b4: Vec<u8> = w4.into_vec()
+    let e4: Vec<u8> = b"\x00\x00\x00\x03\x02\x00\x00\x06\x2f\x6c\x6f\x67\x73\x02\x02\x74\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x64\x00\x00\x00\x00\x00\x00\x00\x05\x00\x00\x00\x00\x00"
+    assert b4 == e4
+
+    let resp_v4 = DescribeLogDirsResponse {
+        throttle_time_ms: 3
+        error_code: 29
+        results: []
+    }
+    let w5 = WireWriter.new()
+    resp_v4.encode(mut w5, 3)
+    let b5: Vec<u8> = w5.into_vec()
+    let e5: Vec<u8> = b"\x00\x00\x00\x03\x00\x1d\x01\x00"
+    assert b5 == e5
+
+    let w6 = WireWriter.new()
+    resp_v4.encode(mut w6, 4)
+    let b6: Vec<u8> = w6.into_vec()
+    let e6: Vec<u8> = b"\x00\x00\x00\x03\x00\x1d\x01\x00"
+    assert b6 == e6
+}
+
+test "describe client quotas v0 v1 roundtrip" {
+    let versions: Vec<i16> = []
+    versions.push(0)
+    versions.push(1)
+
+    let components: Vec<QuotaComponentData> = []
+    components.push(QuotaComponentData { entity_type: "user", match_type: 0, match_value: .Some("alice") })
+    components.push(QuotaComponentData { entity_type: "client-id", match_type: 1, match_value: .None })
+    components.push(QuotaComponentData { entity_type: "ip", match_type: 2, match_value: .Some("") })
+    let req = DescribeClientQuotasRequest { components: components.clone(), strict: true }
+    let req_default = DescribeClientQuotasRequest { components, strict: false }
+    let req_empty = DescribeClientQuotasRequest { components: [], strict: false }
+    for v in versions {
+        assert ops_desc_quotas_req_roundtrip(req, v)?
+        assert ops_desc_quotas_req_roundtrip(req_default, v)?
+        assert ops_desc_quotas_req_roundtrip(req_empty, v)?
+    }
+
+    let entity: Vec<QuotaEntityData> = []
+    entity.push(QuotaEntityData { entity_type: "user", entity_name: .Some("alice") })
+    entity.push(QuotaEntityData { entity_type: "client-id", entity_name: .None })
+    let values: Vec<QuotaValueData> = []
+    values.push(QuotaValueData { key: "producer_byte_rate", value: 1024.0 })
+    values.push(QuotaValueData { key: "consumer_byte_rate", value: 1.5 })
+    values.push(QuotaValueData { key: "request_percentage", value: -2.25 })
+    values.push(QuotaValueData { key: "zero", value: 0.0 })
+    let entries: Vec<QuotaEntryData> = []
+    entries.push(QuotaEntryData { entity, values })
+    let empty_entity: Vec<QuotaEntityData> = []
+    let empty_values: Vec<QuotaValueData> = []
+    entries.push(QuotaEntryData { entity: empty_entity, values: empty_values })
+    let resp = DescribeClientQuotasResponse {
+        throttle_time_ms: 5
+        error_code: 0
+        error_message: .None
+        entries: .Some(entries)
+    }
+    let resp_err = DescribeClientQuotasResponse {
+        throttle_time_ms: 6
+        error_code: 42
+        error_message: .Some("invalid quota")
+        entries: .None
+    }
+    let resp_empty = DescribeClientQuotasResponse {
+        throttle_time_ms: 0
+        error_code: 0
+        error_message: .None
+        entries: .Some([])
+    }
+    for v in versions {
+        assert ops_desc_quotas_resp_roundtrip(resp, v)?
+        assert ops_desc_quotas_resp_roundtrip(resp_err, v)?
+        assert ops_desc_quotas_resp_roundtrip(resp_empty, v)?
+    }
+
+    let special_values: Vec<QuotaValueData> = []
+    special_values.push(QuotaValueData { key: "a", value: std.f64.from_bits(0x3fb9_9999_9999_999a) })
+    special_values.push(QuotaValueData { key: "b", value: std.f64.from_bits(0x8000_0000_0000_0000) })
+    special_values.push(QuotaValueData { key: "c", value: std.f64.from_bits(0x0000_0000_0000_0001) })
+    let special_entity: Vec<QuotaEntityData> = []
+    special_entity.push(QuotaEntityData { entity_type: "user", entity_name: .None })
+    let special_entries: Vec<QuotaEntryData> = []
+    special_entries.push(QuotaEntryData { entity: special_entity, values: special_values })
+    let resp_special = DescribeClientQuotasResponse {
+        throttle_time_ms: 1
+        error_code: 0
+        error_message: .Some("ok")
+        entries: .Some(special_entries)
+    }
+    for v in versions {
+        let w = WireWriter.with_capacity(128)
+        resp_special.encode(mut w, v)
+        let data: Vec<u8> = w.into_vec()
+        let r = WireReader.new(data)
+        let dec: DescribeClientQuotasResponse = DescribeClientQuotasResponse.decode(mut r, v)?
+        assert r.remaining() == 0
+        assert dec.entries.is_some()
+        if dec.entries is .Some(es) {
+            assert es.len() == 1
+            assert es[0].values.len() == 3
+            assert std.f64.to_bits(es[0].values[0].value) == 0x3fb9_9999_9999_999a
+            assert std.f64.to_bits(es[0].values[1].value) == 0x8000_0000_0000_0000
+            assert std.f64.to_bits(es[0].values[2].value) == 0x0000_0000_0000_0001
+        }
+    }
+}
+
+test "describe client quotas exact wire bytes" {
+    let components: Vec<QuotaComponentData> = []
+    components.push(QuotaComponentData { entity_type: "user", match_type: 0, match_value: .Some("a") })
+    let req = DescribeClientQuotasRequest { components, strict: true }
+
+    let w0 = WireWriter.new()
+    req.encode(mut w0, 0)
+    let b0: Vec<u8> = w0.into_vec()
+    let e0: Vec<u8> = b"\x00\x00\x00\x01\x00\x04\x75\x73\x65\x72\x00\x00\x01\x61\x01"
+    assert b0 == e0
+
+    let w1 = WireWriter.new()
+    req.encode(mut w1, 1)
+    let b1: Vec<u8> = w1.into_vec()
+    let e1: Vec<u8> = b"\x02\x05\x75\x73\x65\x72\x00\x02\x61\x00\x01\x00"
+    assert b1 == e1
+
+    let nullable_components: Vec<QuotaComponentData> = []
+    nullable_components.push(QuotaComponentData { entity_type: "user", match_type: 1, match_value: .None })
+    let req_null = DescribeClientQuotasRequest { components: nullable_components, strict: false }
+    let wn = WireWriter.new()
+    req_null.encode(mut wn, 1)
+    let bn: Vec<u8> = wn.into_vec()
+    let en: Vec<u8> = b"\x02\x05\x75\x73\x65\x72\x01\x00\x00\x00\x00"
+    assert bn == en
+
+    let entity: Vec<QuotaEntityData> = []
+    entity.push(QuotaEntityData { entity_type: "user", entity_name: .Some("alice") })
+    let values: Vec<QuotaValueData> = []
+    values.push(QuotaValueData { key: "rate", value: 1.5 })
+    let entries: Vec<QuotaEntryData> = []
+    entries.push(QuotaEntryData { entity, values })
+    let resp = DescribeClientQuotasResponse {
+        throttle_time_ms: 5
+        error_code: 0
+        error_message: .None
+        entries: .Some(entries)
+    }
+
+    let wr0 = WireWriter.new()
+    resp.encode(mut wr0, 0)
+    let br0: Vec<u8> = wr0.into_vec()
+    let er0: Vec<u8> = b"\x00\x00\x00\x05\x00\x00\xff\xff\x00\x00\x00\x01\x00\x00\x00\x01\x00\x04\x75\x73\x65\x72\x00\x05\x61\x6c\x69\x63\x65\x00\x00\x00\x01\x00\x04\x72\x61\x74\x65\x3f\xf8\x00\x00\x00\x00\x00\x00"
+    assert br0 == er0
+
+    let wr1 = WireWriter.new()
+    resp.encode(mut wr1, 1)
+    let br1: Vec<u8> = wr1.into_vec()
+    let er1: Vec<u8> = b"\x00\x00\x00\x05\x00\x00\x00\x02\x02\x05\x75\x73\x65\x72\x06\x61\x6c\x69\x63\x65\x00\x02\x05\x72\x61\x74\x65\x3f\xf8\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    assert br1 == er1
+
+    let resp_null = DescribeClientQuotasResponse {
+        throttle_time_ms: 5
+        error_code: 0
+        error_message: .None
+        entries: .None
+    }
+    let wn0 = WireWriter.new()
+    resp_null.encode(mut wn0, 0)
+    let bn0: Vec<u8> = wn0.into_vec()
+    let en0: Vec<u8> = b"\x00\x00\x00\x05\x00\x00\xff\xff\xff\xff\xff\xff"
+    assert bn0 == en0
+
+    let wn1 = WireWriter.new()
+    resp_null.encode(mut wn1, 1)
+    let bn1: Vec<u8> = wn1.into_vec()
+    let en1: Vec<u8> = b"\x00\x00\x00\x05\x00\x00\x00\x00\x00"
+    assert bn1 == en1
+}
+
+test "alter client quotas v0 v1 roundtrip" {
+    let versions: Vec<i16> = []
+    versions.push(0)
+    versions.push(1)
+
+    let entity: Vec<QuotaEntityData> = []
+    entity.push(QuotaEntityData { entity_type: "user", entity_name: .Some("alice") })
+    entity.push(QuotaEntityData { entity_type: "client-id", entity_name: .None })
+    let ops: Vec<AlterClientQuotasOp> = []
+    ops.push(AlterClientQuotasOp { key: "producer_byte_rate", value: 1024.0, remove: false })
+    ops.push(AlterClientQuotasOp { key: "consumer_byte_rate", value: 0.0, remove: true })
+    let entries: Vec<AlterClientQuotasEntry> = []
+    entries.push(AlterClientQuotasEntry { entity, ops })
+    let default_entity: Vec<QuotaEntityData> = []
+    default_entity.push(QuotaEntityData { entity_type: "user", entity_name: .None })
+    let empty_ops: Vec<AlterClientQuotasOp> = []
+    entries.push(AlterClientQuotasEntry { entity: default_entity, ops: empty_ops })
+    let req = AlterClientQuotasRequest { entries: entries.clone(), validate_only: true }
+    let req_default = AlterClientQuotasRequest { entries, validate_only: false }
+    let req_empty = AlterClientQuotasRequest { entries: [], validate_only: false }
+    for v in versions {
+        assert ops_alter_quotas_req_roundtrip(req, v)?
+        assert ops_alter_quotas_req_roundtrip(req_default, v)?
+        assert ops_alter_quotas_req_roundtrip(req_empty, v)?
+    }
+
+    let resp_entity: Vec<QuotaEntityData> = []
+    resp_entity.push(QuotaEntityData { entity_type: "user", entity_name: .Some("alice") })
+    let responses: Vec<AlterClientQuotasEntryResponse> = []
+    responses.push(AlterClientQuotasEntryResponse { error_code: 0, error_message: .None, entity: resp_entity })
+    let empty_entity: Vec<QuotaEntityData> = []
+    responses.push(AlterClientQuotasEntryResponse {
+        error_code: 42
+        error_message: .Some("invalid quota")
+        entity: empty_entity
+    })
+    let resp = AlterClientQuotasResponse { throttle_time_ms: 9, entries: responses }
+    let resp_empty = AlterClientQuotasResponse { throttle_time_ms: 0, entries: [] }
+    for v in versions {
+        assert ops_alter_quotas_resp_roundtrip(resp, v)?
+        assert ops_alter_quotas_resp_roundtrip(resp_empty, v)?
+    }
+
+    let special_ops: Vec<AlterClientQuotasOp> = []
+    special_ops.push(AlterClientQuotasOp { key: "nan", value: std.f64.from_bits(0x7ff8_0000_0000_0001), remove: false })
+    special_ops.push(AlterClientQuotasOp { key: "negzero", value: std.f64.from_bits(0x8000_0000_0000_0000), remove: true })
+    let special_entity: Vec<QuotaEntityData> = []
+    special_entity.push(QuotaEntityData { entity_type: "user", entity_name: .None })
+    let special_entries: Vec<AlterClientQuotasEntry> = []
+    special_entries.push(AlterClientQuotasEntry { entity: special_entity, ops: special_ops })
+    let special_req = AlterClientQuotasRequest { entries: special_entries, validate_only: false }
+    for v in versions {
+        let w = WireWriter.with_capacity(128)
+        special_req.encode(mut w, v)
+        let data: Vec<u8> = w.into_vec()
+        let r = WireReader.new(data)
+        let dec: AlterClientQuotasRequest = AlterClientQuotasRequest.decode(mut r, v)?
+        assert r.remaining() == 0
+        assert dec.entries.len() == 1
+        assert dec.entries[0].ops.len() == 2
+        assert std.f64.to_bits(dec.entries[0].ops[0].value) == 0x7ff8_0000_0000_0001
+        assert std.f64.to_bits(dec.entries[0].ops[1].value) == 0x8000_0000_0000_0000
+    }
+}
+
+test "alter client quotas exact wire bytes" {
+    let entity: Vec<QuotaEntityData> = []
+    entity.push(QuotaEntityData { entity_type: "user", entity_name: .Some("a") })
+    let ops: Vec<AlterClientQuotasOp> = []
+    ops.push(AlterClientQuotasOp { key: "k", value: 2.5, remove: false })
+    let entries: Vec<AlterClientQuotasEntry> = []
+    entries.push(AlterClientQuotasEntry { entity, ops })
+    let req = AlterClientQuotasRequest { entries, validate_only: false }
+
+    let w0 = WireWriter.new()
+    req.encode(mut w0, 0)
+    let b0: Vec<u8> = w0.into_vec()
+    let e0: Vec<u8> = b"\x00\x00\x00\x01\x00\x00\x00\x01\x00\x04\x75\x73\x65\x72\x00\x01\x61\x00\x00\x00\x01\x00\x01\x6b\x40\x04\x00\x00\x00\x00\x00\x00\x00\x00"
+    assert b0 == e0
+
+    let w1 = WireWriter.new()
+    req.encode(mut w1, 1)
+    let b1: Vec<u8> = w1.into_vec()
+    let e1: Vec<u8> = b"\x02\x02\x05\x75\x73\x65\x72\x02\x61\x00\x02\x02\x6b\x40\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    assert b1 == e1
+
+    let resp_entity: Vec<QuotaEntityData> = []
+    resp_entity.push(QuotaEntityData { entity_type: "user", entity_name: .None })
+    let responses: Vec<AlterClientQuotasEntryResponse> = []
+    responses.push(AlterClientQuotasEntryResponse { error_code: 0, error_message: .None, entity: resp_entity })
+    let resp = AlterClientQuotasResponse { throttle_time_ms: 9, entries: responses }
+
+    let wr0 = WireWriter.new()
+    resp.encode(mut wr0, 0)
+    let br0: Vec<u8> = wr0.into_vec()
+    let er0: Vec<u8> = b"\x00\x00\x00\x09\x00\x00\x00\x01\x00\x00\xff\xff\x00\x00\x00\x01\x00\x04\x75\x73\x65\x72\xff\xff"
+    assert br0 == er0
+
+    let wr1 = WireWriter.new()
+    resp.encode(mut wr1, 1)
+    let br1: Vec<u8> = wr1.into_vec()
+    let er1: Vec<u8> = b"\x00\x00\x00\x09\x02\x00\x00\x00\x02\x05\x75\x73\x65\x72\x00\x00\x00\x00"
+    assert br1 == er1
+
+    let bits_ops: Vec<AlterClientQuotasOp> = []
+    bits_ops.push(AlterClientQuotasOp { key: "k", value: std.f64.from_bits(0x3fb9_9999_9999_999a), remove: false })
+    let bits_entity: Vec<QuotaEntityData> = []
+    bits_entity.push(QuotaEntityData { entity_type: "user", entity_name: .None })
+    let bits_entries: Vec<AlterClientQuotasEntry> = []
+    bits_entries.push(AlterClientQuotasEntry { entity: bits_entity, ops: bits_ops })
+    let req_bits = AlterClientQuotasRequest { entries: bits_entries, validate_only: false }
+    let wb = WireWriter.new()
+    req_bits.encode(mut wb, 0)
+    let bb: Vec<u8> = wb.into_vec()
+    assert bb.len() == 33
+    assert bb[23] == 0x3f
+    assert bb[24] == 0xb9
+    assert bb[25] == 0x99
+    assert bb[26] == 0x99
+    assert bb[27] == 0x99
+    assert bb[28] == 0x99
+    assert bb[29] == 0x99
+    assert bb[30] == 0x9a
+}
+
+test "describe producers v0 roundtrip" {
+    let req_parts: Vec<i32> = []
+    req_parts.push(0)
+    req_parts.push(1)
+    let topics: Vec<DescribeProducersTopicRequest> = []
+    topics.push(DescribeProducersTopicRequest { name: "orders", partition_indexes: req_parts })
+    topics.push(DescribeProducersTopicRequest { name: "events", partition_indexes: [] })
+    let req = DescribeProducersRequest { topics }
+    let req_empty = DescribeProducersRequest { topics: [] }
+    assert ops_producers_req_roundtrip(req, 0)?
+    assert ops_producers_req_roundtrip(req_empty, 0)?
+
+    let prod: ProducerState = ProducerState {
+        producer_id: 42
+        producer_epoch: 5
+        last_sequence: 10
+        last_timestamp: 1700000000000
+        coordinator_epoch: 3
+        current_txn_start_offset: 99
+    }
+    let prod_default: ProducerState = ProducerState {
+        producer_id: 7
+        producer_epoch: 0
+        coordinator_epoch: 1
+    }
+    assert prod_default.last_sequence == -1
+    assert prod_default.last_timestamp == -1
+    assert prod_default.current_txn_start_offset == -1
+
+    let producers: Vec<ProducerState> = []
+    producers.push(prod)
+    producers.push(prod_default)
+    let parts: Vec<DescribeProducersPartitionResponse> = []
+    parts.push(DescribeProducersPartitionResponse {
+        partition_index: 0
+        error_code: 0
+        error_message: .None
+        active_producers: producers
+    })
+    parts.push(DescribeProducersPartitionResponse {
+        partition_index: 2
+        error_code: 86
+        error_message: .Some("bad producer state")
+        active_producers: []
+    })
+    let resp_topics: Vec<DescribeProducersTopicResponse> = []
+    resp_topics.push(DescribeProducersTopicResponse { name: "orders", partitions: parts })
+    resp_topics.push(DescribeProducersTopicResponse { name: "empty", partitions: [] })
+    let resp = DescribeProducersResponse { throttle_time_ms: 4, topics: resp_topics }
+    assert ops_producers_resp_roundtrip(resp, 0)?
+    assert ops_producers_resp_roundtrip(DescribeProducersResponse { throttle_time_ms: 0, topics: [] }, 0)?
+}
+
+test "describe producers exact wire bytes" {
+    let req_parts: Vec<i32> = []
+    req_parts.push(0)
+    req_parts.push(2)
+    let topics: Vec<DescribeProducersTopicRequest> = []
+    topics.push(DescribeProducersTopicRequest { name: "t", partition_indexes: req_parts })
+    let req = DescribeProducersRequest { topics }
+    let w = WireWriter.new()
+    req.encode(mut w, 0)
+    let b: Vec<u8> = w.into_vec()
+    let e: Vec<u8> = b"\x02\x02\x74\x03\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00"
+    assert b == e
+
+    let prod: ProducerState = ProducerState {
+        producer_id: 42
+        producer_epoch: 5
+        last_sequence: 10
+        last_timestamp: 1000
+        coordinator_epoch: 3
+        current_txn_start_offset: -1
+    }
+    let producers: Vec<ProducerState> = []
+    producers.push(prod)
+    let parts: Vec<DescribeProducersPartitionResponse> = []
+    parts.push(DescribeProducersPartitionResponse {
+        partition_index: 0
+        error_code: 0
+        error_message: .None
+        active_producers: producers
+    })
+    let resp_topics: Vec<DescribeProducersTopicResponse> = []
+    resp_topics.push(DescribeProducersTopicResponse { name: "t", partitions: parts })
+    let resp = DescribeProducersResponse { throttle_time_ms: 0, topics: resp_topics }
+    let wr = WireWriter.new()
+    resp.encode(mut wr, 0)
+    let br: Vec<u8> = wr.into_vec()
+    let er: Vec<u8> = b"\x00\x00\x00\x00\x02\x02\x74\x02\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x2a\x00\x00\x00\x05\x00\x00\x00\x0a\x00\x00\x00\x00\x00\x00\x03\xe8\x00\x00\x00\x03\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00\x00\x00"
+    assert br == er
+
+    let req_empty = DescribeProducersRequest { topics: [] }
+    let wt = WireWriter.new()
+    req_empty.encode(mut wt, 0)
+    let bt: Vec<u8> = wt.into_vec()
+    let et: Vec<u8> = b"\x01\x00"
+    assert bt == et
+}
+
+test "describe topic partitions v0 roundtrip" {
+    let topics: Vec<DescribeTopicPartitionsTopicRequest> = []
+    topics.push(DescribeTopicPartitionsTopicRequest { name: "orders" })
+    topics.push(DescribeTopicPartitionsTopicRequest { name: "events" })
+    let req_default = DescribeTopicPartitionsRequest { topics: topics.clone() }
+    assert req_default.response_partition_limit == 2000
+    assert req_default.cursor.is_none()
+    let req_cursor = DescribeTopicPartitionsRequest {
+        topics
+        response_partition_limit: 100
+        cursor: .Some(TopicPartitionCursor { topic_name: "orders", partition_index: 3 })
+    }
+    let req_empty = DescribeTopicPartitionsRequest { topics: [], cursor: .None }
+    let req_empty_cursor = DescribeTopicPartitionsRequest {
+        topics: []
+        response_partition_limit: 1
+        cursor: .Some(TopicPartitionCursor { topic_name: "", partition_index: 0 })
+    }
+    assert ops_dtp_req_roundtrip(req_default, 0)?
+    assert ops_dtp_req_roundtrip(req_cursor, 0)?
+    assert ops_dtp_req_roundtrip(req_empty, 0)?
+    assert ops_dtp_req_roundtrip(req_empty_cursor, 0)?
+
+    let topic_id: Uuid = Uuid.from_bytes(b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f")
+    let replicas: Vec<i32> = []
+    replicas.push(1)
+    replicas.push(2)
+    let isr: Vec<i32> = []
+    isr.push(1)
+    isr.push(2)
+    let eligible: Vec<i32> = []
+    eligible.push(1)
+    let offline: Vec<i32> = []
+    offline.push(2)
+    let partitions: Vec<DescribeTopicPartitionsPartitionResponse> = []
+    partitions.push(DescribeTopicPartitionsPartitionResponse {
+        error_code: 0
+        partition_index: 0
+        leader_id: 1
+        leader_epoch: 5
+        replica_nodes: replicas.clone()
+        isr_nodes: isr
+        eligible_leader_replicas: .Some(eligible)
+        last_known_elr: .None
+        offline_replicas: []
+    })
+    partitions.push(DescribeTopicPartitionsPartitionResponse {
+        error_code: 86
+        partition_index: 1
+        leader_id: -1
+        leader_epoch: -1
+        replica_nodes: []
+        isr_nodes: []
+        eligible_leader_replicas: .None
+        last_known_elr: .Some([])
+        offline_replicas: offline
+    })
+    let resp_topics: Vec<DescribeTopicPartitionsTopicResponse> = []
+    resp_topics.push(DescribeTopicPartitionsTopicResponse {
+        error_code: 0
+        name: .Some("orders")
+        topic_id
+        is_internal: false
+        partitions
+        topic_authorized_operations: 2147483647
+    })
+    resp_topics.push(DescribeTopicPartitionsTopicResponse {
+        error_code: 3
+        name: .None
+        topic_id: Uuid.zero()
+        is_internal: true
+        partitions: []
+    })
+    assert resp_topics[1].topic_authorized_operations == -2147483648
+    let resp_default = DescribeTopicPartitionsResponse { throttle_time_ms: 11, topics: resp_topics.clone() }
+    assert resp_default.next_cursor.is_none()
+    let resp_cursor = DescribeTopicPartitionsResponse {
+        throttle_time_ms: 12
+        topics: resp_topics
+        next_cursor: .Some(TopicPartitionCursor { topic_name: "orders", partition_index: 9 })
+    }
+    assert ops_dtp_resp_roundtrip(resp_default, 0)?
+    assert ops_dtp_resp_roundtrip(resp_cursor, 0)?
+    assert ops_dtp_resp_roundtrip(DescribeTopicPartitionsResponse { throttle_time_ms: 0, topics: [] }, 0)?
+}
+
+test "describe topic partitions exact wire bytes" {
+    let topics: Vec<DescribeTopicPartitionsTopicRequest> = []
+    topics.push(DescribeTopicPartitionsTopicRequest { name: "t" })
+    let req_null = DescribeTopicPartitionsRequest { topics: topics.clone(), cursor: .None }
+    let w0 = WireWriter.new()
+    req_null.encode(mut w0, 0)
+    let b0: Vec<u8> = w0.into_vec()
+    let e0: Vec<u8> = b"\x02\x02\x74\x00\x00\x00\x07\xd0\xff\x00"
+    assert b0 == e0
+
+    let req_some = DescribeTopicPartitionsRequest {
+        topics
+        cursor: .Some(TopicPartitionCursor { topic_name: "t", partition_index: 3 })
+    }
+    let w1 = WireWriter.new()
+    req_some.encode(mut w1, 0)
+    let b1: Vec<u8> = w1.into_vec()
+    let e1: Vec<u8> = b"\x02\x02\x74\x00\x00\x00\x07\xd0\x01\x02\x74\x00\x00\x00\x03\x00\x00"
+    assert b1 == e1
+
+    let resp_topics: Vec<DescribeTopicPartitionsTopicResponse> = []
+    resp_topics.push(DescribeTopicPartitionsTopicResponse {
+        error_code: 0
+        name: .Some("t")
+        topic_id: Uuid.zero()
+        is_internal: false
+        partitions: []
+    })
+    let resp = DescribeTopicPartitionsResponse { throttle_time_ms: 0, topics: resp_topics }
+    let wr0 = WireWriter.new()
+    resp.encode(mut wr0, 0)
+    let br0: Vec<u8> = wr0.into_vec()
+    let er0: Vec<u8> = b"\x00\x00\x00\x00\x02\x00\x00\x02\x74\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x80\x00\x00\x00\x00\xff\x00"
+    assert br0 == er0
+
+    let one: Vec<i32> = []
+    one.push(1)
+    let partitions: Vec<DescribeTopicPartitionsPartitionResponse> = []
+    partitions.push(DescribeTopicPartitionsPartitionResponse {
+        error_code: 0
+        partition_index: 0
+        leader_id: 1
+        leader_epoch: -1
+        replica_nodes: one.clone()
+        isr_nodes: one
+        eligible_leader_replicas: .None
+        last_known_elr: .Some([])
+        offline_replicas: []
+    })
+    let resp_topics2: Vec<DescribeTopicPartitionsTopicResponse> = []
+    resp_topics2.push(DescribeTopicPartitionsTopicResponse {
+        error_code: 0
+        name: .Some("t")
+        topic_id: Uuid.zero()
+        is_internal: true
+        partitions
+    })
+    let resp2 = DescribeTopicPartitionsResponse {
+        throttle_time_ms: 7
+        topics: resp_topics2
+        next_cursor: .Some(TopicPartitionCursor { topic_name: "t", partition_index: 1 })
+    }
+    let wr1 = WireWriter.new()
+    resp2.encode(mut wr1, 0)
+    let br1: Vec<u8> = wr1.into_vec()
+    let er1: Vec<u8> = b"\x00\x00\x00\x07\x02\x00\x00\x02\x74\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\xff\xff\xff\xff\x02\x00\x00\x00\x01\x02\x00\x00\x00\x01\x00\x01\x01\x00\x80\x00\x00\x00\x00\x01\x02\x74\x00\x00\x00\x01\x00\x00"
+    assert br1 == er1
+}
+
+test "api ops malformed and truncated wire errors" {
+    let empty: Vec<u8> = []
+
+    let r0 = WireReader.new(empty)
+    let tailbird: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeLogDirsRequest.decode(mut r0, 0)? } catch { ProtoError { kind, .. } => { tailbird = kind } }
+    assert tailbird == .Truncated
+
+    let r1 = WireReader.new(empty)
+    let k1: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeLogDirsRequest.decode(mut r1, 2)? } catch { ProtoError { kind, .. } => { k1 = kind } }
+    assert k1 == .Truncated
+
+    let r2 = WireReader.new(empty)
+    let k2: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeLogDirsResponse.decode(mut r2, 0)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .Truncated
+
+    let r3 = WireReader.new(empty)
+    let k3: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeLogDirsResponse.decode(mut r3, 2)? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .Truncated
+
+    let r4 = WireReader.new(empty)
+    let k4: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeClientQuotasRequest.decode(mut r4, 0)? } catch { ProtoError { kind, .. } => { k4 = kind } }
+    assert k4 == .Truncated
+
+    let r5 = WireReader.new(empty)
+    let k5: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeClientQuotasRequest.decode(mut r5, 1)? } catch { ProtoError { kind, .. } => { k5 = kind } }
+    assert k5 == .Truncated
+
+    let r6 = WireReader.new(empty)
+    let k6: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeClientQuotasResponse.decode(mut r6, 0)? } catch { ProtoError { kind, .. } => { k6 = kind } }
+    assert k6 == .Truncated
+
+    let r7 = WireReader.new(empty)
+    let k7: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeClientQuotasResponse.decode(mut r7, 1)? } catch { ProtoError { kind, .. } => { k7 = kind } }
+    assert k7 == .Truncated
+
+    let r8 = WireReader.new(empty)
+    let k8: ProtoErrorKind = .TrailingBytes
+    try { let _ = AlterClientQuotasRequest.decode(mut r8, 0)? } catch { ProtoError { kind, .. } => { k8 = kind } }
+    assert k8 == .Truncated
+
+    let r9 = WireReader.new(empty)
+    let k9: ProtoErrorKind = .TrailingBytes
+    try { let _ = AlterClientQuotasRequest.decode(mut r9, 1)? } catch { ProtoError { kind, .. } => { k9 = kind } }
+    assert k9 == .Truncated
+
+    let r10 = WireReader.new(empty)
+    let k10: ProtoErrorKind = .TrailingBytes
+    try { let _ = AlterClientQuotasResponse.decode(mut r10, 0)? } catch { ProtoError { kind, .. } => { k10 = kind } }
+    assert k10 == .Truncated
+
+    let r11 = WireReader.new(empty)
+    let k11: ProtoErrorKind = .TrailingBytes
+    try { let _ = AlterClientQuotasResponse.decode(mut r11, 1)? } catch { ProtoError { kind, .. } => { k11 = kind } }
+    assert k11 == .Truncated
+
+    let r12 = WireReader.new(empty)
+    let k12: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeProducersRequest.decode(mut r12, 0)? } catch { ProtoError { kind, .. } => { k12 = kind } }
+    assert k12 == .Truncated
+
+    let r13 = WireReader.new(empty)
+    let k13: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeProducersResponse.decode(mut r13, 0)? } catch { ProtoError { kind, .. } => { k13 = kind } }
+    assert k13 == .Truncated
+
+    let r14 = WireReader.new(empty)
+    let k14: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeTopicPartitionsRequest.decode(mut r14, 0)? } catch { ProtoError { kind, .. } => { k14 = kind } }
+    assert k14 == .Truncated
+
+    let r15 = WireReader.new(empty)
+    let k15: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeTopicPartitionsResponse.decode(mut r15, 0)? } catch { ProtoError { kind, .. } => { k15 = kind } }
+    assert k15 == .Truncated
+
+    let bad_i32_len: Vec<u8> = b"\xff\xff\xff\xfe"
+    let bad_compact_len: Vec<u8> = b"\xff\xff\xff\xff\x0f"
+
+    let r16 = WireReader.new(bad_i32_len)
+    let k16: ProtoErrorKind = .Truncated
+    try { let _ = DescribeLogDirsRequest.decode(mut r16, 0)? } catch { ProtoError { kind, .. } => { k16 = kind } }
+    assert k16 == .InvalidLength
+
+    let r17 = WireReader.new(bad_compact_len)
+    let k17: ProtoErrorKind = .Truncated
+    try { let _ = DescribeLogDirsRequest.decode(mut r17, 2)? } catch { ProtoError { kind, .. } => { k17 = kind } }
+    assert k17 == .InvalidLength
+
+    let bad_lr_resp0: Vec<u8> = b"\x00\x00\x00\x00\xff\xff\xff\xfe"
+    let r18 = WireReader.new(bad_lr_resp0)
+    let k18: ProtoErrorKind = .Truncated
+    try { let _ = DescribeLogDirsResponse.decode(mut r18, 0)? } catch { ProtoError { kind, .. } => { k18 = kind } }
+    assert k18 == .InvalidLength
+
+    let bad_lr_resp2: Vec<u8> = b"\x00\x00\x00\x00\xff\xff\xff\xff\x0f"
+    let r19 = WireReader.new(bad_lr_resp2)
+    let k19: ProtoErrorKind = .Truncated
+    try { let _ = DescribeLogDirsResponse.decode(mut r19, 2)? } catch { ProtoError { kind, .. } => { k19 = kind } }
+    assert k19 == .InvalidLength
+
+    let r20 = WireReader.new(bad_i32_len)
+    let k20: ProtoErrorKind = .Truncated
+    try { let _ = DescribeClientQuotasRequest.decode(mut r20, 0)? } catch { ProtoError { kind, .. } => { k20 = kind } }
+    assert k20 == .InvalidLength
+
+    let r21 = WireReader.new(bad_compact_len)
+    let k21: ProtoErrorKind = .Truncated
+    try { let _ = DescribeClientQuotasRequest.decode(mut r21, 1)? } catch { ProtoError { kind, .. } => { k21 = kind } }
+    assert k21 == .InvalidLength
+
+    let bad_dq_resp0: Vec<u8> = b"\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xfe"
+    let r22 = WireReader.new(bad_dq_resp0)
+    let k22: ProtoErrorKind = .Truncated
+    try { let _ = DescribeClientQuotasResponse.decode(mut r22, 0)? } catch { ProtoError { kind, .. } => { k22 = kind } }
+    assert k22 == .InvalidLength
+
+    let bad_dq_resp1: Vec<u8> = b"\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\x0f"
+    let r23 = WireReader.new(bad_dq_resp1)
+    let k23: ProtoErrorKind = .Truncated
+    try { let _ = DescribeClientQuotasResponse.decode(mut r23, 1)? } catch { ProtoError { kind, .. } => { k23 = kind } }
+    assert k23 == .InvalidLength
+
+    let r24 = WireReader.new(bad_i32_len)
+    let k24: ProtoErrorKind = .Truncated
+    try { let _ = AlterClientQuotasRequest.decode(mut r24, 0)? } catch { ProtoError { kind, .. } => { k24 = kind } }
+    assert k24 == .InvalidLength
+
+    let r25 = WireReader.new(bad_compact_len)
+    let k25: ProtoErrorKind = .Truncated
+    try { let _ = AlterClientQuotasRequest.decode(mut r25, 1)? } catch { ProtoError { kind, .. } => { k25 = kind } }
+    assert k25 == .InvalidLength
+
+    let bad_aq_resp0: Vec<u8> = b"\x00\x00\x00\x00\xff\xff\xff\xfe"
+    let r26 = WireReader.new(bad_aq_resp0)
+    let k26: ProtoErrorKind = .Truncated
+    try { let _ = AlterClientQuotasResponse.decode(mut r26, 0)? } catch { ProtoError { kind, .. } => { k26 = kind } }
+    assert k26 == .InvalidLength
+
+    let bad_aq_resp1: Vec<u8> = b"\x00\x00\x00\x00\xff\xff\xff\xff\x0f"
+    let r27 = WireReader.new(bad_aq_resp1)
+    let k27: ProtoErrorKind = .Truncated
+    try { let _ = AlterClientQuotasResponse.decode(mut r27, 1)? } catch { ProtoError { kind, .. } => { k27 = kind } }
+    assert k27 == .InvalidLength
+
+    let r28 = WireReader.new(bad_compact_len)
+    let k28: ProtoErrorKind = .Truncated
+    try { let _ = DescribeProducersRequest.decode(mut r28, 0)? } catch { ProtoError { kind, .. } => { k28 = kind } }
+    assert k28 == .InvalidLength
+
+    let bad_dp_resp: Vec<u8> = b"\x00\x00\x00\x00\xff\xff\xff\xff\x0f"
+    let r29 = WireReader.new(bad_dp_resp)
+    let k29: ProtoErrorKind = .Truncated
+    try { let _ = DescribeProducersResponse.decode(mut r29, 0)? } catch { ProtoError { kind, .. } => { k29 = kind } }
+    assert k29 == .InvalidLength
+
+    let r30 = WireReader.new(bad_compact_len)
+    let k30: ProtoErrorKind = .Truncated
+    try { let _ = DescribeTopicPartitionsRequest.decode(mut r30, 0)? } catch { ProtoError { kind, .. } => { k30 = kind } }
+    assert k30 == .InvalidLength
+
+    let bad_dtp_resp: Vec<u8> = b"\x00\x00\x00\x00\xff\xff\xff\xff\x0f"
+    let r31 = WireReader.new(bad_dtp_resp)
+    let k31: ProtoErrorKind = .Truncated
+    try { let _ = DescribeTopicPartitionsResponse.decode(mut r31, 0)? } catch { ProtoError { kind, .. } => { k31 = kind } }
+    assert k31 == .InvalidLength
+
+    let bad_dq_bool0: Vec<u8> = b"\x00\x00\x00\x00\x02"
+    let r32 = WireReader.new(bad_dq_bool0)
+    let k32: ProtoErrorKind = .Truncated
+    try { let _ = DescribeClientQuotasRequest.decode(mut r32, 0)? } catch { ProtoError { kind, .. } => { k32 = kind } }
+    assert k32 == .InvalidBool
+
+    let bad_dq_bool1: Vec<u8> = b"\x01\x02"
+    let r33 = WireReader.new(bad_dq_bool1)
+    let k33: ProtoErrorKind = .Truncated
+    try { let _ = DescribeClientQuotasRequest.decode(mut r33, 1)? } catch { ProtoError { kind, .. } => { k33 = kind } }
+    assert k33 == .InvalidBool
+
+    let w_bool = WireWriter.new()
+    w_bool.write_i32(0)
+    w_bool.write_i32(1)
+    w_bool.write_i16(0)
+    w_bool.write_string("/l")
+    w_bool.write_i32(1)
+    w_bool.write_string("t")
+    w_bool.write_i32(1)
+    w_bool.write_i32(0)
+    w_bool.write_i64(0)
+    w_bool.write_i64(0)
+    w_bool.write_u8(2)
+    let bad_lr_bool: Vec<u8> = w_bool.into_vec()
+    let r34 = WireReader.new(bad_lr_bool)
+    let k34: ProtoErrorKind = .Truncated
+    try { let _ = DescribeLogDirsResponse.decode(mut r34, 0)? } catch { ProtoError { kind, .. } => { k34 = kind } }
+    assert k34 == .InvalidBool
+
+    let bad_lr_tags: Vec<u8> = b"\x00\x02\x01\x00\x01\x00"
+    let r35 = WireReader.new(bad_lr_tags)
+    let k35: ProtoErrorKind = .Truncated
+    try { let _ = DescribeLogDirsRequest.decode(mut r35, 2)? } catch { ProtoError { kind, .. } => { k35 = kind } }
+    assert k35 == .InvalidTaggedFields
+
+    let bad_dp_tags: Vec<u8> = b"\x01\x02\x01\x00\x01\x00"
+    let r36 = WireReader.new(bad_dp_tags)
+    let k36: ProtoErrorKind = .Truncated
+    try { let _ = DescribeProducersRequest.decode(mut r36, 0)? } catch { ProtoError { kind, .. } => { k36 = kind } }
+    assert k36 == .InvalidTaggedFields
+
+    let bad_dtp_tags: Vec<u8> = b"\x01\x00\x00\x00\x00\x01\x02\x74\x00\x00\x00\x00\x02\x01\x00\x01\x00"
+    let r37 = WireReader.new(bad_dtp_tags)
+    let k37: ProtoErrorKind = .Truncated
+    try { let _ = DescribeTopicPartitionsRequest.decode(mut r37, 0)? } catch { ProtoError { kind, .. } => { k37 = kind } }
+    assert k37 == .InvalidTaggedFields
+
+    let trunc_cursor1: Vec<u8> = b"\x01\x00\x00\x00\x00\x01"
+    let r38 = WireReader.new(trunc_cursor1)
+    let k38: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeTopicPartitionsRequest.decode(mut r38, 0)? } catch { ProtoError { kind, .. } => { k38 = kind } }
+    assert k38 == .Truncated
+
+    let trunc_cursor2: Vec<u8> = b"\x01\x00\x00\x00\x00\x01\x02\x74"
+    let r39 = WireReader.new(trunc_cursor2)
+    let k39: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeTopicPartitionsRequest.decode(mut r39, 0)? } catch { ProtoError { kind, .. } => { k39 = kind } }
+    assert k39 == .Truncated
+
+    let trunc_dtp_resp: Vec<u8> = b"\x00\x00\x00\x00\x01"
+    let r40 = WireReader.new(trunc_dtp_resp)
+    let k40: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeTopicPartitionsResponse.decode(mut r40, 0)? } catch { ProtoError { kind, .. } => { k40 = kind } }
+    assert k40 == .Truncated
+
+    let trunc_lr_resp: Vec<u8> = b"\x00\x00\x00\x03\x00\x00\x00\x01\x00\x00\x00\x05\x2f\x6c\x6f"
+    let r41 = WireReader.new(trunc_lr_resp)
+    let k41: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeLogDirsResponse.decode(mut r41, 0)? } catch { ProtoError { kind, .. } => { k41 = kind } }
+    assert k41 == .Truncated
+}
+
+test "api ops nested array bombs fail with invalid length" {
+    let nested_lr0: Vec<u8> = b"\x00\x00\x00\x01\x00\x01\x74\xff\xff\xff\xfe"
+    let r0 = WireReader.new(nested_lr0)
+    let tailbird: ProtoErrorKind = .Truncated
+    try { let _ = DescribeLogDirsRequest.decode(mut r0, 0)? } catch { ProtoError { kind, .. } => { tailbird = kind } }
+    assert tailbird == .InvalidLength
+
+    let nested_lr2: Vec<u8> = b"\x02\x02\x74\xff\xff\xff\xff\x0f"
+    let r1 = WireReader.new(nested_lr2)
+    let k1: ProtoErrorKind = .Truncated
+    try { let _ = DescribeLogDirsRequest.decode(mut r1, 2)? } catch { ProtoError { kind, .. } => { k1 = kind } }
+    assert k1 == .InvalidLength
+
+    let nested_lr_resp: Vec<u8> = b"\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x02\x2f\x6c\xff\xff\xff\xfe"
+    let r2 = WireReader.new(nested_lr_resp)
+    let k2: ProtoErrorKind = .Truncated
+    try { let _ = DescribeLogDirsResponse.decode(mut r2, 0)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .InvalidLength
+
+    let nested_dq_resp: Vec<u8> = b"\x00\x00\x00\x00\x00\x00\x00\x02\xff\xff\xff\xff\x0f"
+    let r3 = WireReader.new(nested_dq_resp)
+    let k3: ProtoErrorKind = .Truncated
+    try { let _ = DescribeClientQuotasResponse.decode(mut r3, 1)? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .InvalidLength
+
+    let nested_aq_req0: Vec<u8> = b"\x00\x00\x00\x01\x00\x00\x00\x01\x00\x04\x75\x73\x65\x72\xff\xff\xff\xff\xff\xfe"
+    let r4 = WireReader.new(nested_aq_req0)
+    let k4: ProtoErrorKind = .Truncated
+    try { let _ = AlterClientQuotasRequest.decode(mut r4, 0)? } catch { ProtoError { kind, .. } => { k4 = kind } }
+    assert k4 == .InvalidLength
+
+    let nested_aq_req1: Vec<u8> = b"\x02\x02\x05\x75\x73\x65\x72\x00\x00\xff\xff\xff\xff\x0f"
+    let r5 = WireReader.new(nested_aq_req1)
+    let k5: ProtoErrorKind = .Truncated
+    try { let _ = AlterClientQuotasRequest.decode(mut r5, 1)? } catch { ProtoError { kind, .. } => { k5 = kind } }
+    assert k5 == .InvalidLength
+
+    let w_dp = WireWriter.new()
+    w_dp.write_i32(0)
+    w_dp.write_uvarint32(2)
+    w_dp.write_compact_string("t")
+    w_dp.write_uvarint32(2)
+    w_dp.write_i32(0)
+    w_dp.write_i16(0)
+    w_dp.write_u8(0)
+    w_dp.write_uvarint32(4294967295)
+    let p: u32 = 0
+    while p < 15 {
+        w_dp.write_u8(0)
+        p += 1
+    }
+    let nested_dp_resp: Vec<u8> = w_dp.into_vec()
+    let r6 = WireReader.new(nested_dp_resp)
+    let k6: ProtoErrorKind = .Truncated
+    try { let _ = DescribeProducersResponse.decode(mut r6, 0)? } catch { ProtoError { kind, .. } => { k6 = kind } }
+    assert k6 == .InvalidLength
+
+    let w_dtp = WireWriter.new()
+    w_dtp.write_i32(0)
+    w_dtp.write_uvarint32(2)
+    w_dtp.write_i16(0)
+    w_dtp.write_compact_nullable_string(.Some("t"))
+    w_dtp.write_uuid(Uuid.zero())
+    w_dtp.write_bool(false)
+    w_dtp.write_uvarint32(2)
+    w_dtp.write_i16(0)
+    w_dtp.write_i32(0)
+    w_dtp.write_i32(1)
+    w_dtp.write_i32(-1)
+    w_dtp.write_uvarint32(4294967295)
+    let q: u32 = 0
+    while q < 15 {
+        w_dtp.write_u8(0)
+        q += 1
+    }
+    let nested_dtp_resp: Vec<u8> = w_dtp.into_vec()
+    let r7 = WireReader.new(nested_dtp_resp)
+    let k7: ProtoErrorKind = .Truncated
+    try { let _ = DescribeTopicPartitionsResponse.decode(mut r7, 0)? } catch { ProtoError { kind, .. } => { k7 = kind } }
+    assert k7 == .InvalidLength
+}
+
+test "api ops array length bombs fail without allocation" {
+    let w0 = WireWriter.new()
+    w0.write_i32(2147483647)
+    let p0: u32 = 0
+    while p0 < 16 {
+        w0.write_u8(0)
+        p0 += 1
+    }
+    let i32_bomb: Vec<u8> = w0.into_vec()
+
+    let w1 = WireWriter.new()
+    w1.write_uvarint32(4294967295)
+    let p1: u32 = 0
+    while p1 < 15 {
+        w1.write_u8(0)
+        p1 += 1
+    }
+    let compact_bomb: Vec<u8> = w1.into_vec()
+
+    assert ops_bomb_log_dirs_req_v0(i32_bomb.clone()) == .InvalidLength
+    assert ops_bomb_log_dirs_req_v2(compact_bomb.clone()) == .InvalidLength
+
+    let w_lr0 = WireWriter.new()
+    w_lr0.write_i32(0)
+    for b in i32_bomb.clone() {
+        w_lr0.write_u8(b)
+    }
+    let lr0: Vec<u8> = w_lr0.into_vec()
+    assert ops_bomb_log_dirs_resp_v0(lr0) == .InvalidLength
+
+    let w_lr2 = WireWriter.new()
+    w_lr2.write_i32(0)
+    for b in compact_bomb.clone() {
+        w_lr2.write_u8(b)
+    }
+    let lr2: Vec<u8> = w_lr2.into_vec()
+    assert ops_bomb_log_dirs_resp_v2(lr2) == .InvalidLength
+
+    assert ops_bomb_desc_quotas_req_v0(i32_bomb.clone()) == .InvalidLength
+    assert ops_bomb_desc_quotas_req_v1(compact_bomb.clone()) == .InvalidLength
+
+    let w_dq0 = WireWriter.new()
+    w_dq0.write_i32(0)
+    w_dq0.write_i16(0)
+    w_dq0.write_nullable_string(.None)
+    for b in i32_bomb.clone() {
+        w_dq0.write_u8(b)
+    }
+    let dq0: Vec<u8> = w_dq0.into_vec()
+    assert ops_bomb_desc_quotas_resp_v0(dq0) == .InvalidLength
+
+    let w_dq1 = WireWriter.new()
+    w_dq1.write_i32(0)
+    w_dq1.write_i16(0)
+    w_dq1.write_u8(0)
+    for b in compact_bomb.clone() {
+        w_dq1.write_u8(b)
+    }
+    let dq1: Vec<u8> = w_dq1.into_vec()
+    assert ops_bomb_desc_quotas_resp_v1(dq1) == .InvalidLength
+
+    assert ops_bomb_alter_quotas_req_v0(i32_bomb.clone()) == .InvalidLength
+    assert ops_bomb_alter_quotas_req_v1(compact_bomb.clone()) == .InvalidLength
+
+    let w_aq0 = WireWriter.new()
+    w_aq0.write_i32(0)
+    for b in i32_bomb.clone() {
+        w_aq0.write_u8(b)
+    }
+    let aq0: Vec<u8> = w_aq0.into_vec()
+    assert ops_bomb_alter_quotas_resp_v0(aq0) == .InvalidLength
+
+    let w_aq1 = WireWriter.new()
+    w_aq1.write_i32(0)
+    for b in compact_bomb.clone() {
+        w_aq1.write_u8(b)
+    }
+    let aq1: Vec<u8> = w_aq1.into_vec()
+    assert ops_bomb_alter_quotas_resp_v1(aq1) == .InvalidLength
+
+    assert ops_bomb_producers_req_v0(compact_bomb.clone()) == .InvalidLength
+
+    let w_dp = WireWriter.new()
+    w_dp.write_i32(0)
+    for b in compact_bomb.clone() {
+        w_dp.write_u8(b)
+    }
+    let dp: Vec<u8> = w_dp.into_vec()
+    assert ops_bomb_producers_resp_v0(dp) == .InvalidLength
+
+    assert ops_bomb_dtp_req_v0(compact_bomb.clone()) == .InvalidLength
+
+    let w_dtp = WireWriter.new()
+    w_dtp.write_i32(0)
+    for b in compact_bomb.clone() {
+        w_dtp.write_u8(b)
+    }
+    let dtp: Vec<u8> = w_dtp.into_vec()
+    assert ops_bomb_dtp_resp_v0(dtp) == .InvalidLength
+}

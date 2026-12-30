@@ -1,0 +1,64 @@
+namespace tailbird_features
+
+@derive(Eq, Show)
+pub struct HttpRequest {
+    pub method: str
+    pub path: str
+    pub body: str
+}
+
+@derive(Eq, Show)
+pub struct HttpReply {
+    pub status: u16
+    pub content_type: str
+    pub body: str
+}
+
+pub fn HttpRequest.new(method: str, path: str, body: str) -> HttpRequest {
+    HttpRequest { method: method.clone(), path: path.clone(), body: body.clone() }
+}
+
+pub fn HttpReply.new(status: u16, content_type: str, body: str) -> HttpReply {
+    HttpReply { status: status, content_type: content_type.clone(), body: body.clone() }
+}
+
+pub fn HttpReply.json(status: u16, body: str) -> HttpReply {
+    HttpReply.new(status, "application/json", body)
+}
+
+pub fn HttpReply.text(status: u16, content_type: str, body: str) -> HttpReply {
+    HttpReply.new(status, content_type, body)
+}
+
+pub fn json_error_reply(status: u16, code: i32, message: str) -> HttpReply {
+    let b = std.bytes.Bytes.with_capacity(64 + message.len() * 6)
+    b.push_str("{\"error_code\":")
+    b.push_i64(code.to_i64())
+    b.push_str(",\"message\":")
+    push_json_quoted(mut b, message)
+    b.push_byte(125)
+    HttpReply.json(status, b.into_str() ?? "")
+}
+
+pub fn not_found_reply(message: str) -> HttpReply {
+    json_error_reply(404u16, 404, message)
+}
+
+priv fn method_not_allowed_reply() -> HttpReply {
+    json_error_reply(405u16, 405, "Method not allowed")
+}
+
+test "http reply constructors" {
+    let r = HttpRequest.new("GET", "/health", "")
+    assert r.method == "GET" && r.path == "/health" && r.body.is_empty()
+    let j = HttpReply.json(200u16, "{\"ok\":true}")
+    assert j.status == 200 && j.content_type == "application/json"
+    let e = json_error_reply(409u16, 409, "incompatible")
+    assert e.status == 409 && e.content_type == "application/json"
+    assert e.body.contains("\"error_code\":409")
+    assert e.body.contains("incompatible")
+    let escaped = json_error_reply(400u16, 400, "bad \"x\"\nnext")
+    assert escaped.body.contains("bad \\\"x\\\"\\nnext")
+    assert not_found_reply("gone").status == 404
+    assert HttpReply.text(200u16, "text/plain", "hi").content_type == "text/plain"
+}

@@ -1,0 +1,1159 @@
+namespace tailbird_proto
+
+@derive(Eq, Show)
+pub struct OffsetCommitRequestPartition {
+    pub partition_index: i32
+    pub committed_offset: i64
+    pub committed_leader_epoch: i32 = -1
+    pub commit_timestamp: i64 = -1
+    pub committed_metadata: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct OffsetCommitRequestTopic {
+    pub name: str
+    pub partitions: Vec<OffsetCommitRequestPartition>
+}
+
+@derive(Eq, Show)
+pub struct OffsetCommitRequest {
+    pub group_id: str
+    pub generation_id_or_member_epoch: i32 = -1
+    pub member_id: str = ""
+    pub group_instance_id: Option<str> = .None
+    pub retention_time_ms: i64 = -1
+    pub topics: Vec<OffsetCommitRequestTopic>
+}
+
+pub fn OffsetCommitRequest.decode(mut r: WireReader, version: i16) -> OffsetCommitRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_OFFSET_COMMIT, version)
+    let group_id: str = codec_read_str(mut r, flex)?
+    let generation_id_or_member_epoch: i32 = if version >= 1 { r.read_i32()? } else { -1 }
+    let member_id: str = if version >= 1 { codec_read_str(mut r, flex)? } else { "" }
+    let group_instance_id: Option<str> = if version >= 7 { codec_read_nullable_str(mut r, flex)? } else { .None }
+    let retention_time_ms: i64 = if version >= 2 && version <= 4 { r.read_i64()? } else { -1 }
+    let tn: u32 = codec_read_array_len(mut r, flex)?
+    let topics: Vec<OffsetCommitRequestTopic> = Vec.with_capacity(codec_vec_cap(tn))
+    let ti: u32 = 0
+    while ti < tn {
+        let name: str = codec_read_str(mut r, flex)?
+        let pn: u32 = codec_read_array_len(mut r, flex)?
+        let partitions: Vec<OffsetCommitRequestPartition> = Vec.with_capacity(codec_vec_cap(pn))
+        let pi: u32 = 0
+        while pi < pn {
+            let partition_index: i32 = r.read_i32()?
+            let committed_offset: i64 = r.read_i64()?
+            let committed_leader_epoch: i32 = if version >= 6 { r.read_i32()? } else { -1 }
+            let commit_timestamp: i64 = if version == 1 { r.read_i64()? } else { -1 }
+            let committed_metadata: Option<str> = codec_read_nullable_str(mut r, flex)?
+            codec_skip_tags(mut r, flex)?
+            partitions.push(OffsetCommitRequestPartition { partition_index, committed_offset, committed_leader_epoch, commit_timestamp, committed_metadata })
+            pi += 1
+        }
+        codec_skip_tags(mut r, flex)?
+        topics.push(OffsetCommitRequestTopic { name, partitions })
+        ti += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    OffsetCommitRequest { group_id, generation_id_or_member_epoch, member_id, group_instance_id, retention_time_ms, topics }
+}
+
+pub fn OffsetCommitRequest.encode(req: OffsetCommitRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_OFFSET_COMMIT, version)
+    codec_write_str(mut w, req.group_id, flex)
+    if version >= 1 {
+        w.write_i32(req.generation_id_or_member_epoch)
+        codec_write_str(mut w, req.member_id, flex)
+    }
+    if version >= 7 { codec_write_nullable_str(mut w, req.group_instance_id, flex) }
+    if version >= 2 && version <= 4 { w.write_i64(req.retention_time_ms) }
+    codec_write_array_len(mut w, req.topics.len(), flex)
+    for t in req.topics {
+        codec_write_str(mut w, t.name, flex)
+        codec_write_array_len(mut w, t.partitions.len(), flex)
+        for p in t.partitions {
+            w.write_i32(p.partition_index)
+            w.write_i64(p.committed_offset)
+            if version >= 6 { w.write_i32(p.committed_leader_epoch) }
+            if version == 1 { w.write_i64(p.commit_timestamp) }
+            codec_write_nullable_str(mut w, p.committed_metadata, flex)
+            codec_write_tags(mut w, flex)
+        }
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Copy, Eq, Show)
+pub struct OffsetCommitResponsePartition {
+    pub partition_index: i32
+    pub error_code: i16
+}
+
+@derive(Eq, Show)
+pub struct OffsetCommitResponseTopic {
+    pub name: str
+    pub partitions: Vec<OffsetCommitResponsePartition>
+}
+
+@derive(Eq, Show)
+pub struct OffsetCommitResponse {
+    pub throttle_time_ms: i32 = 0
+    pub topics: Vec<OffsetCommitResponseTopic>
+}
+
+pub fn OffsetCommitResponse.decode(mut r: WireReader, version: i16) -> OffsetCommitResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_OFFSET_COMMIT, version)
+    let throttle_time_ms: i32 = if version >= 3 { r.read_i32()? } else { 0 }
+    let tn: u32 = codec_read_array_len(mut r, flex)?
+    let topics: Vec<OffsetCommitResponseTopic> = Vec.with_capacity(codec_vec_cap(tn))
+    let ti: u32 = 0
+    while ti < tn {
+        let name: str = codec_read_str(mut r, flex)?
+        let pn: u32 = codec_read_array_len(mut r, flex)?
+        let partitions: Vec<OffsetCommitResponsePartition> = Vec.with_capacity(codec_vec_cap(pn))
+        let pi: u32 = 0
+        while pi < pn {
+            let partition_index: i32 = r.read_i32()?
+            let error_code: i16 = r.read_i16()?
+            codec_skip_tags(mut r, flex)?
+            partitions.push(OffsetCommitResponsePartition { partition_index, error_code })
+            pi += 1
+        }
+        codec_skip_tags(mut r, flex)?
+        topics.push(OffsetCommitResponseTopic { name, partitions })
+        ti += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    OffsetCommitResponse { throttle_time_ms, topics }
+}
+
+pub fn OffsetCommitResponse.encode(resp: OffsetCommitResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_OFFSET_COMMIT, version)
+    if version >= 3 { w.write_i32(resp.throttle_time_ms) }
+    codec_write_array_len(mut w, resp.topics.len(), flex)
+    for t in resp.topics {
+        codec_write_str(mut w, t.name, flex)
+        codec_write_array_len(mut w, t.partitions.len(), flex)
+        for p in t.partitions {
+            w.write_i32(p.partition_index)
+            w.write_i16(p.error_code)
+            codec_write_tags(mut w, flex)
+        }
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct OffsetFetchRequestTopic {
+    pub name: str
+    pub partition_indexes: Vec<i32>
+}
+
+@derive(Eq, Show)
+pub struct OffsetFetchRequestGroupTopic {
+    pub name: str
+    pub partition_indexes: Vec<i32>
+}
+
+@derive(Eq, Show)
+pub struct OffsetFetchRequestGroup {
+    pub group_id: str
+    pub member_id: Option<str> = .None
+    pub member_epoch: i32 = -1
+    pub topics: Option<Vec<OffsetFetchRequestGroupTopic>> = .None
+}
+
+@derive(Eq, Show)
+pub struct OffsetFetchRequest {
+    pub group_id: str = ""
+    pub topics: Option<Vec<OffsetFetchRequestTopic>> = .None
+    pub groups: Vec<OffsetFetchRequestGroup> = []
+    pub require_stable: bool = false
+}
+
+pub fn OffsetFetchRequest.decode(mut r: WireReader, version: i16) -> OffsetFetchRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_OFFSET_FETCH, version)
+    let group_id: str = if version <= 7 { codec_read_str(mut r, flex)? } else { "" }
+    let topics: Option<Vec<OffsetFetchRequestTopic>> = .None
+    if version <= 7 {
+        let maybe_n: Option<u32> = if version <= 1 {
+            .Some(codec_read_array_len(mut r, flex)?)
+        } else {
+            codec_read_nullable_array_len(mut r, flex)?
+        }
+        if maybe_n is .Some(n) {
+            let ts: Vec<OffsetFetchRequestTopic> = Vec.with_capacity(codec_vec_cap(n))
+            let i: u32 = 0
+            while i < n {
+                let name: str = codec_read_str(mut r, flex)?
+                let pids: Vec<i32> = codec_read_i32_vec(mut r, flex)?
+                codec_skip_tags(mut r, flex)?
+                ts.push(OffsetFetchRequestTopic { name, partition_indexes: pids })
+                i += 1
+            }
+            topics = .Some(ts)
+        }
+    }
+    let groups: Vec<OffsetFetchRequestGroup> = []
+    if version >= 8 {
+        let gn: u32 = codec_read_array_len(mut r, flex)?
+        groups = Vec.with_capacity(codec_vec_cap(gn))
+        let gi: u32 = 0
+        while gi < gn {
+            let gid: str = codec_read_str(mut r, flex)?
+            let mid: Option<str> = if version >= 9 { codec_read_nullable_str(mut r, flex)? } else { .None }
+            let mepoch: i32 = if version >= 9 { r.read_i32()? } else { -1 }
+            let gt: Option<Vec<OffsetFetchRequestGroupTopic>> = .None
+            let maybe_n: Option<u32> = codec_read_nullable_array_len(mut r, flex)?
+            if maybe_n is .Some(n) {
+                let ts: Vec<OffsetFetchRequestGroupTopic> = Vec.with_capacity(codec_vec_cap(n))
+                let i: u32 = 0
+                while i < n {
+                    let name: str = codec_read_str(mut r, flex)?
+                    let pids: Vec<i32> = codec_read_i32_vec(mut r, flex)?
+                    codec_skip_tags(mut r, flex)?
+                    ts.push(OffsetFetchRequestGroupTopic { name, partition_indexes: pids })
+                    i += 1
+                }
+                gt = .Some(ts)
+            }
+            codec_skip_tags(mut r, flex)?
+            groups.push(OffsetFetchRequestGroup { group_id: gid, member_id: mid, member_epoch: mepoch, topics: gt })
+            gi += 1
+        }
+    }
+    let require_stable: bool = if version >= 7 { r.read_bool()? } else { false }
+    codec_skip_tags(mut r, flex)?
+    OffsetFetchRequest { group_id, topics, groups, require_stable }
+}
+
+pub fn OffsetFetchRequest.encode(req: OffsetFetchRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_OFFSET_FETCH, version)
+    if version <= 7 {
+        codec_write_str(mut w, req.group_id, flex)
+        if req.topics is .Some(ts) {
+            codec_write_array_len(mut w, ts.len(), flex)
+            for t in ts {
+                codec_write_str(mut w, t.name, flex)
+                codec_write_i32_vec(mut w, t.partition_indexes, flex)
+                codec_write_tags(mut w, flex)
+            }
+        } else if version <= 1 {
+            codec_write_array_len(mut w, 0, flex)
+        } else {
+            codec_write_null_array(mut w, flex)
+        }
+    }
+    if version >= 8 {
+        codec_write_array_len(mut w, req.groups.len(), flex)
+        for g in req.groups {
+            codec_write_str(mut w, g.group_id, flex)
+            if version >= 9 {
+                codec_write_nullable_str(mut w, g.member_id, flex)
+                w.write_i32(g.member_epoch)
+            }
+            if g.topics is .Some(ts) {
+                codec_write_array_len(mut w, ts.len(), flex)
+                for t in ts {
+                    codec_write_str(mut w, t.name, flex)
+                    codec_write_i32_vec(mut w, t.partition_indexes, flex)
+                    codec_write_tags(mut w, flex)
+                }
+            } else {
+                codec_write_null_array(mut w, flex)
+            }
+            codec_write_tags(mut w, flex)
+        }
+    }
+    if version >= 7 { w.write_bool(req.require_stable) }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct OffsetFetchResponsePartition {
+    pub partition_index: i32
+    pub committed_offset: i64
+    pub committed_leader_epoch: i32 = -1
+    pub metadata: Option<str> = .None
+    pub error_code: i16 = 0
+}
+
+@derive(Eq, Show)
+pub struct OffsetFetchResponseTopic {
+    pub name: str
+    pub partitions: Vec<OffsetFetchResponsePartition>
+}
+
+@derive(Eq, Show)
+pub struct OffsetFetchResponseGroupTopic {
+    pub name: str
+    pub partitions: Vec<OffsetFetchResponsePartition>
+}
+
+@derive(Eq, Show)
+pub struct OffsetFetchResponseGroup {
+    pub group_id: str
+    pub topics: Vec<OffsetFetchResponseGroupTopic>
+    pub error_code: i16 = 0
+}
+
+@derive(Eq, Show)
+pub struct OffsetFetchResponse {
+    pub throttle_time_ms: i32 = 0
+    pub topics: Vec<OffsetFetchResponseTopic> = []
+    pub error_code: i16 = 0
+    pub groups: Vec<OffsetFetchResponseGroup> = []
+}
+
+priv fn decode_offset_fetch_partitions(mut r: WireReader, has_epoch: bool, flex: bool) -> Vec<OffsetFetchResponsePartition> fails { ProtoError } {
+    let pn: u32 = codec_read_array_len(mut r, flex)?
+    let partitions: Vec<OffsetFetchResponsePartition> = Vec.with_capacity(codec_vec_cap(pn))
+    let pi: u32 = 0
+    while pi < pn {
+        let partition_index: i32 = r.read_i32()?
+        let committed_offset: i64 = r.read_i64()?
+        let committed_leader_epoch: i32 = if has_epoch { r.read_i32()? } else { -1 }
+        let metadata: Option<str> = codec_read_nullable_str(mut r, flex)?
+        let error_code: i16 = r.read_i16()?
+        codec_skip_tags(mut r, flex)?
+        partitions.push(OffsetFetchResponsePartition { partition_index, committed_offset, committed_leader_epoch, metadata, error_code })
+        pi += 1
+    }
+    partitions
+}
+
+priv fn encode_offset_fetch_partitions(partitions: Vec<OffsetFetchResponsePartition>, mut w: WireWriter, has_epoch: bool, flex: bool) {
+    codec_write_array_len(mut w, partitions.len(), flex)
+    for p in partitions {
+        w.write_i32(p.partition_index)
+        w.write_i64(p.committed_offset)
+        if has_epoch { w.write_i32(p.committed_leader_epoch) }
+        codec_write_nullable_str(mut w, p.metadata, flex)
+        w.write_i16(p.error_code)
+        codec_write_tags(mut w, flex)
+    }
+}
+
+pub fn OffsetFetchResponse.decode(mut r: WireReader, version: i16) -> OffsetFetchResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_OFFSET_FETCH, version)
+    let throttle_time_ms: i32 = if version >= 3 { r.read_i32()? } else { 0 }
+    let topics: Vec<OffsetFetchResponseTopic> = []
+    if version <= 7 {
+        let tn: u32 = codec_read_array_len(mut r, flex)?
+        let ti: u32 = 0
+        while ti < tn {
+            let name: str = codec_read_str(mut r, flex)?
+            let partitions: Vec<OffsetFetchResponsePartition> = decode_offset_fetch_partitions(mut r, version >= 5, flex)?
+            codec_skip_tags(mut r, flex)?
+            topics.push(OffsetFetchResponseTopic { name, partitions })
+            ti += 1
+        }
+    }
+    let error_code: i16 = if version >= 2 && version <= 7 { r.read_i16()? } else { 0 }
+    let groups: Vec<OffsetFetchResponseGroup> = []
+    if version >= 8 {
+        let gn: u32 = codec_read_array_len(mut r, flex)?
+        groups = Vec.with_capacity(codec_vec_cap(gn))
+        let gi: u32 = 0
+        while gi < gn {
+            let gid: str = codec_read_str(mut r, flex)?
+            let tn: u32 = codec_read_array_len(mut r, flex)?
+            let gtopics: Vec<OffsetFetchResponseGroupTopic> = Vec.with_capacity(codec_vec_cap(tn))
+            let ti: u32 = 0
+            while ti < tn {
+                let name: str = codec_read_str(mut r, flex)?
+                let partitions: Vec<OffsetFetchResponsePartition> = decode_offset_fetch_partitions(mut r, true, flex)?
+                codec_skip_tags(mut r, flex)?
+                gtopics.push(OffsetFetchResponseGroupTopic { name, partitions })
+                ti += 1
+            }
+            let gerr: i16 = r.read_i16()?
+            codec_skip_tags(mut r, flex)?
+            groups.push(OffsetFetchResponseGroup { group_id: gid, topics: gtopics, error_code: gerr })
+            gi += 1
+        }
+    }
+    codec_skip_tags(mut r, flex)?
+    OffsetFetchResponse { throttle_time_ms, topics, error_code, groups }
+}
+
+pub fn OffsetFetchResponse.encode(resp: OffsetFetchResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_OFFSET_FETCH, version)
+    if version >= 3 { w.write_i32(resp.throttle_time_ms) }
+    if version <= 7 {
+        codec_write_array_len(mut w, resp.topics.len(), flex)
+        for t in resp.topics {
+            codec_write_str(mut w, t.name, flex)
+            encode_offset_fetch_partitions(t.partitions, mut w, version >= 5, flex)
+            codec_write_tags(mut w, flex)
+        }
+    }
+    if version >= 2 && version <= 7 { w.write_i16(resp.error_code) }
+    if version >= 8 {
+        codec_write_array_len(mut w, resp.groups.len(), flex)
+        for g in resp.groups {
+            codec_write_str(mut w, g.group_id, flex)
+            codec_write_array_len(mut w, g.topics.len(), flex)
+            for t in g.topics {
+                codec_write_str(mut w, t.name, flex)
+                encode_offset_fetch_partitions(t.partitions, mut w, true, flex)
+                codec_write_tags(mut w, flex)
+            }
+            w.write_i16(g.error_code)
+            codec_write_tags(mut w, flex)
+        }
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct FindCoordinatorRequest {
+    pub key: str = ""
+    pub key_type: i8 = 0
+    pub coordinator_keys: Vec<str> = []
+}
+
+pub fn FindCoordinatorRequest.decode(mut r: WireReader, version: i16) -> FindCoordinatorRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_FIND_COORDINATOR, version)
+    let key: str = if version <= 3 { codec_read_str(mut r, flex)? } else { "" }
+    let key_type: i8 = if version >= 1 { r.read_i8()? } else { 0 }
+    let coordinator_keys: Vec<str> = if version >= 4 { codec_read_str_vec(mut r, flex)? } else { [] }
+    codec_skip_tags(mut r, flex)?
+    FindCoordinatorRequest { key, key_type, coordinator_keys }
+}
+
+pub fn FindCoordinatorRequest.encode(req: FindCoordinatorRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_FIND_COORDINATOR, version)
+    if version <= 3 { codec_write_str(mut w, req.key, flex) }
+    if version >= 1 { w.write_i8(req.key_type) }
+    if version >= 4 { codec_write_str_vec(mut w, req.coordinator_keys, flex) }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct Coordinator {
+    pub key: str
+    pub node_id: i32
+    pub host: str
+    pub port: i32
+    pub error_code: i16
+    pub error_message: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct FindCoordinatorResponse {
+    pub throttle_time_ms: i32 = 0
+    pub error_code: i16 = 0
+    pub error_message: Option<str> = .None
+    pub node_id: i32 = -1
+    pub host: str = ""
+    pub port: i32 = 0
+    pub coordinators: Vec<Coordinator> = []
+}
+
+pub fn FindCoordinatorResponse.decode(mut r: WireReader, version: i16) -> FindCoordinatorResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_FIND_COORDINATOR, version)
+    let throttle_time_ms: i32 = if version >= 1 { r.read_i32()? } else { 0 }
+    let error_code: i16 = 0
+    let error_message: Option<str> = .None
+    let node_id: i32 = -1
+    let host: str = ""
+    let port: i32 = 0
+    let coordinators: Vec<Coordinator> = []
+    if version <= 3 {
+        error_code = r.read_i16()?
+        if version >= 1 { error_message = codec_read_nullable_str(mut r, flex)? }
+        node_id = r.read_i32()?
+        host = codec_read_str(mut r, flex)?
+        port = r.read_i32()?
+    } else {
+        let n: u32 = codec_read_array_len(mut r, flex)?
+        let cs: Vec<Coordinator> = Vec.with_capacity(codec_vec_cap(n))
+        let i: u32 = 0
+        while i < n {
+            let key: str = codec_read_str(mut r, flex)?
+            let nid: i32 = r.read_i32()?
+            let h: str = codec_read_str(mut r, flex)?
+            let p: i32 = r.read_i32()?
+            let ec: i16 = r.read_i16()?
+            let em: Option<str> = codec_read_nullable_str(mut r, flex)?
+            codec_skip_tags(mut r, flex)?
+            cs.push(Coordinator { key, node_id: nid, host: h, port: p, error_code: ec, error_message: em })
+            i += 1
+        }
+        coordinators = cs
+    }
+    codec_skip_tags(mut r, flex)?
+    FindCoordinatorResponse { throttle_time_ms, error_code, error_message, node_id, host, port, coordinators }
+}
+
+pub fn FindCoordinatorResponse.encode(resp: FindCoordinatorResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_FIND_COORDINATOR, version)
+    if version >= 1 { w.write_i32(resp.throttle_time_ms) }
+    if version <= 3 {
+        w.write_i16(resp.error_code)
+        if version >= 1 { codec_write_nullable_str(mut w, resp.error_message, flex) }
+        w.write_i32(resp.node_id)
+        codec_write_str(mut w, resp.host, flex)
+        w.write_i32(resp.port)
+    } else {
+        codec_write_array_len(mut w, resp.coordinators.len(), flex)
+        for c in resp.coordinators {
+            codec_write_str(mut w, c.key, flex)
+            w.write_i32(c.node_id)
+            codec_write_str(mut w, c.host, flex)
+            w.write_i32(c.port)
+            w.write_i16(c.error_code)
+            codec_write_nullable_str(mut w, c.error_message, flex)
+            codec_write_tags(mut w, flex)
+        }
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct JoinGroupRequestProtocol {
+    pub name: str
+    pub metadata: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct JoinGroupRequest {
+    pub group_id: str
+    pub session_timeout_ms: i32
+    pub rebalance_timeout_ms: i32 = -1
+    pub member_id: str = ""
+    pub group_instance_id: Option<str> = .None
+    pub protocol_type: str
+    pub protocols: Vec<JoinGroupRequestProtocol>
+    pub reason: Option<str> = .None
+}
+
+pub fn JoinGroupRequest.decode(mut r: WireReader, version: i16) -> JoinGroupRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_JOIN_GROUP, version)
+    let group_id: str = codec_read_str(mut r, flex)?
+    let session_timeout_ms: i32 = r.read_i32()?
+    let rebalance_timeout_ms: i32 = if version >= 1 { r.read_i32()? } else { -1 }
+    let member_id: str = codec_read_str(mut r, flex)?
+    let group_instance_id: Option<str> = if version >= 5 { codec_read_nullable_str(mut r, flex)? } else { .None }
+    let protocol_type: str = codec_read_str(mut r, flex)?
+    let pn: u32 = codec_read_array_len(mut r, flex)?
+    let protocols: Vec<JoinGroupRequestProtocol> = Vec.with_capacity(codec_vec_cap(pn))
+    let pi: u32 = 0
+    while pi < pn {
+        let name: str = codec_read_str(mut r, flex)?
+        let metadata: Vec<u8> = codec_read_bytes(mut r, flex)?
+        codec_skip_tags(mut r, flex)?
+        protocols.push(JoinGroupRequestProtocol { name, metadata })
+        pi += 1
+    }
+    let reason: Option<str> = if version >= 8 { codec_read_nullable_str(mut r, flex)? } else { .None }
+    codec_skip_tags(mut r, flex)?
+    JoinGroupRequest { group_id, session_timeout_ms, rebalance_timeout_ms, member_id, group_instance_id, protocol_type, protocols, reason }
+}
+
+pub fn JoinGroupRequest.encode(req: JoinGroupRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_JOIN_GROUP, version)
+    codec_write_str(mut w, req.group_id, flex)
+    w.write_i32(req.session_timeout_ms)
+    if version >= 1 { w.write_i32(req.rebalance_timeout_ms) }
+    codec_write_str(mut w, req.member_id, flex)
+    if version >= 5 { codec_write_nullable_str(mut w, req.group_instance_id, flex) }
+    codec_write_str(mut w, req.protocol_type, flex)
+    codec_write_array_len(mut w, req.protocols.len(), flex)
+    for p in req.protocols {
+        codec_write_str(mut w, p.name, flex)
+        codec_write_bytes(mut w, p.metadata, flex)
+        codec_write_tags(mut w, flex)
+    }
+    if version >= 8 { codec_write_nullable_str(mut w, req.reason, flex) }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct JoinGroupResponseMember {
+    pub member_id: str
+    pub group_instance_id: Option<str> = .None
+    pub metadata: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct JoinGroupResponse {
+    pub throttle_time_ms: i32 = 0
+    pub error_code: i16 = 0
+    pub generation_id: i32 = -1
+    pub protocol_type: Option<str> = .None
+    pub protocol_name: Option<str> = .None
+    pub leader: str = ""
+    pub skip_assignment: bool = false
+    pub member_id: str = ""
+    pub members: Vec<JoinGroupResponseMember> = []
+}
+
+pub fn JoinGroupResponse.decode(mut r: WireReader, version: i16) -> JoinGroupResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_JOIN_GROUP, version)
+    let throttle_time_ms: i32 = if version >= 2 { r.read_i32()? } else { 0 }
+    let error_code: i16 = r.read_i16()?
+    let generation_id: i32 = r.read_i32()?
+    let protocol_type: Option<str> = if version >= 7 { codec_read_nullable_str(mut r, flex)? } else { .None }
+    let protocol_name: Option<str> = codec_read_opt_str(mut r, version >= 7, flex)?
+    let leader: str = codec_read_str(mut r, flex)?
+    let skip_assignment: bool = if version >= 9 { r.read_bool()? } else { false }
+    let member_id: str = codec_read_str(mut r, flex)?
+    let mn: u32 = codec_read_array_len(mut r, flex)?
+    let members: Vec<JoinGroupResponseMember> = Vec.with_capacity(codec_vec_cap(mn))
+    let mi: u32 = 0
+    while mi < mn {
+        let mid: str = codec_read_str(mut r, flex)?
+        let gid: Option<str> = if version >= 5 { codec_read_nullable_str(mut r, flex)? } else { .None }
+        let metadata: Vec<u8> = codec_read_bytes(mut r, flex)?
+        codec_skip_tags(mut r, flex)?
+        members.push(JoinGroupResponseMember { member_id: mid, group_instance_id: gid, metadata })
+        mi += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    JoinGroupResponse { throttle_time_ms, error_code, generation_id, protocol_type, protocol_name, leader, skip_assignment, member_id, members }
+}
+
+pub fn JoinGroupResponse.encode(resp: JoinGroupResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_JOIN_GROUP, version)
+    if version >= 2 { w.write_i32(resp.throttle_time_ms) }
+    w.write_i16(resp.error_code)
+    w.write_i32(resp.generation_id)
+    if version >= 7 { codec_write_nullable_str(mut w, resp.protocol_type, flex) }
+    codec_write_opt_str(mut w, resp.protocol_name, version >= 7, flex)
+    codec_write_str(mut w, resp.leader, flex)
+    if version >= 9 { w.write_bool(resp.skip_assignment) }
+    codec_write_str(mut w, resp.member_id, flex)
+    codec_write_array_len(mut w, resp.members.len(), flex)
+    for m in resp.members {
+        codec_write_str(mut w, m.member_id, flex)
+        if version >= 5 { codec_write_nullable_str(mut w, m.group_instance_id, flex) }
+        codec_write_bytes(mut w, m.metadata, flex)
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct HeartbeatRequest {
+    pub group_id: str
+    pub generation_id: i32
+    pub member_id: str
+    pub group_instance_id: Option<str> = .None
+}
+
+pub fn HeartbeatRequest.decode(mut r: WireReader, version: i16) -> HeartbeatRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_HEARTBEAT, version)
+    let group_id: str = codec_read_str(mut r, flex)?
+    let generation_id: i32 = r.read_i32()?
+    let member_id: str = codec_read_str(mut r, flex)?
+    let group_instance_id: Option<str> = if version >= 3 { codec_read_nullable_str(mut r, flex)? } else { .None }
+    codec_skip_tags(mut r, flex)?
+    HeartbeatRequest { group_id, generation_id, member_id, group_instance_id }
+}
+
+pub fn HeartbeatRequest.encode(req: HeartbeatRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_HEARTBEAT, version)
+    codec_write_str(mut w, req.group_id, flex)
+    w.write_i32(req.generation_id)
+    codec_write_str(mut w, req.member_id, flex)
+    if version >= 3 { codec_write_nullable_str(mut w, req.group_instance_id, flex) }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Copy, Eq, Show)
+pub struct HeartbeatResponse {
+    pub throttle_time_ms: i32 = 0
+    pub error_code: i16 = 0
+}
+
+pub fn HeartbeatResponse.decode(mut r: WireReader, version: i16) -> HeartbeatResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_HEARTBEAT, version)
+    let throttle_time_ms: i32 = if version >= 1 { r.read_i32()? } else { 0 }
+    let error_code: i16 = r.read_i16()?
+    codec_skip_tags(mut r, flex)?
+    HeartbeatResponse { throttle_time_ms, error_code }
+}
+
+pub fn HeartbeatResponse.encode(resp: HeartbeatResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_HEARTBEAT, version)
+    if version >= 1 { w.write_i32(resp.throttle_time_ms) }
+    w.write_i16(resp.error_code)
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct LeaveGroupRequestMember {
+    pub member_id: str
+    pub group_instance_id: Option<str> = .None
+    pub reason: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct LeaveGroupRequest {
+    pub group_id: str
+    pub member_id: str = ""
+    pub members: Vec<LeaveGroupRequestMember> = []
+}
+
+pub fn LeaveGroupRequest.decode(mut r: WireReader, version: i16) -> LeaveGroupRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_LEAVE_GROUP, version)
+    let group_id: str = codec_read_str(mut r, flex)?
+    let member_id: str = if version <= 2 { codec_read_str(mut r, flex)? } else { "" }
+    let members: Vec<LeaveGroupRequestMember> = []
+    if version >= 3 {
+        let n: u32 = codec_read_array_len(mut r, flex)?
+        let i: u32 = 0
+        while i < n {
+            let mid: str = codec_read_str(mut r, flex)?
+            let gid: Option<str> = codec_read_nullable_str(mut r, flex)?
+            let reason: Option<str> = if version >= 5 { codec_read_nullable_str(mut r, flex)? } else { .None }
+            codec_skip_tags(mut r, flex)?
+            members.push(LeaveGroupRequestMember { member_id: mid, group_instance_id: gid, reason })
+            i += 1
+        }
+    }
+    codec_skip_tags(mut r, flex)?
+    LeaveGroupRequest { group_id, member_id, members }
+}
+
+pub fn LeaveGroupRequest.encode(req: LeaveGroupRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_LEAVE_GROUP, version)
+    codec_write_str(mut w, req.group_id, flex)
+    if version <= 2 { codec_write_str(mut w, req.member_id, flex) }
+    if version >= 3 {
+        codec_write_array_len(mut w, req.members.len(), flex)
+        for m in req.members {
+            codec_write_str(mut w, m.member_id, flex)
+            codec_write_nullable_str(mut w, m.group_instance_id, flex)
+            if version >= 5 { codec_write_nullable_str(mut w, m.reason, flex) }
+            codec_write_tags(mut w, flex)
+        }
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct LeaveGroupResponseMember {
+    pub member_id: str
+    pub group_instance_id: Option<str> = .None
+    pub error_code: i16 = 0
+}
+
+@derive(Eq, Show)
+pub struct LeaveGroupResponse {
+    pub throttle_time_ms: i32 = 0
+    pub error_code: i16 = 0
+    pub members: Vec<LeaveGroupResponseMember> = []
+}
+
+pub fn LeaveGroupResponse.decode(mut r: WireReader, version: i16) -> LeaveGroupResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_LEAVE_GROUP, version)
+    let throttle_time_ms: i32 = if version >= 1 { r.read_i32()? } else { 0 }
+    let error_code: i16 = r.read_i16()?
+    let members: Vec<LeaveGroupResponseMember> = []
+    if version >= 3 {
+        let n: u32 = codec_read_array_len(mut r, flex)?
+        let i: u32 = 0
+        while i < n {
+            let mid: str = codec_read_str(mut r, flex)?
+            let gid: Option<str> = codec_read_nullable_str(mut r, flex)?
+            let ec: i16 = r.read_i16()?
+            codec_skip_tags(mut r, flex)?
+            members.push(LeaveGroupResponseMember { member_id: mid, group_instance_id: gid, error_code: ec })
+            i += 1
+        }
+    }
+    codec_skip_tags(mut r, flex)?
+    LeaveGroupResponse { throttle_time_ms, error_code, members }
+}
+
+pub fn LeaveGroupResponse.encode(resp: LeaveGroupResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_LEAVE_GROUP, version)
+    if version >= 1 { w.write_i32(resp.throttle_time_ms) }
+    w.write_i16(resp.error_code)
+    if version >= 3 {
+        codec_write_array_len(mut w, resp.members.len(), flex)
+        for m in resp.members {
+            codec_write_str(mut w, m.member_id, flex)
+            codec_write_nullable_str(mut w, m.group_instance_id, flex)
+            w.write_i16(m.error_code)
+            codec_write_tags(mut w, flex)
+        }
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct SyncGroupRequestAssignment {
+    pub member_id: str
+    pub assignment: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct SyncGroupRequest {
+    pub group_id: str
+    pub generation_id: i32
+    pub member_id: str
+    pub group_instance_id: Option<str> = .None
+    pub protocol_type: Option<str> = .None
+    pub protocol_name: Option<str> = .None
+    pub assignments: Vec<SyncGroupRequestAssignment> = []
+}
+
+pub fn SyncGroupRequest.decode(mut r: WireReader, version: i16) -> SyncGroupRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_SYNC_GROUP, version)
+    let group_id: str = codec_read_str(mut r, flex)?
+    let generation_id: i32 = r.read_i32()?
+    let member_id: str = codec_read_str(mut r, flex)?
+    let group_instance_id: Option<str> = if version >= 3 { codec_read_nullable_str(mut r, flex)? } else { .None }
+    let protocol_type: Option<str> = if version >= 5 { codec_read_nullable_str(mut r, flex)? } else { .None }
+    let protocol_name: Option<str> = if version >= 5 { codec_read_nullable_str(mut r, flex)? } else { .None }
+    let n: u32 = codec_read_array_len(mut r, flex)?
+    let assignments: Vec<SyncGroupRequestAssignment> = Vec.with_capacity(codec_vec_cap(n))
+    let i: u32 = 0
+    while i < n {
+        let mid: str = codec_read_str(mut r, flex)?
+        let assignment: Vec<u8> = codec_read_bytes(mut r, flex)?
+        codec_skip_tags(mut r, flex)?
+        assignments.push(SyncGroupRequestAssignment { member_id: mid, assignment })
+        i += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    SyncGroupRequest { group_id, generation_id, member_id, group_instance_id, protocol_type, protocol_name, assignments }
+}
+
+pub fn SyncGroupRequest.encode(req: SyncGroupRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_SYNC_GROUP, version)
+    codec_write_str(mut w, req.group_id, flex)
+    w.write_i32(req.generation_id)
+    codec_write_str(mut w, req.member_id, flex)
+    if version >= 3 { codec_write_nullable_str(mut w, req.group_instance_id, flex) }
+    if version >= 5 {
+        codec_write_nullable_str(mut w, req.protocol_type, flex)
+        codec_write_nullable_str(mut w, req.protocol_name, flex)
+    }
+    codec_write_array_len(mut w, req.assignments.len(), flex)
+    for a in req.assignments {
+        codec_write_str(mut w, a.member_id, flex)
+        codec_write_bytes(mut w, a.assignment, flex)
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct SyncGroupResponse {
+    pub throttle_time_ms: i32 = 0
+    pub error_code: i16 = 0
+    pub protocol_type: Option<str> = .None
+    pub protocol_name: Option<str> = .None
+    pub assignment: Vec<u8> = []
+}
+
+pub fn SyncGroupResponse.decode(mut r: WireReader, version: i16) -> SyncGroupResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_SYNC_GROUP, version)
+    let throttle_time_ms: i32 = if version >= 1 { r.read_i32()? } else { 0 }
+    let error_code: i16 = r.read_i16()?
+    let protocol_type: Option<str> = if version >= 5 { codec_read_nullable_str(mut r, flex)? } else { .None }
+    let protocol_name: Option<str> = if version >= 5 { codec_read_nullable_str(mut r, flex)? } else { .None }
+    let assignment: Vec<u8> = codec_read_bytes(mut r, flex)?
+    codec_skip_tags(mut r, flex)?
+    SyncGroupResponse { throttle_time_ms, error_code, protocol_type, protocol_name, assignment }
+}
+
+pub fn SyncGroupResponse.encode(resp: SyncGroupResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_SYNC_GROUP, version)
+    if version >= 1 { w.write_i32(resp.throttle_time_ms) }
+    w.write_i16(resp.error_code)
+    if version >= 5 {
+        codec_write_nullable_str(mut w, resp.protocol_type, flex)
+        codec_write_nullable_str(mut w, resp.protocol_name, flex)
+    }
+    codec_write_bytes(mut w, resp.assignment, flex)
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct DescribeGroupsRequest {
+    pub groups: Vec<str>
+    pub include_authorized_operations: bool = false
+}
+
+pub fn DescribeGroupsRequest.decode(mut r: WireReader, version: i16) -> DescribeGroupsRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_DESCRIBE_GROUPS, version)
+    let groups: Vec<str> = codec_read_str_vec(mut r, flex)?
+    let include_authorized_operations: bool = if version >= 3 { r.read_bool()? } else { false }
+    codec_skip_tags(mut r, flex)?
+    DescribeGroupsRequest { groups, include_authorized_operations }
+}
+
+pub fn DescribeGroupsRequest.encode(req: DescribeGroupsRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_DESCRIBE_GROUPS, version)
+    codec_write_str_vec(mut w, req.groups, flex)
+    if version >= 3 { w.write_bool(req.include_authorized_operations) }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct DescribedGroupMember {
+    pub member_id: str
+    pub group_instance_id: Option<str> = .None
+    pub client_id: str
+    pub client_host: str
+    pub member_metadata: Vec<u8>
+    pub member_assignment: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct DescribedGroup {
+    pub error_code: i16
+    pub error_message: Option<str> = .None
+    pub group_id: str
+    pub group_state: str
+    pub protocol_type: str
+    pub protocol_data: str
+    pub members: Vec<DescribedGroupMember>
+    pub authorized_operations: i32 = -2147483648
+}
+
+@derive(Eq, Show)
+pub struct DescribeGroupsResponse {
+    pub throttle_time_ms: i32 = 0
+    pub groups: Vec<DescribedGroup> = []
+}
+
+pub fn DescribeGroupsResponse.decode(mut r: WireReader, version: i16) -> DescribeGroupsResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_DESCRIBE_GROUPS, version)
+    let throttle_time_ms: i32 = if version >= 1 { r.read_i32()? } else { 0 }
+    let gn: u32 = codec_read_array_len(mut r, flex)?
+    let groups: Vec<DescribedGroup> = Vec.with_capacity(codec_vec_cap(gn))
+    let gi: u32 = 0
+    while gi < gn {
+        let error_code: i16 = r.read_i16()?
+        let error_message: Option<str> = if version >= 6 { codec_read_nullable_str(mut r, flex)? } else { .None }
+        let group_id: str = codec_read_str(mut r, flex)?
+        let group_state: str = codec_read_str(mut r, flex)?
+        let protocol_type: str = codec_read_str(mut r, flex)?
+        let protocol_data: str = codec_read_str(mut r, flex)?
+        let mn: u32 = codec_read_array_len(mut r, flex)?
+        let members: Vec<DescribedGroupMember> = Vec.with_capacity(codec_vec_cap(mn))
+        let mi: u32 = 0
+        while mi < mn {
+            let member_id: str = codec_read_str(mut r, flex)?
+            let gid: Option<str> = if version >= 4 { codec_read_nullable_str(mut r, flex)? } else { .None }
+            let client_id: str = codec_read_str(mut r, flex)?
+            let client_host: str = codec_read_str(mut r, flex)?
+            let member_metadata: Vec<u8> = codec_read_bytes(mut r, flex)?
+            let member_assignment: Vec<u8> = codec_read_bytes(mut r, flex)?
+            codec_skip_tags(mut r, flex)?
+            members.push(DescribedGroupMember { member_id, group_instance_id: gid, client_id, client_host, member_metadata, member_assignment })
+            mi += 1
+        }
+        let authorized_operations: i32 = if version >= 3 { r.read_i32()? } else { -2147483648 }
+        codec_skip_tags(mut r, flex)?
+        groups.push(DescribedGroup { error_code, error_message, group_id, group_state, protocol_type, protocol_data, members, authorized_operations })
+        gi += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    DescribeGroupsResponse { throttle_time_ms, groups }
+}
+
+pub fn DescribeGroupsResponse.encode(resp: DescribeGroupsResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_DESCRIBE_GROUPS, version)
+    if version >= 1 { w.write_i32(resp.throttle_time_ms) }
+    codec_write_array_len(mut w, resp.groups.len(), flex)
+    for g in resp.groups {
+        w.write_i16(g.error_code)
+        if version >= 6 { codec_write_nullable_str(mut w, g.error_message, flex) }
+        codec_write_str(mut w, g.group_id, flex)
+        codec_write_str(mut w, g.group_state, flex)
+        codec_write_str(mut w, g.protocol_type, flex)
+        codec_write_str(mut w, g.protocol_data, flex)
+        codec_write_array_len(mut w, g.members.len(), flex)
+        for m in g.members {
+            codec_write_str(mut w, m.member_id, flex)
+            if version >= 4 { codec_write_nullable_str(mut w, m.group_instance_id, flex) }
+            codec_write_str(mut w, m.client_id, flex)
+            codec_write_str(mut w, m.client_host, flex)
+            codec_write_bytes(mut w, m.member_metadata, flex)
+            codec_write_bytes(mut w, m.member_assignment, flex)
+            codec_write_tags(mut w, flex)
+        }
+        if version >= 3 { w.write_i32(g.authorized_operations) }
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct ListGroupsRequest {
+    pub states_filter: Vec<str> = []
+    pub types_filter: Vec<str> = []
+}
+
+pub fn ListGroupsRequest.decode(mut r: WireReader, version: i16) -> ListGroupsRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_LIST_GROUPS, version)
+    let states_filter: Vec<str> = if version >= 4 { codec_read_str_vec(mut r, flex)? } else { [] }
+    let types_filter: Vec<str> = if version >= 5 { codec_read_str_vec(mut r, flex)? } else { [] }
+    codec_skip_tags(mut r, flex)?
+    ListGroupsRequest { states_filter, types_filter }
+}
+
+pub fn ListGroupsRequest.encode(req: ListGroupsRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_LIST_GROUPS, version)
+    if version >= 4 { codec_write_str_vec(mut w, req.states_filter, flex) }
+    if version >= 5 { codec_write_str_vec(mut w, req.types_filter, flex) }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct ListedGroup {
+    pub group_id: str
+    pub protocol_type: str
+    pub group_state: str = ""
+    pub group_type: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ListGroupsResponse {
+    pub throttle_time_ms: i32 = 0
+    pub error_code: i16 = 0
+    pub groups: Vec<ListedGroup> = []
+}
+
+pub fn ListGroupsResponse.decode(mut r: WireReader, version: i16) -> ListGroupsResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_LIST_GROUPS, version)
+    let throttle_time_ms: i32 = if version >= 1 { r.read_i32()? } else { 0 }
+    let error_code: i16 = r.read_i16()?
+    let n: u32 = codec_read_array_len(mut r, flex)?
+    let groups: Vec<ListedGroup> = Vec.with_capacity(codec_vec_cap(n))
+    let i: u32 = 0
+    while i < n {
+        let group_id: str = codec_read_str(mut r, flex)?
+        let protocol_type: str = codec_read_str(mut r, flex)?
+        let group_state: str = if version >= 4 { codec_read_str(mut r, flex)? } else { "" }
+        let group_type: str = if version >= 5 { codec_read_str(mut r, flex)? } else { "" }
+        codec_skip_tags(mut r, flex)?
+        groups.push(ListedGroup { group_id, protocol_type, group_state, group_type })
+        i += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    ListGroupsResponse { throttle_time_ms, error_code, groups }
+}
+
+pub fn ListGroupsResponse.encode(resp: ListGroupsResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_LIST_GROUPS, version)
+    if version >= 1 { w.write_i32(resp.throttle_time_ms) }
+    w.write_i16(resp.error_code)
+    codec_write_array_len(mut w, resp.groups.len(), flex)
+    for g in resp.groups {
+        codec_write_str(mut w, g.group_id, flex)
+        codec_write_str(mut w, g.protocol_type, flex)
+        if version >= 4 { codec_write_str(mut w, g.group_state, flex) }
+        if version >= 5 { codec_write_str(mut w, g.group_type, flex) }
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct ConsumerGroupHeartbeatRequest {
+    pub group_id: str
+    pub member_id: str
+    pub member_epoch: i32
+    pub instance_id: Option<str> = .None
+    pub rack_id: Option<str> = .None
+    pub rebalance_timeout_ms: i32 = -1
+    pub subscribed_topic_names: Option<Vec<str>> = .None
+    pub subscribed_topic_regex: Option<str> = .None
+    pub server_assignor: Option<str> = .None
+    pub topic_partitions: Option<Vec<TopicPartitions>> = .None
+}
+
+pub fn ConsumerGroupHeartbeatRequest.decode(mut r: WireReader, version: i16) -> ConsumerGroupHeartbeatRequest fails { ProtoError } {
+    let group_id: str = r.read_compact_string()?
+    let member_id: str = r.read_compact_string()?
+    let member_epoch: i32 = r.read_i32()?
+    let instance_id: Option<str> = r.read_compact_nullable_string()?
+    let rack_id: Option<str> = r.read_compact_nullable_string()?
+    let rebalance_timeout_ms: i32 = r.read_i32()?
+    let subscribed_topic_names: Option<Vec<str>> = codec_read_nullable_str_vec(mut r, true)?
+    let subscribed_topic_regex: Option<str> = if version >= 1 { r.read_compact_nullable_string()? } else { .None }
+    let server_assignor: Option<str> = r.read_compact_nullable_string()?
+    let topic_partitions: Option<Vec<TopicPartitions>> = .None
+    let tp_maybe: Option<u32> = codec_read_nullable_array_len(mut r, true)?
+    if tp_maybe is .Some(n) {
+        let tps: Vec<TopicPartitions> = Vec.with_capacity(codec_vec_cap(n))
+        let i: u32 = 0
+        while i < n {
+            tps.push(TopicPartitions.decode(mut r, true)?)
+            i += 1
+        }
+        topic_partitions = .Some(tps)
+    }
+    skip_tagged_fields(mut r)?
+    ConsumerGroupHeartbeatRequest { group_id, member_id, member_epoch, instance_id, rack_id, rebalance_timeout_ms, subscribed_topic_names, subscribed_topic_regex, server_assignor, topic_partitions }
+}
+
+pub fn ConsumerGroupHeartbeatRequest.encode(req: ConsumerGroupHeartbeatRequest, mut w: WireWriter, version: i16) {
+    w.write_compact_string(req.group_id)
+    w.write_compact_string(req.member_id)
+    w.write_i32(req.member_epoch)
+    w.write_compact_nullable_string(req.instance_id)
+    w.write_compact_nullable_string(req.rack_id)
+    w.write_i32(req.rebalance_timeout_ms)
+    codec_write_nullable_str_vec(mut w, req.subscribed_topic_names, true)
+    if version >= 1 { w.write_compact_nullable_string(req.subscribed_topic_regex) }
+    w.write_compact_nullable_string(req.server_assignor)
+    if req.topic_partitions is .Some(tps) {
+        codec_write_array_len(mut w, tps.len(), true)
+        for tp in tps { tp.encode(mut w, true) }
+    } else {
+        codec_write_null_array(mut w, true)
+    }
+    write_empty_tagged_fields(mut w)
+}
+
+@derive(Eq, Show)
+pub struct ConsumerGroupHeartbeatResponse {
+    pub throttle_time_ms: i32 = 0
+    pub error_code: i16 = 0
+    pub error_message: Option<str> = .None
+    pub member_id: Option<str> = .None
+    pub member_epoch: i32 = 0
+    pub heartbeat_interval_ms: i32 = 0
+    pub assignment: Option<Assignment> = .None
+}
+
+pub fn ConsumerGroupHeartbeatResponse.decode(mut r: WireReader, version: i16) -> ConsumerGroupHeartbeatResponse fails { ProtoError } {
+    let throttle_time_ms: i32 = r.read_i32()?
+    let error_code: i16 = r.read_i16()?
+    let error_message: Option<str> = r.read_compact_nullable_string()?
+    let member_id: Option<str> = r.read_compact_nullable_string()?
+    let member_epoch: i32 = r.read_i32()?
+    let heartbeat_interval_ms: i32 = r.read_i32()?
+    let present: i8 = r.read_i8()?
+    let assignment: Option<Assignment> = if present < 0 { .None } else { .Some(Assignment.decode(mut r, true)?) }
+    skip_tagged_fields(mut r)?
+    ConsumerGroupHeartbeatResponse { throttle_time_ms, error_code, error_message, member_id, member_epoch, heartbeat_interval_ms, assignment }
+}
+
+pub fn ConsumerGroupHeartbeatResponse.encode(resp: ConsumerGroupHeartbeatResponse, mut w: WireWriter, version: i16) {
+    w.write_i32(resp.throttle_time_ms)
+    w.write_i16(resp.error_code)
+    w.write_compact_nullable_string(resp.error_message)
+    w.write_compact_nullable_string(resp.member_id)
+    w.write_i32(resp.member_epoch)
+    w.write_i32(resp.heartbeat_interval_ms)
+    if resp.assignment is .Some(a) {
+        w.write_i8(1)
+        a.encode(mut w, true)
+    } else {
+        w.write_i8(-1)
+    }
+    write_empty_tagged_fields(mut w)
+}

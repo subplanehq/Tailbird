@@ -1,0 +1,67 @@
+namespace tailbird_broker
+
+priv fn bench_batch_bytes() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..16 {
+        out.push(0x20u8 + i.to_u8())
+    }
+    out
+}
+
+pub fn bench_broker_produce(mut b: std.perf.Bencher) -> u64 {
+    let e = BrokerEngine.new()
+    let _ = e.create_topic(tailbird_types.TopicConfig { name: "bench-produce", partitions: 1 })
+    let batch = bench_batch_bytes()
+    let acc: u64 = 0
+    while b.step() {
+        let res = e.produce("bench-produce", 0, batch, 1, -1, -1, -1, 10, 10, false)
+        if res.error_code != tailbird_types.ERR_NONE {
+            return acc
+        }
+        acc = acc.wrapping_add(res.base_offset.to_u64())
+        if res.base_offset >= 1024 {
+            let _ = e.delete_records("bench-produce", 0, res.base_offset)
+        }
+    }
+    acc
+}
+
+pub fn bench_broker_fetch(mut b: std.perf.Bencher) -> u64 {
+    let e = BrokerEngine.new()
+    let _ = e.create_topic(tailbird_types.TopicConfig { name: "bench-fetch", partitions: 1 })
+    let batch = bench_batch_bytes()
+    for i in 0..32 {
+        let _ = e.produce("bench-fetch", 0, batch, 1, -1, -1, -1, i.to_i64(), i.to_i64(), false)
+    }
+    let acc: u64 = 0
+    while b.step() {
+        let res = e.fetch("bench-fetch", 0, 0, 4096, 0)
+        acc = acc.wrapping_add(res.batches.len())
+        acc = acc.wrapping_add(res.high_watermark.to_u64())
+    }
+    acc
+}
+
+pub fn bench_broker_share_fetch_ack(mut b: std.perf.Bencher) -> u64 {
+    let e = BrokerEngine.new()
+    let _ = e.create_topic(tailbird_types.TopicConfig { name: "bench-share", partitions: 1 })
+    let batch = bench_batch_bytes()
+    let _ = e.produce("bench-share", 0, batch, 1, -1, -1, -1, 10, 10, false)
+    let _ = e.configure_share_group("bench-share-group", 2147483647)
+    let acc: u64 = 0
+    while b.step() {
+        let fetched = e.share_fetch("bench-share-group", "bench-member", "bench-share", 0, 1)
+        let acked = e.share_acknowledge(
+            "bench-share-group",
+            "bench-member",
+            "bench-share",
+            0,
+            fetched.records[0].offset,
+            .Release,
+        )
+        acc = acc.wrapping_add(fetched.records.len())
+        acc = acc.wrapping_add(acked.delivery_count.to_u64())
+    }
+    acc
+}
+

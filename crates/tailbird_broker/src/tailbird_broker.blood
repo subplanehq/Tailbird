@@ -1,0 +1,5331 @@
+namespace tailbird_broker
+
+pub const ERR_INVALID_COMMIT_OFFSET_SIZE: i16 = 28
+pub const ERR_DELEGATION_TOKEN_NOT_FOUND: i16 = 62
+pub const ERR_DELEGATION_TOKEN_EXPIRED: i16 = 66
+
+@derive(Eq, Show)
+pub struct DelegationToken {
+    pub token_id: str,
+    pub owner_principal_type: str,
+    pub owner_principal_name: str,
+    pub requester_principal_type: str,
+    pub requester_principal_name: str,
+    pub renewers: Vec<(str, str)>,
+    pub issue_timestamp_ms: i64,
+    pub expiry_timestamp_ms: i64,
+    pub max_timestamp_ms: i64,
+    pub hmac: Vec<u8>,
+}
+
+@derive(Eq, Show)
+pub struct DelegationTokenCreate {
+    pub owner_principal_type: str,
+    pub owner_principal_name: str,
+    pub requester_principal_type: str,
+    pub requester_principal_name: str,
+    pub renewers: Vec<(str, str)>,
+    pub max_lifetime_ms: i64,
+    pub now_ms: i64,
+}
+
+@derive(Eq, Show)
+pub struct AclRuleSpec {
+    pub principal: str,
+    pub resource_type: str,
+    pub resource_name: str,
+    pub operation: str,
+}
+
+@derive(Eq, Show)
+pub struct AclAuthQuery {
+    pub principal: str,
+    pub resource_type: str,
+    pub resource_name: str,
+    pub operation: str,
+}
+
+@derive(Eq, Show)
+pub struct ScramVerifyRequest {
+    pub username: str,
+    pub client_first_bare: str,
+    pub server_first: str,
+    pub client_final_without_proof: str,
+    pub proof: Vec<u8>,
+}
+
+@derive(Eq, Show)
+pub struct ClientQuotaAlter {
+    pub client_id: Option<str>,
+    pub key: str,
+    pub value: f64,
+    pub remove: bool,
+    pub validate_only: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShareAckType {
+    Accept,
+    Release,
+    Reject,
+}
+
+@derive(Copy, Eq, Show)
+pub struct AbortedTxn {
+    pub producer_id: i64,
+    pub first_offset: i64,
+    pub last_offset: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProduceResult {
+    pub error_code: i16,
+    pub base_offset: i64,
+    pub record_count: u32,
+    pub log_start_offset: i64,
+    pub log_append_time_ms: i64,
+    pub duplicate: bool,
+}
+
+@derive(Eq, Show)
+pub struct FetchResult {
+    pub error_code: i16,
+    pub batches: Vec<tailbird_types.StoredBatch>,
+    pub high_watermark: i64,
+    pub last_stable_offset: i64,
+    pub log_start_offset: i64,
+    pub aborted_transactions: Vec<AbortedTxn>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ListOffsetResult {
+    pub error_code: i16,
+    pub timestamp: i64,
+    pub offset: i64,
+    pub log_start_offset: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct InitProducerIdResult {
+    pub error_code: i16,
+    pub producer_id: i64,
+    pub producer_epoch: i16,
+    pub txn_timeout_ms: i32,
+}
+
+@derive(Copy, Eq, Show)
+pub struct EndTxnResult {
+    pub error_code: i16,
+    pub committed: bool,
+    pub control_offset: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct PartitionDescription {
+    pub partition: i32,
+    pub leader_id: i32,
+    pub log_start_offset: i64,
+    pub high_watermark: i64,
+    pub last_stable_offset: i64,
+    pub log_group: u32,
+}
+
+@derive(Eq, Show)
+pub struct TopicDescription {
+    pub error_code: i16,
+    pub config: tailbird_types.TopicConfig,
+    pub partitions: Vec<PartitionDescription>,
+}
+
+@derive(Eq, Show)
+pub struct ConfigDescription {
+    pub error_code: i16,
+    pub config: tailbird_types.TopicConfig,
+}
+
+@derive(Copy, Eq, Show)
+pub struct PartitionLogDirInfo {
+    pub partition: i32,
+    pub size_bytes: i64,
+    pub offset_lag: i64,
+}
+
+@derive(Eq, Show)
+pub struct TopicLogDirInfo {
+    pub topic: str,
+    pub partitions: Vec<PartitionLogDirInfo>,
+}
+
+@derive(Eq, Show)
+pub struct ClientQuotaEntry {
+    pub client_id: Option<str>,
+    pub producer_byte_rate: Option<f64>,
+    pub consumer_byte_rate: Option<f64>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ActiveProducerInfo {
+    pub producer_id: i64,
+    pub producer_epoch: i32,
+    pub last_sequence: i32,
+    pub last_timestamp: i64,
+    pub current_txn_start_offset: i64,
+}
+
+@derive(Eq, Show)
+pub struct DescribeProducersPartition {
+    pub error_code: i16,
+    pub producers: Vec<ActiveProducerInfo>,
+}
+
+@derive(Eq, Show)
+pub struct TopicPartitionsPage {
+    pub topics: Vec<TopicDescription>,
+    pub next_cursor_topic: Option<str>,
+    pub next_cursor_partition: i32,
+}
+
+@derive(Eq, Show)
+pub struct OffsetFetchResult {
+    pub error_code: i16,
+    pub offset: i64,
+    pub metadata: str,
+    pub found: bool,
+}
+
+@derive(Eq, Show)
+pub struct MemberAssignment {
+    pub member_id: str,
+    pub topic: str,
+    pub partitions: Vec<i32>,
+}
+
+@derive(Eq, Show)
+pub struct GroupMemberSummary {
+    pub member_id: str,
+    pub client_id: str,
+    pub client_host: str,
+    pub protocols: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct JoinGroupResult {
+    pub error_code: i16,
+    pub generation_id: i32,
+    pub protocol_name: str,
+    pub leader_id: str,
+    pub member_id: str,
+    pub members: Vec<GroupMemberSummary>,
+}
+
+@derive(Eq, Show)
+pub struct SyncGroupResult {
+    pub error_code: i16,
+    pub assignment: Vec<tailbird_types.TopicPartition>,
+}
+
+@derive(Eq, Show)
+pub struct GroupMemberDescription {
+    pub member_id: str,
+    pub client_id: str,
+    pub client_host: str,
+    pub assignment: Vec<tailbird_types.TopicPartition>,
+}
+
+@derive(Eq, Show)
+pub struct GroupDescription {
+    pub error_code: i16,
+    pub group_id: str,
+    pub state: str,
+    pub generation_id: i32,
+    pub protocol_type: str,
+    pub protocol: str,
+    pub member_count: u32,
+    pub members: Vec<GroupMemberDescription>,
+}
+
+@derive(Eq, Show)
+pub struct TopicSubscription {
+    pub topic: str,
+    pub partitions: i32,
+}
+
+@derive(Eq, Show)
+pub struct ConsumerGroupHeartbeatResult {
+    pub error_code: i16,
+    pub member_id: str,
+    pub member_epoch: i32,
+    pub assignment: Vec<tailbird_types.TopicPartition>,
+    pub heartbeat_interval_ms: i32,
+}
+
+@derive(Eq, Show)
+pub struct ShareRecord {
+    pub topic: str,
+    pub partition: i32,
+    pub offset: i64,
+    pub delivery_count: i32,
+    pub payload: Vec<u8>,
+}
+
+@derive(Eq, Show)
+pub struct ShareFetchResult {
+    pub error_code: i16,
+    pub records: Vec<ShareRecord>,
+}
+
+@derive(Eq, Show)
+pub struct ShareAckResult {
+    pub error_code: i16,
+    pub offset: i64,
+    pub delivery_count: i32,
+    pub dead_lettered: bool,
+    pub dlq_topic: str,
+    pub dlq_offset: i64,
+}
+
+@derive(Eq, Show)
+pub struct ScramServerFirstResult {
+    pub error_code: i16,
+    pub server_first: str,
+    pub server_nonce: str,
+    pub salt: Vec<u8>,
+    pub iterations: u32,
+}
+
+@derive(Eq, Show)
+pub struct ScramVerifyResult {
+    pub error_code: i16,
+    pub server_final: str,
+    pub server_signature: Vec<u8>,
+}
+
+@derive(Eq, Show)
+pub struct AclRule {
+    pub principal: str,
+    pub resource_type: str,
+    pub resource_name: str,
+    pub operation: str,
+    pub allow: bool,
+    pub pattern_type: i8 = 3,
+    pub host: str = "*",
+}
+
+@derive(Eq, Show)
+pub struct DescribedTransaction {
+    pub error_code: i16,
+    pub transactional_id: str,
+    pub state: str,
+    pub timeout_ms: i32,
+    pub start_time_ms: i64,
+    pub producer_id: i64,
+    pub producer_epoch: i16,
+    pub partitions: Vec<tailbird_types.TopicPartition>,
+}
+
+@derive(Eq, Show)
+pub struct ListedTransaction {
+    pub transactional_id: str,
+    pub producer_id: i64,
+    pub state: str,
+}
+
+@derive(Eq, Show)
+pub struct RouteDecision {
+    pub zone: str,
+    pub node_id: i32,
+    pub role: str,
+    pub local: bool,
+    pub zone_known: bool,
+}
+
+@derive(Copy, Eq, Show)
+priv struct SeqRecord {
+    base_sequence: i32,
+    last_sequence: i32,
+    base_offset: i64,
+    record_count: u32,
+}
+
+priv struct ProducerState {
+    epoch: i16,
+    next_sequence: i32,
+    sequences: Vec<SeqRecord>,
+}
+
+priv struct OngoingTxn {
+    transactional_id: str,
+    first_offset: i64,
+}
+
+priv struct PartitionState {
+    log_start_offset: i64,
+    next_offset: i64,
+    total_bytes: u64,
+    batches: Vec<tailbird_types.StoredBatch>,
+    producers: Map<i64, ProducerState>,
+    ongoing: Vec<OngoingTxn>,
+    aborted_txns: Vec<AbortedTxn>,
+    batch_txn_offsets: Map<str, Vec<i64>>,
+}
+
+priv struct TopicState {
+    id: u64,
+    config: tailbird_types.TopicConfig,
+    partitions: Vec<PartitionState>,
+}
+
+priv struct TxnPartition {
+    topic: str,
+    partition: i32,
+}
+
+priv struct TxnState {
+    transactional_id: str,
+    producer_id: i64,
+    producer_epoch: i16,
+    timeout_ms: i32,
+    start_time_ms: i64,
+    active: bool,
+    partitions: Vec<TxnPartition>,
+    partition_index: Map<str, Map<i32, bool>>,
+    offsets: Map<str, Map<str, Map<i32, i64>>>,
+}
+
+priv struct OffsetValue {
+    offset: i64,
+    metadata: str,
+}
+
+priv struct ClassicMember {
+    member_id: str,
+    client_id: str,
+    client_host: str,
+    session_timeout_ms: i32,
+    rebalance_timeout_ms: i32,
+    protocols: Vec<str>,
+    assignment: Vec<tailbird_types.TopicPartition>,
+}
+
+priv struct ClassicGroup {
+    group_id: str,
+    state: str,
+    generation_id: i32,
+    synced_generation: i32,
+    protocol_type: str,
+    protocol_name: str,
+    leader_id: str,
+    next_member_seq: u64,
+    members: Vec<ClassicMember>,
+    member_index: Map<str, u64>,
+    joined_in_gen: Vec<str> = [],
+}
+
+priv struct KipMember {
+    member_id: str,
+    client_id: str,
+    epoch: i32,
+    subscriptions: Vec<TopicSubscription>,
+    assignment: Vec<tailbird_types.TopicPartition>,
+}
+
+priv struct KipGroup {
+    group_id: str,
+    strategy: str,
+    next_member_seq: u64,
+    members: Vec<KipMember>,
+    member_index: Map<str, u64>,
+}
+
+priv struct ShareRecordState {
+    offset: i64,
+    state: i32,
+    delivery_count: i32,
+    owner: str,
+    payload_idx: u64,
+}
+
+priv struct SharePartitionState {
+    next_discover_offset: i64,
+    scan_idx: u64 = 0,
+    records: Vec<ShareRecordState>,
+    payloads: Vec<Vec<u8>>,
+}
+
+priv struct SharePartitionEntry {
+    topic_id: u64,
+    partition: i32,
+    state: SharePartitionState,
+}
+
+priv struct ShareGroup {
+    max_delivery_attempts: i32,
+    partitions: Vec<SharePartitionEntry>,
+    cached_slot: u64 = 0,
+    cached_slot_valid: bool = false,
+}
+
+priv struct SaslCredential {
+    password_digest: Vec<u8>,
+    salt: Vec<u8>,
+    iterations: u32,
+    stored_key: Vec<u8>,
+    server_key: Vec<u8>,
+}
+
+priv const DEFAULT_QUOTA_RATE: i64 = 1048576
+
+@derive(Copy)
+priv struct ClientQuota {
+    produce_rate: i64,
+    fetch_rate: i64,
+    burst: i64,
+    produce_tokens: i64,
+    fetch_tokens: i64,
+    last_ms: i64,
+    started: bool,
+    configured_produce: bool,
+    configured_fetch: bool,
+}
+
+priv struct ZoneEntry {
+    key: str,
+    zone: str,
+}
+
+priv struct RouterNode {
+    node_id: i32,
+    zone: str,
+    edge: bool,
+}
+
+pub struct ZoneRouter {
+    ip_prefixes: Vec<ZoneEntry>,
+    client_tags: Vec<ZoneEntry>,
+    rack_zones: Vec<ZoneEntry>,
+    nodes: Vec<RouterNode>,
+    leaders: Map<str, Map<i32, i32>>,
+}
+
+pub fn ZoneRouter.new() -> ZoneRouter {
+    ZoneRouter {
+        ip_prefixes: [],
+        client_tags: [],
+        rack_zones: [],
+        nodes: [],
+        leaders: Map.new(),
+    }
+}
+
+priv fn upsert_zone_entry(mut list: Vec<ZoneEntry>, key: str, zone: str) {
+    for i in 0..list.len() {
+        if list[i].key == key {
+            list[i].zone = zone.clone()
+            return
+        }
+    }
+    list.push(ZoneEntry { key: key.clone(), zone: zone.clone() })
+}
+
+priv fn upsert_router_node(mut nodes: Vec<RouterNode>, node_id: i32, zone: str, mark_edge: bool) {
+    for i in 0..nodes.len() {
+        if nodes[i].node_id == node_id {
+            nodes[i].zone = zone.clone()
+            nodes[i].edge = mark_edge
+            return
+        }
+    }
+    nodes.push(RouterNode { node_id, zone: zone.clone(), edge: mark_edge })
+}
+
+pub fn ZoneRouter.set_zone_for_ip_prefix(mut r: ZoneRouter, prefix: str, zone: str) {
+    upsert_zone_entry(mut r.ip_prefixes, prefix, zone)
+}
+
+pub fn ZoneRouter.set_zone_for_client_id_tag(mut r: ZoneRouter, tag: str, zone: str) {
+    upsert_zone_entry(mut r.client_tags, tag, zone)
+}
+
+pub fn ZoneRouter.set_zone_for_rack(mut r: ZoneRouter, rack: str, zone: str) {
+    upsert_zone_entry(mut r.rack_zones, rack, zone)
+}
+
+pub fn ZoneRouter.register_node(mut r: ZoneRouter, node_id: i32, zone: str) {
+    upsert_router_node(mut r.nodes, node_id, zone, false)
+}
+
+pub fn ZoneRouter.register_edge(mut r: ZoneRouter, node_id: i32, zone: str) {
+    upsert_router_node(mut r.nodes, node_id, zone, true)
+}
+
+pub fn ZoneRouter.set_partition_leader(mut r: ZoneRouter, topic: str, partition: i32, node_id: i32) {
+    let idx = r.leaders.ensure_str(topic, Map.new())
+    r.leaders.with_value_mut(idx, |mut parts| {
+        parts.insert(partition, node_id)
+    })
+}
+
+pub fn ZoneRouter.resolve_zone(r: ZoneRouter, ip: str, client_id: str, rack: str) -> str {
+    if ip.len() > 0 {
+        let best_len: u64 = 0
+        let best_idx: i64 = -1
+        for i in 0..r.ip_prefixes.len() {
+            let p = r.ip_prefixes[i].key
+            if ip.starts_with(p) && p.len() > best_len {
+                best_len = p.len()
+                best_idx = i.to_i64()
+            }
+        }
+        if best_idx >= 0 {
+            return r.ip_prefixes[best_idx.to_u64()].zone.clone()
+        }
+    }
+    if client_id.len() > 0 {
+        let best_len: u64 = 0
+        let best_idx: i64 = -1
+        for i in 0..r.client_tags.len() {
+            let tag = r.client_tags[i].key
+            if tag.len() > 0 && client_id.contains(tag) && tag.len() > best_len {
+                best_len = tag.len()
+                best_idx = i.to_i64()
+            }
+        }
+        if best_idx >= 0 {
+            return r.client_tags[best_idx.to_u64()].zone.clone()
+        }
+    }
+    if rack.len() > 0 {
+        for i in 0..r.rack_zones.len() {
+            if r.rack_zones[i].key == rack {
+                return r.rack_zones[i].zone.clone()
+            }
+        }
+        return rack.clone()
+    }
+    ""
+}
+
+priv fn router_node_zone(r: ZoneRouter, node_id: i32) -> str {
+    for i in 0..r.nodes.len() {
+        if r.nodes[i].node_id == node_id {
+            return r.nodes[i].zone.clone()
+        }
+    }
+    ""
+}
+
+pub fn ZoneRouter.route(
+    r: ZoneRouter,
+    topic: str,
+    partition: i32,
+    kind: tailbird_types.TopicKind,
+    ip: str,
+    client_id: str,
+    rack: str,
+) -> RouteDecision {
+    let zone = r.resolve_zone(ip, client_id, rack)
+    let known = zone.len() > 0
+    match kind {
+        .Object => {
+            let has_first = false
+            let first_edge: i32 = 0
+            let has_local = false
+            let local_edge: i32 = 0
+            for i in 0..r.nodes.len() {
+                if r.nodes[i].edge {
+                    if !has_first {
+                        first_edge = r.nodes[i].node_id
+                        has_first = true
+                    }
+                    if known && r.nodes[i].zone == zone {
+                        local_edge = r.nodes[i].node_id
+                        has_local = true
+                        break
+                    }
+                }
+            }
+            RouteDecision {
+                zone,
+                node_id: if has_local { local_edge } else { first_edge },
+                role: "edge",
+                local: has_local,
+                zone_known: known,
+            }
+        }
+        .Replicated => {
+            let lid_opt: Option<i32> = if r.leaders.get_view_str(topic) is .Some(parts) {
+                if parts.get_view(partition) is .Some(v) {
+                    .Some(v)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            if lid_opt is .Some(lid) {
+                let lz = router_node_zone(r, lid)
+                let local = known && lz.len() > 0 && lz == zone
+                return RouteDecision {
+                    zone,
+                    node_id: lid,
+                    role: "leader",
+                    local,
+                    zone_known: known,
+                }
+            }
+            RouteDecision {
+                zone,
+                node_id: 0,
+                role: "leader",
+                local: false,
+                zone_known: known,
+            }
+        }
+    }
+}
+
+pub struct AclStore {
+    rules: Vec<AclRule>,
+}
+
+pub fn AclStore.new() -> AclStore {
+    AclStore { rules: [] }
+}
+
+pub fn AclStore.add_rule(
+    mut a: AclStore,
+    spec: AclRuleSpec,
+    allow: bool,
+) {
+    a.rules.push(AclRule {
+        principal: spec.principal.clone(),
+        resource_type: spec.resource_type.clone(),
+        resource_name: spec.resource_name.clone(),
+        operation: spec.operation.clone(),
+        allow,
+        pattern_type: 3,
+        host: "*",
+    })
+}
+
+pub fn AclStore.allow(
+    mut a: AclStore,
+    spec: AclRuleSpec,
+) {
+    a.add_rule(spec, true)
+}
+
+pub fn AclStore.deny(
+    mut a: AclStore,
+    spec: AclRuleSpec,
+) {
+    a.add_rule(spec, false)
+}
+
+pub fn AclStore.authorize(
+    a: AclStore,
+    query: AclAuthQuery,
+) -> bool {
+    let allowed = false
+    for i in 0..a.rules.len() {
+        let rule = a.rules[i]
+        let name_ok = if rule.pattern_type == 4 {
+            rule.resource_name == "*" || query.resource_name.starts_with(rule.resource_name)
+        } else {
+            acl_match(rule.resource_name, query.resource_name)
+        }
+        if acl_match(rule.principal, query.principal)
+            && acl_match(rule.resource_type, query.resource_type)
+            && name_ok
+            && acl_match(rule.operation, query.operation)
+        {
+            if !rule.allow {
+                return false
+            }
+            allowed = true
+        }
+    }
+    allowed
+}
+
+@inline
+priv fn acl_match(pattern: str, value: str) -> bool {
+    pattern == "*" || pattern == value
+}
+
+priv fn acl_pattern_matches(
+    rule_name: str,
+    rule_pattern_type: i8,
+    name_filter: Option<str>,
+    pattern_filter: i8,
+) -> bool {
+    if pattern_filter != 1 && pattern_filter != 2 && pattern_filter != rule_pattern_type {
+        return false
+    }
+    if name_filter is .Some(filter_name) {
+        if pattern_filter == 1 || pattern_filter == rule_pattern_type {
+            return filter_name == rule_name
+        }
+        if rule_pattern_type == 3 {
+            return filter_name == rule_name || rule_name == "*"
+        }
+        if rule_pattern_type == 4 {
+            return filter_name.starts_with(rule_name)
+        }
+        return false
+    }
+    true
+}
+
+priv fn acl_rule_matches_filters(
+    rule: AclRule,
+    resource_type_filter: Option<str>,
+    resource_name_filter: Option<str>,
+    pattern_type_filter: i8,
+    principal_filter: Option<str>,
+    host_filter: Option<str>,
+    operation_filter: Option<str>,
+    permission_filter: i8,
+) -> bool {
+    if resource_type_filter is .Some(rt) && rt != rule.resource_type {
+        return false
+    }
+    if principal_filter is .Some(p) && p != rule.principal {
+        return false
+    }
+    if host_filter is .Some(h) && h != rule.host {
+        return false
+    }
+    if operation_filter is .Some(op) && op != rule.operation {
+        return false
+    }
+    if permission_filter != 1 {
+        if permission_filter == 2 {
+            if rule.allow {
+                return false
+            }
+        } else if permission_filter == 3 {
+            if !rule.allow {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    acl_pattern_matches(rule.resource_name, rule.pattern_type, resource_name_filter, pattern_type_filter)
+}
+
+pub struct SaslAuth {
+    credentials: Map<str, SaslCredential>,
+    nonce_counter: u64,
+}
+
+pub fn SaslAuth.new() -> SaslAuth {
+    SaslAuth { credentials: Map.new(), nonce_counter: 0 }
+}
+
+pub fn SaslAuth.add_user(mut a: SaslAuth, username: str, password: str) -> bool {
+    if username.len() == 0 {
+        return false
+    }
+    let username_bytes: [u8] = username
+    let salt_hash = std.crypto.sha256(username_bytes)
+    let salt: Vec<u8> = Vec.with_capacity(16)
+    salt.push_bytes(salt_hash[0..16])
+    a.add_scram_user(username, password, salt, 4096)
+}
+
+pub fn SaslAuth.add_scram_user(
+    mut a: SaslAuth,
+    username: str,
+    password: str,
+    salt: [u8],
+    iterations: u32,
+) -> bool {
+    if username.len() == 0 {
+        return false
+    }
+    let iters = if iterations == 0 { 1 } else { iterations }
+    let password_bytes: [u8] = password
+    let salted = pbkdf2_sha256(password_bytes, salt, iters, 32)
+    let client_key = std.crypto.hmac_sha256(salted, b"Client Key")
+    let stored = std.crypto.sha256(client_key)
+    let server_key = std.crypto.hmac_sha256(salted, b"Server Key")
+    let digest = std.crypto.sha256(password_bytes)
+    let salt_vec = copy_byte_vec(salt)
+    a.credentials.insert_str_view(username, SaslCredential {
+        password_digest: array32_to_vec(digest),
+        salt: salt_vec,
+        iterations: iters,
+        stored_key: array32_to_vec(stored),
+        server_key: array32_to_vec(server_key),
+    })
+    true
+}
+
+pub fn SaslAuth.verify_plain(a: SaslAuth, username: str, password: str) -> bool {
+    if a.credentials.get_view_str(username) is .Some(cred) {
+        let password_bytes: [u8] = password
+        let digest = std.crypto.sha256(password_bytes)
+        return bytes_eq(digest, cred.password_digest)
+    }
+    false
+}
+
+pub fn SaslAuth.authenticate_plain(a: SaslAuth, username: str, password: str) -> i16 {
+    if a.verify_plain(username, password) {
+        return tailbird_types.ERR_NONE
+    }
+    tailbird_types.ERR_SASL_AUTHENTICATION_FAILED
+}
+
+@overflow(wrap)
+pub fn SaslAuth.scram_server_first(
+    mut a: SaslAuth,
+    username: str,
+    client_nonce: str,
+) -> ScramServerFirstResult {
+    let found = false
+    let salt: Vec<u8> = []
+    let iterations: u32 = 0
+    if client_nonce.len() > 0 && a.credentials.get_view_str(username) is .Some(cred) {
+        found = true
+        salt = cred.salt.clone()
+        iterations = cred.iterations
+    }
+    if !found {
+        return ScramServerFirstResult {
+            error_code: tailbird_types.ERR_SASL_AUTHENTICATION_FAILED,
+            server_first: "",
+            server_nonce: "",
+            salt: [],
+            iterations: 0,
+        }
+    }
+    a.nonce_counter += 1
+    let nonce_text = "$client_nonce:${a.nonce_counter}"
+    let nonce_bytes: [u8] = nonce_text
+    let nonce_hash = std.crypto.sha256(nonce_bytes)
+    let server_nonce = std.enc.hex_str(nonce_hash)
+    let salt_b64 = std.enc.base64_str(salt, .Standard)
+    let server_first = "r=$client_nonce$server_nonce,s=$salt_b64,i=${iterations}"
+    ScramServerFirstResult {
+        error_code: tailbird_types.ERR_NONE,
+        server_first,
+        server_nonce,
+        salt,
+        iterations,
+    }
+}
+
+pub fn SaslAuth.scram_verify(
+    a: SaslAuth,
+    req: ScramVerifyRequest,
+) -> ScramVerifyResult {
+    if req.proof.len() == 32 {
+        if a.credentials.get_view_str(req.username) is .Some(cred) {
+            let auth_text = "${req.client_first_bare},${req.server_first},${req.client_final_without_proof}"
+            let auth_bytes: [u8] = auth_text
+            let client_sig = std.crypto.hmac_sha256(cred.stored_key, auth_bytes)
+            let recovered: Vec<u8> = Vec.with_capacity(32)
+            for i in 0..32 {
+                recovered.push(req.proof[i] ^ client_sig[i])
+            }
+            let recovered_hash = std.crypto.sha256(recovered)
+            if bytes_eq(recovered_hash, cred.stored_key) {
+                let server_sig = std.crypto.hmac_sha256(cred.server_key, auth_bytes)
+                let sig_b64 = std.enc.base64_str(server_sig, .Standard)
+                return ScramVerifyResult {
+                    error_code: tailbird_types.ERR_NONE,
+                    server_final: "v=$sig_b64",
+                    server_signature: array32_to_vec(server_sig),
+                }
+            }
+        }
+    }
+    ScramVerifyResult {
+        error_code: tailbird_types.ERR_SASL_AUTHENTICATION_FAILED,
+        server_final: "",
+        server_signature: [],
+    }
+}
+
+@inline(never)
+priv fn pbkdf2_msg(salt: [u8], block: u32) -> Vec<u8> {
+    let msg: Vec<u8> = Vec.with_capacity(salt.len() + 4)
+    msg.push_bytes(salt)
+    msg.push_u32_be(block)
+    msg
+}
+
+@inline(never)
+priv fn append_byte(mut v: Vec<u8>, b: u8) {
+    v.push(b)
+}
+
+@inline(never)
+pub fn pbkdf2_sha256(password: [u8], salt: [u8], iterations: u32, out_len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(out_len)
+    if out_len == 0 {
+        return out
+    }
+    let iters = if iterations == 0 { 1 } else { iterations }
+    let blocks = out_len / 32 + (if out_len % 32 > 0 { 1 } else { 0 })
+    let block: u64 = 1
+    while block <= blocks {
+        let msg = pbkdf2_msg(salt, block.to_u32())
+        let u_prev: [u8; 32] = std.crypto.hmac_sha256(password, msg)
+        let acc: [u8; 32] = u_prev
+        let iter: u32 = 2
+        while iter <= iters {
+            let u = std.crypto.hmac_sha256(password, u_prev)
+            for j in 0..32 {
+                acc[j] = acc[j] ^ u[j]
+            }
+            u_prev = u
+            iter += 1
+        }
+        let rem = out_len - out.len()
+        let take = if rem < 32 { rem } else { 32 }
+        for j in 0..take {
+            append_byte(mut out, acc[j])
+        }
+        block += 1
+    }
+    out
+}
+
+pub struct QuotaManager {
+    default_produce_rate: i64,
+    default_fetch_rate: i64,
+    default_configured_produce: bool,
+    default_configured_fetch: bool,
+    clients: Map<str, ClientQuota>,
+}
+
+pub fn QuotaManager.new() -> QuotaManager {
+    QuotaManager.with_rates(DEFAULT_QUOTA_RATE, DEFAULT_QUOTA_RATE)
+}
+
+pub fn QuotaManager.with_rates(produce_rate: i64, fetch_rate: i64) -> QuotaManager {
+    QuotaManager {
+        default_produce_rate: produce_rate,
+        default_fetch_rate: fetch_rate,
+        default_configured_produce: false,
+        default_configured_fetch: false,
+        clients: Map.new(),
+    }
+}
+
+priv fn new_configured_client_quota(
+    produce_rate: i64,
+    fetch_rate: i64,
+    configured_produce: bool,
+    configured_fetch: bool,
+) -> ClientQuota {
+    let burst = if produce_rate >= fetch_rate { produce_rate } else { fetch_rate }
+    let cap = if burst > 1 { burst } else { 1 }
+    ClientQuota {
+        produce_rate,
+        fetch_rate,
+        burst: cap,
+        produce_tokens: cap,
+        fetch_tokens: cap,
+        last_ms: -1,
+        started: false,
+        configured_produce,
+        configured_fetch,
+    }
+}
+
+priv fn new_client_quota(produce_rate: i64, fetch_rate: i64) -> ClientQuota {
+    new_configured_client_quota(produce_rate, fetch_rate, false, false)
+}
+
+pub fn QuotaManager.set_client_quota(
+    mut q: QuotaManager,
+    client_id: str,
+    produce_rate: i64,
+    fetch_rate: i64,
+) {
+    q.clients.insert_str_view(
+        client_id,
+        new_configured_client_quota(produce_rate, fetch_rate, true, true),
+    )
+}
+
+priv fn quota_refill_tokens(tokens: i64, burst: i64, rate: i64, elapsed: i64) -> i64 {
+    if rate <= 0 || tokens >= burst || elapsed <= 0 {
+        return tokens
+    }
+    let room = burst - tokens
+    let full_ms = quota_throttle_ms(room, rate)
+    if elapsed >= full_ms {
+        return burst
+    }
+    let secs = elapsed / 1000
+    let rem = elapsed % 1000
+    let add = secs * rate + rem * (rate / 1000) + (rem * (rate % 1000)) / 1000
+    let out = tokens + add
+    if out > burst { burst } else { out }
+}
+
+priv fn quota_refill(mut cq: ClientQuota, now_ms: i64) {
+    if !cq.started {
+        cq.started = true
+        cq.last_ms = now_ms
+        return
+    }
+    if now_ms > cq.last_ms {
+        let elapsed = now_ms - cq.last_ms
+        cq.produce_tokens = quota_refill_tokens(cq.produce_tokens, cq.burst, cq.produce_rate, elapsed)
+        cq.fetch_tokens = quota_refill_tokens(cq.fetch_tokens, cq.burst, cq.fetch_rate, elapsed)
+        cq.last_ms = now_ms
+    }
+}
+
+priv fn quota_throttle_ms(deficit: i64, rate: i64) -> i64 {
+    let max_ms: i64 = 9223372036854775807
+    let whole = deficit / rate
+    if whole > max_ms / 1000 {
+        return max_ms
+    }
+    let base = whole * 1000
+    if base > max_ms - 1000 {
+        return max_ms
+    }
+    let rem = deficit % rate
+    let frac: i64 = if rem == 0 {
+        0
+    } else if rem > max_ms / 1000 {
+        1000
+    } else {
+        let prod = rem * 1000
+        let q = prod / rate
+        if prod % rate == 0 { q } else { q + 1 }
+    }
+    base + frac
+}
+
+priv fn check_quota(
+    mut q: QuotaManager,
+    client_id: str,
+    bytes: u64,
+    now_ms: i64,
+    is_produce: bool,
+) -> i64 {
+    let idx = q.clients.ensure_str(client_id, new_client_quota(q.default_produce_rate, q.default_fetch_rate))
+    let throttle: i64 = 0
+    q.clients.with_value_mut(idx, |mut cq| {
+        quota_refill(mut cq, now_ms)
+        let max_need: u64 = 9223372036854775807u64
+        let need: i64 = if bytes > max_need { max_need.to_i64() } else { bytes.to_i64() }
+        let rate = if is_produce { cq.produce_rate } else { cq.fetch_rate }
+        if rate > 0 && need > 0 {
+            let tokens = if is_produce { cq.produce_tokens } else { cq.fetch_tokens }
+            if tokens >= need {
+                if is_produce {
+                    cq.produce_tokens -= need
+                } else {
+                    cq.fetch_tokens -= need
+                }
+            } else {
+                throttle = quota_throttle_ms(need - tokens, rate)
+            }
+        }
+    })
+    throttle
+}
+
+pub fn QuotaManager.check_produce(mut q: QuotaManager, client_id: str, bytes: u64, now_ms: i64) -> i64 {
+    check_quota(mut q, client_id, bytes, now_ms, true)
+}
+
+pub fn QuotaManager.check_fetch(mut q: QuotaManager, client_id: str, bytes: u64, now_ms: i64) -> i64 {
+    check_quota(mut q, client_id, bytes, now_ms, false)
+}
+
+pub struct BrokerEngine {
+    config: tailbird_types.ClusterConfig,
+    topics: Map<str, TopicState>,
+    next_topic_id: u64,
+    cached_topic: str,
+    cached_topic_idx: u64,
+    cached_topic_valid: bool,
+    cached_share_group: str,
+    cached_share_group_idx: u64,
+    cached_share_group_valid: bool,
+    producer_epochs: Map<i64, i16>,
+    txn_by_id: Map<str, TxnState>,
+    producer_to_txn: Map<i64, str>,
+    next_producer_id: i64,
+    group_offsets: Map<str, Map<str, Map<i32, OffsetValue>>>,
+    classic_groups: Map<str, ClassicGroup>,
+    kip_groups: Map<str, KipGroup>,
+    share_groups: Map<str, ShareGroup>,
+    delegation_tokens: Vec<DelegationToken> = [],
+    next_token_seq: u64 = 0,
+    pub sasl: SaslAuth,
+    pub acls: AclStore,
+    pub quotas: QuotaManager,
+    pub router: ZoneRouter,
+}
+
+pub fn BrokerEngine.new() -> BrokerEngine {
+    BrokerEngine.with_config(tailbird_types.ClusterConfig {})
+}
+
+pub fn BrokerEngine.with_config(config: tailbird_types.ClusterConfig) -> BrokerEngine {
+    BrokerEngine {
+        config: config.clone(),
+        topics: Map.new(),
+        next_topic_id: 1,
+        cached_topic: "",
+        cached_topic_idx: 0,
+        cached_topic_valid: false,
+        cached_share_group: "",
+        cached_share_group_idx: 0,
+        cached_share_group_valid: false,
+        producer_epochs: Map.new(),
+        txn_by_id: Map.new(),
+        producer_to_txn: Map.new(),
+        next_producer_id: 1,
+        group_offsets: Map.new(),
+        classic_groups: Map.new(),
+        kip_groups: Map.new(),
+        share_groups: Map.new(),
+        delegation_tokens: [],
+        next_token_seq: 0,
+        sasl: SaslAuth.new(),
+        acls: AclStore.new(),
+        quotas: QuotaManager.new(),
+        router: ZoneRouter.new(),
+    }
+}
+
+priv fn invalidate_topic_cache(mut e: BrokerEngine) {
+    e.cached_topic_valid = false
+    e.cached_topic = ""
+}
+
+priv fn invalidate_share_group_cache(mut e: BrokerEngine) {
+    e.cached_share_group_valid = false
+    e.cached_share_group = ""
+}
+
+@inline
+priv fn broker_share_group_index(mut e: BrokerEngine, group_id: str) -> Option<u64> {
+    if e.cached_share_group_valid && e.cached_share_group == group_id {
+        return .Some(e.cached_share_group_idx)
+    }
+    if e.share_groups.index_of_str_opt(group_id) is .Some(idx) {
+        e.cached_share_group = group_id.clone()
+        e.cached_share_group_idx = idx
+        e.cached_share_group_valid = true
+        return .Some(idx)
+    }
+    .None
+}
+
+@inline
+priv fn broker_topic_index(mut e: BrokerEngine, topic: str) -> Option<u64> {
+    if e.cached_topic_valid && e.cached_topic == topic {
+        return .Some(e.cached_topic_idx)
+    }
+    if e.topics.index_of_str_opt(topic) is .Some(idx) {
+        e.cached_topic = topic.clone()
+        e.cached_topic_idx = idx
+        e.cached_topic_valid = true
+        return .Some(idx)
+    }
+    .None
+}
+
+pub fn BrokerEngine.create_acl(
+    mut e: BrokerEngine,
+    resource_type: str,
+    resource_name: str,
+    pattern_type: i8,
+    principal: str,
+    host: str,
+    operation: str,
+    allow: bool,
+) -> i16 {
+    if resource_type.len() == 0
+        || resource_name.len() == 0
+        || principal.len() == 0
+        || host.len() == 0
+        || operation.len() == 0
+    {
+        return tailbird_types.ERR_INVALID_REQUEST
+    }
+    if pattern_type != 3 && pattern_type != 4 {
+        return tailbird_types.ERR_INVALID_REQUEST
+    }
+    for i in 0..e.acls.rules.len() {
+        let r = e.acls.rules[i]
+        if r.principal == principal
+            && r.resource_type == resource_type
+            && r.resource_name == resource_name
+            && r.pattern_type == pattern_type
+            && r.host == host
+            && r.operation == operation
+            && r.allow == allow
+        {
+            return tailbird_types.ERR_NONE
+        }
+    }
+    e.acls.rules.push(AclRule {
+        principal: principal.clone(),
+        resource_type: resource_type.clone(),
+        resource_name: resource_name.clone(),
+        operation: operation.clone(),
+        allow,
+        pattern_type,
+        host: host.clone(),
+    })
+    tailbird_types.ERR_NONE
+}
+
+pub fn BrokerEngine.describe_acls(
+    e: BrokerEngine,
+    resource_type_filter: Option<str>,
+    resource_name_filter: Option<str>,
+    pattern_type_filter: i8,
+    principal_filter: Option<str>,
+    host_filter: Option<str>,
+    operation_filter: Option<str>,
+    permission_filter: i8,
+) -> Vec<AclRule> {
+    let out: Vec<AclRule> = Vec.with_capacity(e.acls.rules.len())
+    for i in 0..e.acls.rules.len() {
+        let rule = e.acls.rules[i]
+        if acl_rule_matches_filters(
+            rule,
+            resource_type_filter,
+            resource_name_filter,
+            pattern_type_filter,
+            principal_filter,
+            host_filter,
+            operation_filter,
+            permission_filter,
+        ) {
+            out.push(rule.clone())
+        }
+    }
+    out
+}
+
+pub fn BrokerEngine.delete_acls(
+    mut e: BrokerEngine,
+    resource_type_filter: Option<str>,
+    resource_name_filter: Option<str>,
+    pattern_type_filter: i8,
+    principal_filter: Option<str>,
+    host_filter: Option<str>,
+    operation_filter: Option<str>,
+    permission_filter: i8,
+) -> Vec<AclRule> {
+    let kept: Vec<AclRule> = Vec.with_capacity(e.acls.rules.len())
+    let removed: Vec<AclRule> = []
+    for i in 0..e.acls.rules.len() {
+        let rule = e.acls.rules[i]
+        if acl_rule_matches_filters(
+            rule,
+            resource_type_filter,
+            resource_name_filter,
+            pattern_type_filter,
+            principal_filter,
+            host_filter,
+            operation_filter,
+            permission_filter,
+        ) {
+            removed.push(rule.clone())
+        } else {
+            kept.push(rule.clone())
+        }
+    }
+    e.acls.rules = kept
+    removed
+}
+
+priv fn valid_topic_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 249 || name == "." || name == ".." {
+        return false
+    }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let alpha = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        let digit = c >= 48u8 && c <= 57u8
+        if !alpha && !digit && c != 46u8 && c != 95u8 && c != 45u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_topic_config(config: tailbird_types.TopicConfig) -> i16 {
+    if config.partitions <= 0 {
+        return tailbird_types.ERR_INVALID_PARTITIONS
+    }
+    if config.replication_factor <= 0 {
+        return tailbird_types.ERR_INVALID_REPLICATION_FACTOR
+    }
+    if config.max_message_bytes <= 0 || config.retention_ms < -1 || config.retention_bytes < -1 {
+        return tailbird_types.ERR_INVALID_CONFIG
+    }
+    tailbird_types.ERR_NONE
+}
+
+pub fn BrokerEngine.create_topic(mut e: BrokerEngine, config: tailbird_types.TopicConfig) -> i16 {
+    if !valid_topic_name(config.name) {
+        return tailbird_types.ERR_INVALID_TOPIC_EXCEPTION
+    }
+    let err = validate_topic_config(config)
+    if err != tailbird_types.ERR_NONE {
+        return err
+    }
+    if e.topics.contains_str(config.name) {
+        return tailbird_types.ERR_TOPIC_ALREADY_EXISTS
+    }
+    let parts: Vec<PartitionState> = Vec.with_capacity(config.partitions.to_u64())
+    for p in 0..config.partitions.to_u64() {
+        parts.push(PartitionState.empty())
+        e.router.set_partition_leader(config.name, p.to_i32(), e.config.node_id)
+    }
+    let topic_id = e.next_topic_id
+    e.next_topic_id += 1
+    e.topics.insert_str_view(config.name, TopicState { id: topic_id, config: config.clone(), partitions: parts })
+    invalidate_topic_cache(mut e)
+    tailbird_types.ERR_NONE
+}
+
+pub fn BrokerEngine.delete_topic(mut e: BrokerEngine, name: str) -> i16 {
+    if e.topics.remove(name) is .Some(removed_ts) {
+        invalidate_topic_cache(mut e)
+        let removed_topic_id = removed_ts.id
+        let _ = e.router.leaders.remove(name)
+        let groups = e.group_offsets.values_view_mut()
+        for i in 0..groups.len() {
+            let _ = groups[i].remove(name)
+        }
+        let classic = e.classic_groups.values_view_mut()
+        for i in 0..classic.len() {
+            for j in 0..classic[i].members.len() {
+                classic[i].members[j].assignment.retain(|tp| tp.topic != name)
+            }
+        }
+        let kips = e.kip_groups.values_view_mut()
+        for i in 0..kips.len() {
+            for j in 0..kips[i].members.len() {
+                kips[i].members[j].subscriptions.retain(|s| s.topic != name)
+                kips[i].members[j].assignment.retain(|tp| tp.topic != name)
+            }
+        }
+        let share_groups = e.share_groups.values_view_mut()
+        for i in 0..share_groups.len() {
+            share_groups[i].partitions.retain(|p| p.topic_id != removed_topic_id)
+            share_groups[i].cached_slot_valid = false
+        }
+        let txns = e.txn_by_id.values_view_mut()
+        for i in 0..txns.len() {
+            txns[i].partitions.retain(|tp| tp.topic != name)
+            let _ = txns[i].partition_index.remove(name)
+            let off_groups = txns[i].offsets.values_view_mut()
+            for j in 0..off_groups.len() {
+                let _ = off_groups[j].remove(name)
+            }
+        }
+        tailbird_types.ERR_NONE
+    } else {
+        tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+    }
+}
+
+pub fn BrokerEngine.list_topics(e: BrokerEngine) -> Vec<tailbird_types.TopicConfig> {
+    let out: Vec<tailbird_types.TopicConfig> = Vec.with_capacity(e.topics.len())
+    for ts in e.topics.values_view() {
+        out.push(ts.config.clone())
+    }
+    out
+}
+
+pub fn BrokerEngine.describe_topic(e: BrokerEngine, name: str) -> TopicDescription {
+    if e.topics.get_view_str(name) is .Some(ts) {
+        let parts: Vec<PartitionDescription> = Vec.with_capacity(ts.partitions.len())
+        for i in 0..ts.partitions.len() {
+            let p = ts.partitions[i]
+            parts.push(PartitionDescription {
+                partition: i.to_i32(),
+                leader_id: e.config.node_id,
+                log_start_offset: p.log_start_offset,
+                high_watermark: p.next_offset,
+                last_stable_offset: partition_lso(p),
+                log_group: tailbird_types.partition_to_log_group(
+                    name,
+                    i.to_i32(),
+                    e.config.num_log_groups,
+                ),
+            })
+        }
+        return TopicDescription {
+            error_code: tailbird_types.ERR_NONE,
+            config: ts.config.clone(),
+            partitions: parts,
+        }
+    }
+    TopicDescription {
+        error_code: tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION,
+        config: tailbird_types.TopicConfig { name: name.clone() },
+        partitions: [],
+    }
+}
+
+pub fn BrokerEngine.alter_configs(
+    mut e: BrokerEngine,
+    name: str,
+    new_config: tailbird_types.TopicConfig,
+) -> i16 {
+    if !e.topics.contains_str(name) {
+        return tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+    }
+    let err = validate_topic_config(new_config)
+    if err != tailbird_types.ERR_NONE {
+        return err
+    }
+    let current_parts: i32 = if e.topics.get_view_str(name) is .Some(existing) {
+        existing.partitions.len().to_i32()
+    } else {
+        return tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+    }
+    if new_config.partitions < current_parts {
+        return tailbird_types.ERR_INVALID_PARTITIONS
+    }
+    let .Some(ts) = e.topics.remove(name) else {
+        return tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+    }
+    if new_config.partitions > current_parts {
+        let add = (new_config.partitions - current_parts).to_u64()
+        for i in 0..add {
+            ts.partitions.push(PartitionState.empty())
+            e.router.set_partition_leader(name, current_parts + i.to_i32(), e.config.node_id)
+        }
+    }
+    ts.config = tailbird_types.TopicConfig {
+        name: name.clone(),
+        kind: new_config.kind,
+        partitions: new_config.partitions,
+        replication_factor: new_config.replication_factor,
+        cleanup_policy: new_config.cleanup_policy,
+        retention_ms: new_config.retention_ms,
+        retention_bytes: new_config.retention_bytes,
+        max_message_bytes: new_config.max_message_bytes,
+    }
+    e.topics.insert_str_view(name, ts)
+    invalidate_topic_cache(mut e)
+    tailbird_types.ERR_NONE
+}
+
+pub fn BrokerEngine.create_partitions(
+    mut e: BrokerEngine,
+    topic: str,
+    new_total_count: i32,
+    validate_only: bool,
+) -> i16 {
+    let current_parts: i32 = if e.topics.get_view_str(topic) is .Some(existing) {
+        existing.partitions.len().to_i32()
+    } else {
+        return tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+    }
+    if new_total_count <= current_parts {
+        return tailbird_types.ERR_INVALID_PARTITIONS
+    }
+    if validate_only {
+        return tailbird_types.ERR_NONE
+    }
+    let .Some(ts) = e.topics.remove(topic) else {
+        return tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+    }
+    let add = (new_total_count - current_parts).to_u64()
+    for i in 0..add {
+        ts.partitions.push(PartitionState.empty())
+        e.router.set_partition_leader(topic, current_parts + i.to_i32(), e.config.node_id)
+    }
+    ts.config.partitions = new_total_count
+    e.topics.insert_str_view(topic, ts)
+    invalidate_topic_cache(mut e)
+    tailbird_types.ERR_NONE
+}
+
+pub fn BrokerEngine.describe_configs(e: BrokerEngine, name: str) -> ConfigDescription {
+    if e.topics.get_view_str(name) is .Some(ts) {
+        return ConfigDescription {
+            error_code: tailbird_types.ERR_NONE,
+            config: ts.config.clone(),
+        }
+    }
+    ConfigDescription {
+        error_code: tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION,
+        config: tailbird_types.TopicConfig { name: name.clone() },
+    }
+}
+
+@inline(never)
+priv fn sorted_topic_names(topics: Map<str, TopicState>) -> Vec<str> {
+    let names: Vec<str> = Vec.with_capacity(topics.len())
+    for k in topics.keys_view() {
+        names.push(k.clone())
+    }
+    names.sort()
+    names
+}
+
+@inline(never)
+priv fn sorted_requested_names(requested: Vec<tailbird_types.TopicPartition>) -> Vec<str> {
+    let names: Vec<str> = Vec.with_capacity(requested.len())
+    for i in 0..requested.len() {
+        let name = requested[i].topic
+        let seen = for j in 0..names.len() {
+            if names[j] == name {
+                break true
+            }
+        } else {
+            false
+        }
+        if !seen {
+            names.push(copy_str_owned(name))
+        }
+    }
+    names.sort()
+    names
+}
+
+@inline(never)
+priv fn all_partition_dirs(ts: TopicState) -> Vec<PartitionLogDirInfo> {
+    let parts: Vec<PartitionLogDirInfo> = Vec.with_capacity(ts.partitions.len())
+    for p in 0..ts.partitions.len() {
+        let ps = ts.partitions[p]
+        parts.push(PartitionLogDirInfo {
+            partition: p.to_i32(),
+            size_bytes: ps.total_bytes.to_i64(),
+            offset_lag: 0,
+        })
+    }
+    parts
+}
+
+@inline(never)
+priv fn wanted_partition_nums(
+    requested: Vec<tailbird_types.TopicPartition>,
+    name: str,
+    total_parts: i32,
+) -> Vec<i32> {
+    let wanted: Vec<i32> = Vec.with_capacity(requested.len())
+    for i in 0..requested.len() {
+        let tp = requested[i]
+        if tp.topic == name && tp.partition >= 0 && tp.partition < total_parts {
+            let dup = for j in 0..wanted.len() {
+                if wanted[j] == tp.partition {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !dup {
+                wanted.push(tp.partition)
+            }
+        }
+    }
+    wanted.sort()
+    wanted
+}
+
+@inline(never)
+priv fn wanted_partition_dirs(ts: TopicState, wanted: Vec<i32>) -> Vec<PartitionLogDirInfo> {
+    let parts: Vec<PartitionLogDirInfo> = Vec.with_capacity(wanted.len())
+    for wi in 0..wanted.len() {
+        let pnum = wanted[wi]
+        let ps = ts.partitions[pnum.to_u64()]
+        parts.push(PartitionLogDirInfo {
+            partition: pnum,
+            size_bytes: ps.total_bytes.to_i64(),
+            offset_lag: 0,
+        })
+    }
+    parts
+}
+
+@inline(never)
+priv fn topic_log_dir_out(mut out: Vec<TopicLogDirInfo>, move info: TopicLogDirInfo) {
+    out.push(move info)
+}
+
+@inline(never)
+priv fn topic_log_dir_vec(cap: u64) -> Vec<TopicLogDirInfo> {
+    Vec.with_capacity(cap)
+}
+
+pub fn BrokerEngine.describe_log_dirs(
+    e: BrokerEngine,
+    filter_topics: Option<Vec<tailbird_types.TopicPartition>>,
+) -> Vec<TopicLogDirInfo> {
+    let out = topic_log_dir_vec(e.topics.len())
+    if filter_topics is .None {
+        for name in move sorted_topic_names(e.topics) {
+            if e.topics.get_view_str(name) is .Some(ts) {
+                let parts = all_partition_dirs(ts)
+                topic_log_dir_out(mut out, TopicLogDirInfo { topic: name, partitions: parts })
+            }
+        }
+        return out
+    }
+    let .Some(requested) = filter_topics else {
+        return out
+    }
+    for name in move sorted_requested_names(requested) {
+        if e.topics.get_view_str(name) is .Some(ts) {
+            let wanted = wanted_partition_nums(requested, name, ts.config.partitions)
+            if wanted.len() == 0 {
+                continue
+            }
+            let parts = wanted_partition_dirs(ts, wanted)
+            topic_log_dir_out(mut out, TopicLogDirInfo { topic: name, partitions: parts })
+        }
+    }
+    out
+}
+
+pub fn BrokerEngine.describe_topic_partitions(
+    e: BrokerEngine,
+    topic_names: Vec<str>,
+    partition_limit: i32,
+    cursor_topic: Option<str>,
+    cursor_partition: i32,
+) -> TopicPartitionsPage {
+    let out: Vec<TopicDescription> = []
+    let next_topic: Option<str> = .None
+    let next_partition: i32 = -1
+    if partition_limit <= 0 {
+        return TopicPartitionsPage {
+            topics: out,
+            next_cursor_topic: next_topic,
+            next_cursor_partition: next_partition,
+        }
+    }
+    let sorted: Vec<str> = []
+    for i in 0..topic_names.len() {
+        let name = topic_names[i]
+        let exists = for j in 0..sorted.len() {
+            if sorted[j] == name {
+                break true
+            }
+        } else {
+            false
+        }
+        if !exists {
+            sorted.push(name.clone())
+        }
+    }
+    sorted.sort()
+    let has_cursor = false
+    let cursor_name = ""
+    if cursor_topic is .Some(ct) {
+        has_cursor = true
+        cursor_name = ct.clone()
+    }
+    let rem: i64 = partition_limit.to_i64()
+    for i in 0..sorted.len() {
+        let name = sorted[i]
+        if has_cursor {
+            let c = name.cmp(cursor_name)
+            match c {
+                .Less => { continue }
+                .Equal | .Greater => {}
+            }
+        }
+        let td = e.describe_topic(name)
+        if td.error_code != tailbird_types.ERR_NONE {
+            if rem > 0 {
+                out.push(td)
+            }
+            continue
+        }
+        let total: i64 = td.partitions.len().to_i64()
+        let start_p: i64 = if has_cursor && name == cursor_name {
+            if cursor_partition > 0 { cursor_partition.to_i64() } else { 0 }
+        } else {
+            0
+        }
+        if start_p >= total {
+            continue
+        }
+        if rem <= 0 {
+            next_topic = .Some(name.clone())
+            next_partition = start_p.to_i32()
+            break
+        }
+        let available = total - start_p
+        let take = if available < rem { available } else { rem }
+        let start_u = start_p.to_u64()
+        let end_u = (start_p + take).to_u64()
+        out.push(TopicDescription {
+            error_code: td.error_code,
+            config: td.config.clone(),
+            partitions: td.partitions.slice(start_u, end_u),
+        })
+        rem -= take
+        if start_p + take < total {
+            next_topic = .Some(name.clone())
+            next_partition = (start_p + take).to_i32()
+            break
+        }
+    }
+    TopicPartitionsPage {
+        topics: out,
+        next_cursor_topic: next_topic,
+        next_cursor_partition: next_partition,
+    }
+}
+
+priv fn quota_rate_valid(value: f64) -> bool {
+    std.f64.is_finite(value) && value > 0.0
+}
+
+priv fn quota_rate_to_i64(value: f64) -> i64 {
+    let rounded = std.f64.round(value)
+    let rate = rounded.to_i64()
+    if rate < 1 { 1 } else { rate }
+}
+
+priv fn client_quota_entry(client_id: str, cq: ClientQuota) -> ClientQuotaEntry {
+    let producer_rate: Option<f64> = if cq.configured_produce {
+        .Some(cq.produce_rate.to_f64())
+    } else {
+        .None
+    }
+    let consumer_rate: Option<f64> = if cq.configured_fetch {
+        .Some(cq.fetch_rate.to_f64())
+    } else {
+        .None
+    }
+    ClientQuotaEntry {
+        client_id: .Some(client_id.clone()),
+        producer_byte_rate: producer_rate,
+        consumer_byte_rate: consumer_rate,
+    }
+}
+
+pub fn BrokerEngine.describe_client_quotas(
+    e: BrokerEngine,
+    client_id_match: i8,
+    client_id_filter: Option<str>,
+) -> Vec<ClientQuotaEntry> {
+    let out: Vec<ClientQuotaEntry> = []
+    let default_entry = ClientQuotaEntry {
+        client_id: .None,
+        producer_byte_rate: .Some(e.quotas.default_produce_rate.to_f64()),
+        consumer_byte_rate: .Some(e.quotas.default_fetch_rate.to_f64()),
+    }
+    if client_id_match == 1 {
+        out.push(default_entry)
+        return out
+    }
+    if client_id_match == 0 {
+        if client_id_filter is .Some(cid) {
+            if e.quotas.clients.get_cloned_str(cid) is .Some(cq) {
+                if cq.configured_produce || cq.configured_fetch {
+                    out.push(client_quota_entry(cid, cq))
+                }
+            }
+        }
+        return out
+    }
+    if client_id_match == 2 {
+        out.push(default_entry)
+        let names: Vec<str> = []
+        let keys = e.quotas.clients.keys_view()
+        let vals = e.quotas.clients.values_view()
+        for i in 0..keys.len() {
+            let cq = vals[i]
+            if cq.configured_produce || cq.configured_fetch {
+                names.push(keys[i].clone())
+            }
+        }
+        names.sort()
+        for i in 0..names.len() {
+            let name = names[i]
+            if e.quotas.clients.get_cloned_str(name) is .Some(cq) {
+                out.push(client_quota_entry(name, cq))
+            }
+        }
+        return out
+    }
+    out
+}
+
+pub fn BrokerEngine.alter_client_quota(
+    mut e: BrokerEngine,
+    req: ClientQuotaAlter,
+) -> i16 {
+    let is_produce = req.key == "producer_byte_rate"
+    let is_fetch = req.key == "consumer_byte_rate"
+    if !is_produce && !is_fetch {
+        return tailbird_types.ERR_INVALID_REQUEST
+    }
+    if !req.remove && !quota_rate_valid(req.value) {
+        return tailbird_types.ERR_INVALID_REQUEST
+    }
+    if req.validate_only {
+        return tailbird_types.ERR_NONE
+    }
+    let new_rate: i64 = if req.remove { DEFAULT_QUOTA_RATE } else { quota_rate_to_i64(req.value) }
+    if req.client_id is .Some(cid) {
+        let existing: ClientQuota = if e.quotas.clients.get_cloned_str(cid) is .Some(cq) {
+            cq
+        } else {
+            new_client_quota(e.quotas.default_produce_rate, e.quotas.default_fetch_rate)
+        }
+        let cp = if is_produce { !req.remove } else { existing.configured_produce }
+        let cf = if is_fetch { !req.remove } else { existing.configured_fetch }
+        let pr = if is_produce { new_rate } else { existing.produce_rate }
+        let fr = if is_fetch { new_rate } else { existing.fetch_rate }
+        if !cp && !cf {
+            let _ = e.quotas.clients.remove(cid)
+        } else {
+            e.quotas.clients.insert_str_view(cid, new_configured_client_quota(pr, fr, cp, cf))
+        }
+        return tailbird_types.ERR_NONE
+    }
+    if is_produce {
+        e.quotas.default_produce_rate = new_rate
+        e.quotas.default_configured_produce = !req.remove
+    } else {
+        e.quotas.default_fetch_rate = new_rate
+        e.quotas.default_configured_fetch = !req.remove
+    }
+    let names: Vec<str> = []
+    for k in e.quotas.clients.keys_view() {
+        names.push(k.clone())
+    }
+    for i in 0..names.len() {
+        let name = names[i]
+        if e.quotas.clients.get_cloned_str(name) is .Some(cq) {
+            let cp = cq.configured_produce
+            let cf = cq.configured_fetch
+            if (is_produce && !cp) || (is_fetch && !cf) {
+                let pr = if is_produce { new_rate } else { cq.produce_rate }
+                let fr = if is_fetch { new_rate } else { cq.fetch_rate }
+                e.quotas.clients.insert_str_view(name, new_configured_client_quota(pr, fr, cp, cf))
+            }
+        }
+    }
+    tailbird_types.ERR_NONE
+}
+
+pub fn BrokerEngine.record_client_quota_usage(
+    mut e: BrokerEngine,
+    client_id: str,
+    produce_bytes: u64,
+    fetch_bytes: u64,
+    now_ms: i64,
+) -> i32 {
+    let prod_cfg = e.quotas.default_configured_produce
+    let fetch_cfg = e.quotas.default_configured_fetch
+    let prod_rate = e.quotas.default_produce_rate
+    let fetch_rate = e.quotas.default_fetch_rate
+    if e.quotas.clients.get_view_str(client_id) is .Some(cq) {
+        if cq.configured_produce {
+            prod_cfg = true
+            prod_rate = cq.produce_rate
+        }
+        if cq.configured_fetch {
+            fetch_cfg = true
+            fetch_rate = cq.fetch_rate
+        }
+    }
+    if !prod_cfg && !fetch_cfg {
+        return 0
+    }
+    let burst_rate: i64 = 0
+    if prod_cfg && prod_rate > burst_rate {
+        burst_rate = prod_rate
+    }
+    if fetch_cfg && fetch_rate > burst_rate {
+        burst_rate = fetch_rate
+    }
+    let burst = if burst_rate > 1 { burst_rate } else { 1 }
+    let idx = e.quotas.clients.ensure_str(
+        client_id,
+        new_client_quota(e.quotas.default_produce_rate, e.quotas.default_fetch_rate),
+    )
+    let throttle_prod: i64 = 0
+    let throttle_fetch: i64 = 0
+    e.quotas.clients.with_value_mut(idx, |mut cq| {
+        if prod_cfg {
+            cq.produce_rate = prod_rate
+        }
+        if fetch_cfg {
+            cq.fetch_rate = fetch_rate
+        }
+        if cq.burst != burst {
+            if cq.produce_tokens > burst {
+                cq.produce_tokens = burst
+            }
+            if cq.fetch_tokens > burst {
+                cq.fetch_tokens = burst
+            }
+            cq.burst = burst
+        }
+        quota_refill(mut cq, now_ms)
+        let max_need: u64 = 9223372036854775807u64
+        if prod_cfg && prod_rate > 0 && produce_bytes > 0 {
+            let need: i64 = if produce_bytes > max_need { max_need.to_i64() } else { produce_bytes.to_i64() }
+            if cq.produce_tokens >= need {
+                cq.produce_tokens -= need
+            } else {
+                throttle_prod = quota_throttle_ms(need - cq.produce_tokens, prod_rate)
+            }
+        }
+        if fetch_cfg && fetch_rate > 0 && fetch_bytes > 0 {
+            let need: i64 = if fetch_bytes > max_need { max_need.to_i64() } else { fetch_bytes.to_i64() }
+            if cq.fetch_tokens >= need {
+                cq.fetch_tokens -= need
+            } else {
+                throttle_fetch = quota_throttle_ms(need - cq.fetch_tokens, fetch_rate)
+            }
+        }
+    })
+    let throttle = if throttle_prod >= throttle_fetch { throttle_prod } else { throttle_fetch }
+    if throttle <= 0 {
+        return 0
+    }
+    let max_i32: i64 = 2147483647
+    if throttle > max_i32 {
+        return max_i32.to_i32()
+    }
+    throttle.to_i32()
+}
+
+pub fn BrokerEngine.describe_producers(
+    e: BrokerEngine,
+    topic: str,
+    partition: i32,
+) -> DescribeProducersPartition {
+    let out: Vec<ActiveProducerInfo> = []
+    let error: i16 = tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+    if e.topics.get_view_str(topic) is .Some(ts) {
+        if partition >= 0 && partition < ts.config.partitions {
+            let p = ts.partitions[partition.to_u64()]
+            let pids = p.producers.keys_view()
+            let states = p.producers.values_view()
+            for i in 0..pids.len() {
+                let pid = pids[i]
+                let ps = states[i]
+                let epoch = if e.producer_epochs.get_cloned(pid) is .Some(ge) {
+                    ge
+                } else {
+                    ps.epoch
+                }
+                let last_seq: i32 = if ps.sequences.len() > 0 {
+                    ps.sequences[ps.sequences.len() - 1].last_sequence
+                } else {
+                    -1
+                }
+                let last_ts: i64 = -1
+                let bi = p.batches.len()
+                let found = false
+                while bi > 0 && !found {
+                    bi -= 1
+                    let b = p.batches[bi]
+                    if b.producer_id == pid && !b.is_control {
+                        last_ts = b.max_timestamp
+                        found = true
+                    }
+                }
+                let txn_start: i64 = -1
+                if e.producer_to_txn.get_view(pid) is .Some(tid) {
+                    for j in 0..p.ongoing.len() {
+                        if p.ongoing[j].transactional_id == tid {
+                            txn_start = p.ongoing[j].first_offset
+                            break
+                        }
+                    }
+                }
+                out.push(ActiveProducerInfo {
+                    producer_id: pid,
+                    producer_epoch: epoch.to_i32(),
+                    last_sequence: last_seq,
+                    last_timestamp: last_ts,
+                    current_txn_start_offset: txn_start,
+                })
+            }
+            out.sort_by { a, b => a.producer_id.cmp(b.producer_id) }
+            error = tailbird_types.ERR_NONE
+        }
+    }
+    DescribeProducersPartition { error_code: error, producers: out }
+}
+
+priv fn ensure_dlq_topic(mut e: BrokerEngine, source_topic: str) -> i16 {
+    let dlq = "$source_topic.dlq"
+    if e.topics.contains_str(dlq) {
+        return tailbird_types.ERR_NONE
+    }
+    let kind = tailbird_types.TopicKind.Replicated
+    if e.topics.get_view_str(source_topic) is .Some(ts) {
+        kind = ts.config.kind
+    }
+    e.create_topic(tailbird_types.TopicConfig {
+        name: dlq,
+        kind,
+        partitions: 1,
+    })
+}
+
+priv fn validate_txn(
+    txn_by_id: Map<str, TxnState>,
+    transactional_id: str,
+    producer_id: i64,
+    producer_epoch: i16,
+    require_active: bool,
+) -> i16 {
+    if txn_by_id.get_view_str(transactional_id) is .Some(txn) {
+        if txn.producer_id != producer_id {
+            return tailbird_types.ERR_INVALID_PRODUCER_ID_MAPPING
+        }
+        if txn.producer_epoch != producer_epoch {
+            return tailbird_types.ERR_INVALID_PRODUCER_EPOCH
+        }
+        if require_active && !txn.active {
+            return tailbird_types.ERR_INVALID_TXN_STATE
+        }
+        return tailbird_types.ERR_NONE
+    }
+    tailbird_types.ERR_INVALID_PRODUCER_ID_MAPPING
+}
+
+priv fn txn_add_partition(mut txn: TxnState, topic: str, partition: i32) -> bool {
+    let tidx = txn.partition_index.ensure_str(topic, Map.new())
+    let added: bool = true
+    txn.partition_index.with_value_mut(tidx, |mut parts| {
+        if parts.contains(partition) {
+            added = false
+        } else {
+            parts.insert(partition, true)
+        }
+    })
+    if added {
+        txn.partitions.push(TxnPartition { topic: topic.clone(), partition })
+    }
+    added
+}
+
+priv fn register_txn_partition(
+    mut txn_by_id: Map<str, TxnState>,
+    txn_id: str,
+    topic: str,
+    partition: i32,
+) {
+    if txn_by_id.index_of_str_opt(txn_id) is .Some(idx) {
+        txn_by_id.with_value_mut(idx, |mut txn| {
+            let _ = txn_add_partition(mut txn, topic, partition)
+        })
+    }
+}
+
+@inline
+priv fn seq_add(seq: i32, delta: i64) -> i32 {
+    let sum = seq.to_i64() + delta
+    (sum % 2147483648).to_i32()
+}
+
+@inline(never)
+priv fn prune_after_append(mut tstate: TopicState, pidx: u64) {
+    let delete_policy = match tstate.config.cleanup_policy {
+        .Delete | .CompactDelete => true,
+        .Compact => false,
+    }
+    if !delete_policy {
+        return
+    }
+    let limit = tstate.config.retention_bytes.to_u64()
+    let pruned = false
+    while tstate.partitions[pidx].batches.len() > 1
+        && tstate.partitions[pidx].total_bytes > limit
+    {
+        let removed_len = tstate.partitions[pidx].batches[0].raw_bytes.len()
+        tstate.partitions[pidx].batches.drop_front(1)
+        tstate.partitions[pidx].total_bytes -= removed_len
+        pruned = true
+    }
+    if pruned {
+        let first = tstate.partitions[pidx].batches[0].base_offset
+        if first > tstate.partitions[pidx].log_start_offset {
+            tstate.partitions[pidx].log_start_offset = first
+        }
+        let new_start = tstate.partitions[pidx].log_start_offset
+        tstate.partitions[pidx].aborted_txns.retain(|a| a.last_offset >= new_start)
+    }
+}
+
+@inline
+priv fn append_plain(
+    mut tstate: TopicState,
+    pidx: u64,
+    base_offset: i64,
+    batch_bytes: [u8],
+    record_count: u32,
+    base_ts: i64,
+    max_ts: i64,
+) -> i64 {
+    let raw: Vec<u8> = Vec.with_capacity_u8(batch_bytes.len())
+    raw.push_bytes(batch_bytes)
+    if raw.len() >= 8 {
+        raw.put_u64_be(0, base_offset.to_u64())
+    }
+    let raw_len = raw.len()
+    tstate.partitions[pidx].batches.push(tailbird_types.StoredBatch {
+        base_offset,
+        record_count,
+        producer_id: -1,
+        producer_epoch: -1,
+        base_sequence: -1,
+        base_timestamp: base_ts,
+        max_timestamp: max_ts,
+        is_transactional: false,
+        is_control: false,
+        is_aborted: false,
+        raw_bytes: raw,
+    })
+    tstate.partitions[pidx].total_bytes += raw_len
+    tstate.partitions[pidx].next_offset = base_offset + record_count.to_i64()
+    if tstate.config.retention_bytes >= 0 {
+        prune_after_append(mut tstate, pidx)
+    }
+    tstate.partitions[pidx].log_start_offset
+}
+
+@inline
+priv fn append_batch_and_prune(
+    mut tstate: TopicState,
+    pidx: u64,
+    base_offset: i64,
+    batch_bytes: [u8],
+    record_count: u32,
+    producer_id: i64,
+    producer_epoch: i16,
+    base_sequence: i32,
+    base_ts: i64,
+    max_ts: i64,
+    is_transactional: bool,
+) -> i64 {
+    let raw: Vec<u8> = Vec.with_capacity_u8(batch_bytes.len())
+    raw.push_bytes(batch_bytes)
+    if raw.len() >= 8 {
+        raw.put_u64_be(0, base_offset.to_u64())
+    }
+    let raw_len = raw.len()
+    tstate.partitions[pidx].batches.push(tailbird_types.StoredBatch {
+        base_offset,
+        record_count,
+        producer_id,
+        producer_epoch,
+        base_sequence,
+        base_timestamp: base_ts,
+        max_timestamp: max_ts,
+        is_transactional,
+        is_control: false,
+        is_aborted: false,
+        raw_bytes: raw,
+    })
+    tstate.partitions[pidx].total_bytes += raw_len
+    tstate.partitions[pidx].next_offset = base_offset + record_count.to_i64()
+    if tstate.config.retention_bytes >= 0 {
+        prune_after_append(mut tstate, pidx)
+    }
+    tstate.partitions[pidx].log_start_offset
+}
+
+@inline
+priv fn produce_plain_in_topic(
+    mut tstate: TopicState,
+    partition: i32,
+    batch_bytes: [u8],
+    record_count: u32,
+    base_ts: i64,
+    max_ts: i64,
+) -> ProduceResult {
+    if partition < 0 || partition >= tstate.config.partitions {
+        return produce_error(tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION)
+    }
+    let max_msg = tstate.config.max_message_bytes
+    if max_msg > 0 && batch_bytes.len() > max_msg.to_u64() {
+        return produce_error(tailbird_types.ERR_MESSAGE_TOO_LARGE)
+    }
+    let pidx = partition.to_u64()
+    let base_offset = tstate.partitions[pidx].next_offset
+    let new_start = append_plain(
+        mut tstate,
+        pidx,
+        base_offset,
+        batch_bytes,
+        record_count,
+        base_ts,
+        max_ts,
+    )
+    ProduceResult {
+        error_code: tailbird_types.ERR_NONE,
+        base_offset,
+        record_count,
+        log_start_offset: new_start,
+        log_append_time_ms: max_ts,
+        duplicate: false,
+    }
+}
+
+@inline(never)
+priv fn push_seq_record(mut out: Vec<SeqRecord>, rec: SeqRecord) {
+    out.push(rec)
+}
+
+@inline(never)
+priv fn push_ongoing_txn(mut out: Vec<OngoingTxn>, move txn: OngoingTxn) {
+    out.push(move txn)
+}
+
+@inline(never)
+priv fn push_txn_offset(mut out: Vec<i64>, off: i64) {
+    out.push(off)
+}
+
+@inline(never)
+priv fn put_producer_state(mut producers: Map<i64, ProducerState>, pid: i64, move ps: ProducerState) {
+    producers.insert(pid, move ps)
+}
+
+priv fn produce_in_topic(
+    mut tstate: TopicState,
+    topic: str,
+    partition: i32,
+    batch_bytes: [u8],
+    record_count: u32,
+    producer_id: i64,
+    producer_epoch: i16,
+    base_sequence: i32,
+    base_ts: i64,
+    max_ts: i64,
+    is_transactional: bool,
+    mut producer_epochs: Map<i64, i16>,
+    producer_to_txn: Map<i64, str>,
+    mut txn_by_id: Map<str, TxnState>,
+) -> ProduceResult {
+    if partition < 0 || partition >= tstate.config.partitions {
+        return produce_error(tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION)
+    }
+    let max_msg = tstate.config.max_message_bytes
+    if max_msg > 0 && batch_bytes.len() > max_msg.to_u64() {
+        return produce_error(tailbird_types.ERR_MESSAGE_TOO_LARGE)
+    }
+    let pidx = partition.to_u64()
+    let base_offset = tstate.partitions[pidx].next_offset
+    let log_start = tstate.partitions[pidx].log_start_offset
+
+    let txn_id: view str = ""
+    if is_transactional {
+        if producer_id < 0 {
+            return produce_error(tailbird_types.ERR_INVALID_PRODUCER_ID_MAPPING)
+        }
+        if producer_to_txn.get_view(producer_id) is .Some(tid) {
+            let txn_err = validate_txn(txn_by_id, tid, producer_id, producer_epoch, true)
+            if txn_err != tailbird_types.ERR_NONE {
+                return produce_error(txn_err)
+            }
+            txn_id = tid
+        } else {
+            return produce_error(tailbird_types.ERR_INVALID_PRODUCER_ID_MAPPING)
+        }
+    }
+
+    let existing_same = false
+    let last_seq: i32 = -1
+    if producer_id >= 0 {
+        if producer_epoch < 0 {
+            return produce_error(tailbird_types.ERR_INVALID_PRODUCER_EPOCH)
+        }
+        if producer_epochs.get_cloned(producer_id) is .Some(ge) {
+            if producer_epoch < ge {
+                return produce_error(tailbird_types.ERR_INVALID_PRODUCER_EPOCH)
+            }
+        }
+        if tstate.partitions[pidx].producers.get_view(producer_id) is .Some(existing) {
+            if producer_epoch < existing.epoch {
+                return produce_error(tailbird_types.ERR_INVALID_PRODUCER_EPOCH)
+            }
+            if producer_epoch == existing.epoch {
+                existing_same = true
+                if base_sequence >= 0 {
+                    let ls = seq_add(base_sequence, record_count.to_i64() - 1)
+                    last_seq = ls
+                    for i in 0..existing.sequences.len() {
+                        let s = existing.sequences[i]
+                        if s.base_sequence == base_sequence && s.last_sequence == ls {
+                            return ProduceResult {
+                                error_code: tailbird_types.ERR_DUPLICATE_SEQUENCE_NUMBER,
+                                base_offset: s.base_offset,
+                                record_count,
+                                log_start_offset: log_start,
+                                log_append_time_ms: max_ts,
+                                duplicate: true,
+                            }
+                        }
+                    }
+                    if base_sequence != existing.next_sequence {
+                        return produce_error(tailbird_types.ERR_OUT_OF_ORDER_SEQUENCE_NUMBER)
+                    }
+                }
+            }
+        }
+        if base_sequence >= 0 && !existing_same {
+            if base_sequence != 0 {
+                return produce_error(tailbird_types.ERR_OUT_OF_ORDER_SEQUENCE_NUMBER)
+            }
+            last_seq = seq_add(base_sequence, record_count.to_i64() - 1)
+        }
+    }
+
+    if producer_id >= 0 {
+        let ps = if existing_same {
+            tstate.partitions[pidx].producers.remove(producer_id) ?? ProducerState {
+                epoch: producer_epoch,
+                next_sequence: 0,
+                sequences: [],
+            }
+        } else {
+            let _ = tstate.partitions[pidx].producers.remove(producer_id)
+            ProducerState {
+                epoch: producer_epoch,
+                next_sequence: 0,
+                sequences: [],
+            }
+        }
+        if base_sequence >= 0 {
+            let rec = SeqRecord {
+                base_sequence,
+                last_sequence: last_seq,
+                base_offset,
+                record_count,
+            }
+            if ps.sequences.len() < 5 {
+                push_seq_record(mut ps.sequences, rec)
+            } else {
+                for j in 0..4 {
+                    ps.sequences[j] = ps.sequences[j + 1]
+                }
+                ps.sequences[4] = rec
+            }
+            ps.next_sequence = seq_add(last_seq, 1)
+        }
+        put_producer_state(mut tstate.partitions[pidx].producers, producer_id, move ps)
+        producer_epochs.insert(producer_id, producer_epoch)
+    }
+
+    if is_transactional {
+        register_txn_partition(mut txn_by_id, txn_id, topic, partition)
+        let ongoing_found = for i in 0..tstate.partitions[pidx].ongoing.len() {
+            if tstate.partitions[pidx].ongoing[i].transactional_id == txn_id {
+                break true
+            }
+        } else {
+            false
+        }
+        if !ongoing_found {
+            push_ongoing_txn(mut tstate.partitions[pidx].ongoing, OngoingTxn {
+                transactional_id: txn_id.to_owned(),
+                first_offset: base_offset,
+            })
+        }
+        let bidx = tstate.partitions[pidx].batch_txn_offsets.ensure_str(txn_id, [])
+        tstate.partitions[pidx].batch_txn_offsets.with_value_mut(bidx, |mut offsets| {
+            push_txn_offset(mut offsets, base_offset)
+        })
+    }
+
+    let new_start = append_batch_and_prune(
+        mut tstate,
+        pidx,
+        base_offset,
+        batch_bytes,
+        record_count,
+        producer_id,
+        producer_epoch,
+        base_sequence,
+        base_ts,
+        max_ts,
+        is_transactional,
+    )
+
+    ProduceResult {
+        error_code: tailbird_types.ERR_NONE,
+        base_offset,
+        record_count,
+        log_start_offset: new_start,
+        log_append_time_ms: max_ts,
+        duplicate: false,
+    }
+}
+
+@inline(never)
+priv fn resolve_produce_topic(mut e: BrokerEngine, topic: str) -> (i16, u64) {
+    if broker_topic_index(mut e, topic) is .Some(found) {
+        return (tailbird_types.ERR_NONE, found)
+    }
+    if !e.config.auto_create_topics {
+        return (tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION, 0)
+    }
+    let create_err = e.create_topic(tailbird_types.TopicConfig {
+        name: topic.clone(),
+        kind: e.config.default_topic_kind,
+    })
+    if create_err != tailbird_types.ERR_NONE {
+        return (create_err, 0)
+    }
+    if broker_topic_index(mut e, topic) is .Some(created) {
+        return (tailbird_types.ERR_NONE, created)
+    }
+    (tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION, 0)
+}
+
+@inline(never)
+priv fn produce_with_producer(
+    mut e: BrokerEngine,
+    tidx: u64,
+    topic: str,
+    partition: i32,
+    batch_bytes: [u8],
+    record_count: u32,
+    producer_id: i64,
+    producer_epoch: i16,
+    base_sequence: i32,
+    base_ts: i64,
+    max_ts: i64,
+    is_transactional: bool,
+) -> ProduceResult {
+    let producer_epochs = std.mem.take(mut e.producer_epochs)
+    let producer_to_txn = std.mem.take(mut e.producer_to_txn)
+    let txn_by_id = std.mem.take(mut e.txn_by_id)
+    let slots = e.topics.values_view_mut()
+    let res = produce_in_topic(
+        mut slots[tidx],
+        topic,
+        partition,
+        batch_bytes,
+        record_count,
+        producer_id,
+        producer_epoch,
+        base_sequence,
+        base_ts,
+        max_ts,
+        is_transactional,
+        mut producer_epochs,
+        producer_to_txn,
+        mut txn_by_id,
+    )
+    std.mem.replace(mut e.producer_epochs, move producer_epochs)
+    std.mem.replace(mut e.producer_to_txn, move producer_to_txn)
+    std.mem.replace(mut e.txn_by_id, move txn_by_id)
+    res
+}
+
+@inline(never)
+pub fn BrokerEngine.produce(
+    mut e: BrokerEngine,
+    topic: str,
+    partition: i32,
+    batch_bytes: [u8],
+    record_count: u32,
+    producer_id: i64,
+    producer_epoch: i16,
+    base_sequence: i32,
+    base_ts: i64,
+    max_ts: i64,
+    is_transactional: bool,
+) -> ProduceResult {
+    if record_count == 0 {
+        return produce_error(tailbird_types.ERR_INVALID_REQUEST)
+    }
+    let tidx = if e.cached_topic_valid && e.cached_topic == topic {
+        e.cached_topic_idx
+    } else {
+        let resolved = resolve_produce_topic(mut e, topic)
+        if resolved.0 != tailbird_types.ERR_NONE {
+            return produce_error(resolved.0)
+        }
+        resolved.1
+    }
+    if producer_id < 0 && !is_transactional {
+        let slots = e.topics.values_view_mut()
+        return produce_plain_in_topic(mut slots[tidx], partition, batch_bytes, record_count, base_ts, max_ts)
+    }
+    produce_with_producer(
+        mut e,
+        tidx,
+        topic,
+        partition,
+        batch_bytes,
+        record_count,
+        producer_id,
+        producer_epoch,
+        base_sequence,
+        base_ts,
+        max_ts,
+        is_transactional,
+    )
+}
+
+@inline
+priv fn find_first_batch_idx(batches: Vec<tailbird_types.StoredBatch>, target_offset: i64) -> u64 {
+    let hi = batches.len()
+    if hi == 0 {
+        return 0
+    }
+    let first = batches[0]
+    if target_offset < first.base_offset + first.record_count.to_i64() {
+        return 0
+    }
+    let last = batches[hi - 1]
+    if target_offset >= last.base_offset + last.record_count.to_i64() {
+        return hi
+    }
+    let lo: u64 = 1
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let b = batches[mid]
+        if b.base_offset + b.record_count.to_i64() <= target_offset {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+@inline
+priv fn find_batch_by_base_offset(batches: Vec<tailbird_types.StoredBatch>, base_offset: i64) -> i64 {
+    let lo: u64 = 0
+    let hi: u64 = batches.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let bo = batches[mid].base_offset
+        if bo < base_offset {
+            lo = mid + 1
+        } else if bo > base_offset {
+            hi = mid
+        } else {
+            return mid.to_i64()
+        }
+    }
+    -1
+}
+
+@inline(never)
+priv fn fetch_topic_uncached(e: BrokerEngine, topic: str) -> Option<view TopicState> {
+    e.topics.get_view_str(topic)
+}
+
+@inline
+priv fn clone_stored_batch(b: tailbird_types.StoredBatch) -> tailbird_types.StoredBatch {
+    let blen = b.raw_bytes.len()
+    let rb: Vec<u8> = Vec.with_capacity_u8(blen)
+    rb.push_bytes(b.raw_bytes)
+    tailbird_types.StoredBatch {
+        base_offset: b.base_offset,
+        record_count: b.record_count,
+        producer_id: b.producer_id,
+        producer_epoch: b.producer_epoch,
+        base_sequence: b.base_sequence,
+        base_timestamp: b.base_timestamp,
+        max_timestamp: b.max_timestamp,
+        is_transactional: b.is_transactional,
+        is_control: b.is_control,
+        is_aborted: b.is_aborted,
+        raw_bytes: rb,
+    }
+}
+
+@inline(never)
+priv fn fetch_isolated(
+    p: PartitionState,
+    fetch_offset: i64,
+    max_bytes: i32,
+    hwm: i64,
+    lso: i64,
+    log_start: i64,
+) -> FetchResult {
+    let out: Vec<tailbird_types.StoredBatch> = []
+    if fetch_offset < hwm {
+        let remaining: u64 = max_bytes.to_u64()
+        let start_idx = find_first_batch_idx(p.batches, fetch_offset)
+        let batch_count = p.batches.len()
+        out = Vec.with_capacity(batch_count - start_idx)
+        for b in p.batches[start_idx..] {
+            if b.base_offset >= lso || b.base_offset + b.record_count.to_i64() > lso {
+                break
+            }
+            if b.is_control || b.is_aborted {
+                continue
+            }
+            let blen = b.raw_bytes.len()
+            if blen > remaining {
+                break
+            }
+            remaining -= blen
+            out.push(clone_stored_batch(b))
+        }
+    }
+    let aborted: Vec<AbortedTxn> = if p.aborted_txns.len() > 0 {
+        Vec.with_capacity(p.aborted_txns.len())
+    } else {
+        []
+    }
+    for i in 0..p.aborted_txns.len() {
+        let a = p.aborted_txns[i]
+        if a.last_offset >= fetch_offset && a.first_offset < lso {
+            aborted.push(a)
+        }
+    }
+    if aborted.len() > 1 {
+        aborted.sort_by { a, b => a.first_offset.cmp(b.first_offset) }
+    }
+    FetchResult {
+        error_code: tailbird_types.ERR_NONE,
+        batches: out,
+        high_watermark: hwm,
+        last_stable_offset: lso,
+        log_start_offset: log_start,
+        aborted_transactions: aborted,
+    }
+}
+
+pub fn BrokerEngine.fetch(
+    e: BrokerEngine,
+    topic: str,
+    partition: i32,
+    fetch_offset: i64,
+    max_bytes: i32,
+    isolation_level: i32,
+) -> FetchResult {
+    if max_bytes <= 0 {
+        return fetch_error(tailbird_types.ERR_INVALID_FETCH_SIZE)
+    }
+    if isolation_level != 0 && isolation_level != 1 {
+        return fetch_error(tailbird_types.ERR_INVALID_REQUEST)
+    }
+    let topic_opt: Option<view TopicState> = if e.cached_topic_valid && e.cached_topic == topic {
+        let tv = e.topics.values_view()
+        if e.cached_topic_idx < tv.len() {
+            .Some(tv[e.cached_topic_idx])
+        } else {
+            .None
+        }
+    } else {
+        fetch_topic_uncached(e, topic)
+    }
+    let .Some(ts) = topic_opt else {
+        return fetch_error(tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION)
+    }
+    if partition < 0 || partition >= ts.config.partitions {
+        return fetch_error(tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION)
+    }
+    let p = ts.partitions[partition.to_u64()]
+    let hwm = p.next_offset
+    let lso = partition_lso(p)
+    let log_start = p.log_start_offset
+    if fetch_offset < log_start || fetch_offset > hwm {
+        return FetchResult {
+            error_code: tailbird_types.ERR_OFFSET_OUT_OF_RANGE,
+            batches: [],
+            high_watermark: hwm,
+            last_stable_offset: lso,
+            log_start_offset: log_start,
+            aborted_transactions: [],
+        }
+    }
+    if isolation_level == 1 {
+        return fetch_isolated(p, fetch_offset, max_bytes, hwm, lso, log_start)
+    }
+    let out: Vec<tailbird_types.StoredBatch> = []
+    if fetch_offset < hwm {
+        let batch_count = p.batches.len()
+        let start_idx = if batch_count > 0 {
+            let first = p.batches[0]
+            if fetch_offset < first.base_offset + first.record_count.to_i64() {
+                0
+            } else {
+                find_first_batch_idx(p.batches, fetch_offset)
+            }
+        } else {
+            0
+        }
+        out = Vec.with_capacity(batch_count - start_idx)
+        if max_bytes.to_u64() >= p.total_bytes {
+            for b in p.batches[start_idx..] {
+                out.push(clone_stored_batch(b))
+            }
+        } else {
+            let remaining: u64 = max_bytes.to_u64()
+            for b in p.batches[start_idx..] {
+                let blen = b.raw_bytes.len()
+                if blen > remaining {
+                    break
+                }
+                remaining -= blen
+                out.push(clone_stored_batch(b))
+            }
+        }
+    }
+    FetchResult {
+        error_code: tailbird_types.ERR_NONE,
+        batches: out,
+        high_watermark: hwm,
+        last_stable_offset: lso,
+        log_start_offset: log_start,
+        aborted_transactions: [],
+    }
+}
+
+priv fn list_offset_error(code: i16) -> ListOffsetResult {
+    ListOffsetResult {
+        error_code: code,
+        timestamp: -1,
+        offset: -1,
+        log_start_offset: -1,
+    }
+}
+
+pub fn BrokerEngine.list_offsets(
+    e: BrokerEngine,
+    topic: str,
+    partition: i32,
+    timestamp: i64,
+) -> ListOffsetResult {
+    if timestamp < -3 {
+        return list_offset_error(tailbird_types.ERR_INVALID_TIMESTAMP)
+    }
+    if e.topics.get_view_str(topic) is .Some(ts) {
+        if partition < 0 || partition >= ts.config.partitions {
+            return list_offset_error(tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION)
+        }
+        let p = ts.partitions[partition.to_u64()]
+        if timestamp == -2 {
+            return ListOffsetResult {
+                error_code: tailbird_types.ERR_NONE,
+                timestamp: -1,
+                offset: p.log_start_offset,
+                log_start_offset: p.log_start_offset,
+            }
+        }
+        if timestamp == -1 {
+            return ListOffsetResult {
+                error_code: tailbird_types.ERR_NONE,
+                timestamp: -1,
+                offset: p.next_offset,
+                log_start_offset: p.log_start_offset,
+            }
+        }
+        let found: i64 = -1
+        let found_ts: i64 = -1
+        let start_idx = find_first_batch_idx(p.batches, p.log_start_offset)
+        if timestamp == -3 {
+            for i in start_idx..p.batches.len() {
+                let b = p.batches[i]
+                let batch_end = b.base_offset + b.record_count.to_i64()
+                if batch_end <= p.log_start_offset {
+                    continue
+                }
+                if !b.is_control && b.max_timestamp > found_ts {
+                    found_ts = b.max_timestamp
+                    found = if b.base_offset < p.log_start_offset {
+                        p.log_start_offset
+                    } else {
+                        b.base_offset
+                    }
+                }
+            }
+            return ListOffsetResult {
+                error_code: tailbird_types.ERR_NONE,
+                timestamp: found_ts,
+                offset: found,
+                log_start_offset: p.log_start_offset,
+            }
+        }
+        for i in start_idx..p.batches.len() {
+            let b = p.batches[i]
+            let batch_end = b.base_offset + b.record_count.to_i64()
+            if batch_end <= p.log_start_offset {
+                continue
+            }
+            if !b.is_control && b.max_timestamp >= timestamp {
+                found = if b.base_offset < p.log_start_offset {
+                    p.log_start_offset
+                } else {
+                    b.base_offset
+                }
+                found_ts = b.max_timestamp
+                break
+            }
+        }
+        return ListOffsetResult {
+            error_code: tailbird_types.ERR_NONE,
+            timestamp: found_ts,
+            offset: found,
+            log_start_offset: p.log_start_offset,
+        }
+    }
+    list_offset_error(tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION)
+}
+
+@inline
+priv fn delete_records_in_partition(mut ts: TopicState, partition: i32, before_offset: i64) -> i64 {
+    if partition < 0 || partition >= ts.config.partitions {
+        return -1
+    }
+    let pidx = partition.to_u64()
+    let old_start = ts.partitions[pidx].log_start_offset
+    let new_start = before_offset
+    if new_start < old_start {
+        new_start = old_start
+    }
+    if new_start > ts.partitions[pidx].next_offset {
+        new_start = ts.partitions[pidx].next_offset
+    }
+    if new_start > old_start {
+        let start_idx = find_first_batch_idx(ts.partitions[pidx].batches, new_start)
+        if start_idx > 0 {
+            let removed: u64 = 0
+            for i in 0..start_idx {
+                removed += ts.partitions[pidx].batches[i].raw_bytes.len()
+            }
+            ts.partitions[pidx].batches.drop_front(start_idx)
+            ts.partitions[pidx].total_bytes -= removed
+        }
+        ts.partitions[pidx].log_start_offset = new_start
+        ts.partitions[pidx].aborted_txns.retain(|a| a.last_offset >= new_start)
+    }
+    new_start
+}
+
+pub fn BrokerEngine.delete_records(
+    mut e: BrokerEngine,
+    topic: str,
+    partition: i32,
+    before_offset: i64,
+) -> i64 {
+    if before_offset < 0 {
+        return -1
+    }
+    let .Some(tidx) = broker_topic_index(mut e, topic) else {
+        return -1
+    }
+    let slots = e.topics.values_view_mut()
+    delete_records_in_partition(mut slots[tidx], partition, before_offset)
+}
+
+priv fn apply_retention_in_partition(mut ts: TopicState, partition: i32, now_ms: i64) -> i64 {
+    if partition < 0 || partition >= ts.config.partitions {
+        return -1
+    }
+    let pidx = partition.to_u64()
+    let old_start = ts.partitions[pidx].log_start_offset
+    let delete_policy = match ts.config.cleanup_policy {
+        .Delete | .CompactDelete => true,
+        .Compact => false,
+    }
+    let dropped = false
+    if delete_policy && ts.config.retention_ms >= 0 {
+        let cutoff = if now_ms < std.i64.MIN + ts.config.retention_ms {
+            std.i64.MIN
+        } else {
+            now_ms - ts.config.retention_ms
+        }
+        let last_idx = ts.partitions[pidx].batches.len()
+        if last_idx > 0 {
+            let read: u64 = 0
+            let write: u64 = 0
+            let removed: u64 = 0
+            while read < last_idx {
+                let b = ts.partitions[pidx].batches[read]
+                let keep = b.max_timestamp >= cutoff || read + 1 == last_idx
+                if keep {
+                    if write != read {
+                        ts.partitions[pidx].batches.swap(write, read)
+                    }
+                    write += 1
+                } else {
+                    removed += b.raw_bytes.len()
+                    dropped = true
+                }
+                read += 1
+            }
+            if write < last_idx {
+                ts.partitions[pidx].batches.truncate(write)
+                ts.partitions[pidx].total_bytes -= removed
+            }
+        }
+    }
+    if delete_policy && ts.config.retention_bytes >= 0 && ts.partitions[pidx].batches.len() > 0 {
+        let limit = ts.config.retention_bytes.to_u64()
+        let batch_len = ts.partitions[pidx].batches.len()
+        let drop_count: u64 = 0
+        while ts.partitions[pidx].total_bytes > limit && drop_count + 1 < batch_len {
+            ts.partitions[pidx].total_bytes -= ts.partitions[pidx].batches[drop_count].raw_bytes.len()
+            drop_count += 1
+            dropped = true
+        }
+        if drop_count > 0 {
+            ts.partitions[pidx].batches.drop_front(drop_count)
+        }
+    }
+    if dropped {
+        if ts.partitions[pidx].batches.len() > 0 {
+            let first = ts.partitions[pidx].batches[0].base_offset
+            if first > ts.partitions[pidx].log_start_offset {
+                ts.partitions[pidx].log_start_offset = first
+            }
+        } else {
+            ts.partitions[pidx].log_start_offset = ts.partitions[pidx].next_offset
+        }
+    }
+    let new_start = ts.partitions[pidx].log_start_offset
+    if new_start > old_start {
+        ts.partitions[pidx].aborted_txns.retain(|a| a.last_offset >= new_start)
+    }
+    new_start
+}
+
+pub fn BrokerEngine.apply_retention(
+    mut e: BrokerEngine,
+    topic: str,
+    partition: i32,
+    now_ms: i64,
+) -> i64 {
+    let .Some(tidx) = e.topics.index_of_str_opt(topic) else {
+        return -1
+    }
+    let out: i64 = -1
+    e.topics.with_value_mut(tidx, |mut ts| {
+        out = apply_retention_in_partition(mut ts, partition, now_ms)
+    })
+    out
+}
+
+priv fn init_producer_error(code: i16, txn_timeout_ms: i32) -> InitProducerIdResult {
+    InitProducerIdResult {
+        error_code: code,
+        producer_id: -1,
+        producer_epoch: -1,
+        txn_timeout_ms,
+    }
+}
+
+pub fn BrokerEngine.init_producer_id(
+    mut e: BrokerEngine,
+    transactional_id: Option<str>,
+    txn_timeout_ms: i32,
+    producer_id: i64,
+    producer_epoch: i16,
+) -> InitProducerIdResult {
+    if transactional_id is .Some(tid_view) {
+        if txn_timeout_ms <= 0 {
+            return init_producer_error(tailbird_types.ERR_INVALID_TRANSACTION_TIMEOUT, txn_timeout_ms)
+        }
+        if tid_view.len() == 0 {
+            return init_producer_error(tailbird_types.ERR_INVALID_REQUEST, txn_timeout_ms)
+        }
+        let tid = tid_view.clone()
+        let has_existing = false
+        let old_pid: i64 = -1
+        let old_epoch: i16 = -1
+        if e.txn_by_id.get_view_str(tid) is .Some(existing) {
+            has_existing = true
+            old_pid = existing.producer_id
+            old_epoch = existing.producer_epoch
+        }
+        let pid = producer_id
+        let ep = producer_epoch
+        if has_existing {
+            if pid >= 0 && pid != old_pid {
+                return init_producer_error(tailbird_types.ERR_INVALID_PRODUCER_ID_MAPPING, txn_timeout_ms)
+            }
+            if pid < 0 {
+                pid = old_pid
+            }
+            if ep < 0 || ep == old_epoch {
+                if old_epoch >= 32767 {
+                    return init_producer_error(tailbird_types.ERR_INVALID_PRODUCER_EPOCH, txn_timeout_ms)
+                }
+                ep = old_epoch + 1
+            } else if ep < old_epoch {
+                return init_producer_error(tailbird_types.ERR_INVALID_PRODUCER_EPOCH, txn_timeout_ms)
+            }
+        } else {
+            if pid < 0 {
+                pid = e.next_producer_id
+                e.next_producer_id += 1
+            } else if e.producer_epochs.contains(pid) {
+                return init_producer_error(tailbird_types.ERR_INVALID_PRODUCER_ID_MAPPING, txn_timeout_ms)
+            }
+            if ep < 0 {
+                ep = 0
+            }
+        }
+        if e.producer_to_txn.get_view(pid) is .Some(other_tid) {
+            if other_tid != tid {
+                return init_producer_error(tailbird_types.ERR_INVALID_PRODUCER_ID_MAPPING, txn_timeout_ms)
+            }
+        }
+        if has_existing {
+            let .Some(existing) = e.txn_by_id.remove(tid) else {
+                return init_producer_error(tailbird_types.ERR_INVALID_PRODUCER_ID_MAPPING, txn_timeout_ms)
+            }
+            if existing.active {
+                let topics = std.mem.take(mut e.topics)
+                let _ = finish_txn_partitions(mut topics, existing, false)
+                std.mem.replace(mut e.topics, move topics)
+                let _ = e.producer_to_txn.remove(existing.producer_id)
+            }
+        }
+        e.txn_by_id.insert(tid.clone(), TxnState {
+            transactional_id: tid.clone(),
+            producer_id: pid,
+            producer_epoch: ep,
+            timeout_ms: txn_timeout_ms,
+            start_time_ms: current_time_ms(),
+            active: true,
+            partitions: [],
+            partition_index: Map.new(),
+            offsets: Map.new(),
+        })
+        e.producer_to_txn.insert(pid, tid)
+        e.producer_epochs.insert(pid, ep)
+        if pid >= e.next_producer_id {
+            e.next_producer_id = pid + 1
+        }
+        return InitProducerIdResult {
+            error_code: tailbird_types.ERR_NONE,
+            producer_id: pid,
+            producer_epoch: ep,
+            txn_timeout_ms,
+        }
+    }
+    if producer_id >= 0 && e.producer_to_txn.contains(producer_id) {
+        return init_producer_error(tailbird_types.ERR_INVALID_PRODUCER_ID_MAPPING, txn_timeout_ms)
+    }
+    let has_epoch = false
+    let current_epoch: i16 = -1
+    if producer_id >= 0 && e.producer_epochs.get_cloned(producer_id) is .Some(cur) {
+        has_epoch = true
+        current_epoch = cur
+    }
+    let pid = producer_id
+    let ep = producer_epoch
+    if pid < 0 {
+        pid = e.next_producer_id
+        e.next_producer_id += 1
+        if ep < 0 {
+            ep = 0
+        }
+    } else if has_epoch {
+        if ep < 0 || ep == current_epoch {
+            if current_epoch >= 32767 {
+                return init_producer_error(tailbird_types.ERR_INVALID_PRODUCER_EPOCH, txn_timeout_ms)
+            }
+            ep = current_epoch + 1
+        } else if ep < current_epoch {
+            return init_producer_error(tailbird_types.ERR_INVALID_PRODUCER_EPOCH, txn_timeout_ms)
+        }
+    } else if ep < 0 {
+        ep = 0
+    }
+    e.producer_epochs.insert(pid, ep)
+    if pid >= e.next_producer_id {
+        e.next_producer_id = pid + 1
+    }
+    InitProducerIdResult {
+        error_code: tailbird_types.ERR_NONE,
+        producer_id: pid,
+        producer_epoch: ep,
+        txn_timeout_ms,
+    }
+}
+
+pub fn BrokerEngine.add_partitions_to_txn(
+    mut e: BrokerEngine,
+    transactional_id: str,
+    producer_id: i64,
+    producer_epoch: i16,
+    partitions: Vec<tailbird_types.TopicPartition>,
+) -> i16 {
+    let err = validate_txn(e.txn_by_id, transactional_id, producer_id, producer_epoch, false)
+    if err != tailbird_types.ERR_NONE {
+        return err
+    }
+    for i in 0..partitions.len() {
+        let tp = partitions[i]
+        if e.topics.get_view_str(tp.topic) is .Some(ts) {
+            if tp.partition < 0 || tp.partition >= ts.config.partitions {
+                return tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+            }
+        } else {
+            return tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+        }
+    }
+    let .Some(txn_idx) = e.txn_by_id.index_of_str_opt(transactional_id) else {
+        return tailbird_types.ERR_INVALID_PRODUCER_ID_MAPPING
+    }
+    e.txn_by_id.with_value_mut(txn_idx, |mut txn| {
+        if !txn.active {
+            txn.active = true
+            txn.start_time_ms = current_time_ms()
+            txn.partitions = []
+            txn.partition_index = Map.new()
+            txn.offsets = Map.new()
+        }
+        for i in 0..partitions.len() {
+            let tp = partitions[i]
+            let _ = txn_add_partition(mut txn, tp.topic, tp.partition)
+        }
+    })
+    tailbird_types.ERR_NONE
+}
+
+priv fn txn_put_offset(
+    mut txn_by_id: Map<str, TxnState>,
+    transactional_id: str,
+    group_id: str,
+    topic: str,
+    partition: i32,
+    offset: i64,
+) -> i16 {
+    let .Some(txn_idx) = txn_by_id.index_of_str_opt(transactional_id) else {
+        return tailbird_types.ERR_INVALID_PRODUCER_ID_MAPPING
+    }
+    txn_by_id.with_value_mut(txn_idx, |mut txn| {
+        let gi = txn.offsets.ensure_str(group_id, Map.new())
+        txn.offsets.with_value_mut(gi, |mut topics| {
+            let ti = topics.ensure_str(topic, Map.new())
+            topics.with_value_mut(ti, |mut parts| {
+                parts.insert(partition, offset)
+            })
+        })
+    })
+    tailbird_types.ERR_NONE
+}
+
+pub fn BrokerEngine.add_offsets_to_txn(
+    mut e: BrokerEngine,
+    transactional_id: str,
+    producer_id: i64,
+    producer_epoch: i16,
+    group_id: str,
+    topic: str,
+    partition: i32,
+    offset: i64,
+) -> i16 {
+    let err = validate_txn(e.txn_by_id, transactional_id, producer_id, producer_epoch, true)
+    if err != tailbird_types.ERR_NONE {
+        return err
+    }
+    if group_id.len() == 0 {
+        return tailbird_types.ERR_INVALID_GROUP_ID
+    }
+    txn_put_offset(
+        mut e.txn_by_id,
+        transactional_id,
+        group_id,
+        topic,
+        partition,
+        offset,
+    )
+}
+
+pub fn BrokerEngine.txn_offset_commit(
+    mut e: BrokerEngine,
+    transactional_id: str,
+    producer_id: i64,
+    producer_epoch: i16,
+    group_id: str,
+    topic: str,
+    partition: i32,
+    offset: i64,
+) -> i16 {
+    let err = validate_txn(e.txn_by_id, transactional_id, producer_id, producer_epoch, true)
+    if err != tailbird_types.ERR_NONE {
+        return err
+    }
+    if group_id.len() == 0 {
+        return tailbird_types.ERR_INVALID_GROUP_ID
+    }
+    if offset < 0 {
+        return tailbird_types.ERR_OFFSET_OUT_OF_RANGE
+    }
+    if e.topics.get_view_str(topic) is .Some(ts) {
+        if partition < 0 || partition >= ts.config.partitions {
+            return tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+        }
+    } else {
+        return tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+    }
+    txn_put_offset(
+        mut e.txn_by_id,
+        transactional_id,
+        group_id,
+        topic,
+        partition,
+        offset,
+    )
+}
+
+priv fn group_offset_put(
+    mut offsets: Map<str, Map<str, Map<i32, OffsetValue>>>,
+    group_id: str,
+    topic: str,
+    partition: i32,
+    offset: i64,
+    metadata: str,
+) {
+    let gi = offsets.ensure_str(group_id, Map.new())
+    offsets.with_value_mut(gi, |mut topics| {
+        let ti = topics.ensure_str(topic, Map.new())
+        topics.with_value_mut(ti, |mut parts| {
+            parts.insert(partition, OffsetValue { offset: offset, metadata: metadata.clone() })
+        })
+    })
+}
+
+pub fn BrokerEngine.end_txn(
+    mut e: BrokerEngine,
+    transactional_id: str,
+    producer_id: i64,
+    producer_epoch: i16,
+    committed: bool,
+) -> EndTxnResult {
+    let err = validate_txn(e.txn_by_id, transactional_id, producer_id, producer_epoch, true)
+    if err != tailbird_types.ERR_NONE {
+        return EndTxnResult {
+            error_code: err,
+            committed,
+            control_offset: -1,
+        }
+    }
+    let .Some(txn_idx) = e.txn_by_id.index_of_str_opt(transactional_id) else {
+        return EndTxnResult {
+            error_code: tailbird_types.ERR_INVALID_PRODUCER_ID_MAPPING,
+            committed,
+            control_offset: -1,
+        }
+    }
+    let topics = std.mem.take(mut e.topics)
+    let group_offsets = std.mem.take(mut e.group_offsets)
+    let committed_groups: Vec<str> = []
+    let control_offset: i64 = -1
+    e.txn_by_id.with_value_mut(txn_idx, |mut txn| {
+        control_offset = finish_txn_partitions(mut topics, txn, committed)
+        if committed {
+            let gkeys = txn.offsets.keys_view()
+            let gvals = txn.offsets.values_view()
+            for gi in 0..gkeys.len() {
+                let gid = gkeys[gi]
+                let tmap = gvals[gi]
+                let tkeys = tmap.keys_view()
+                let tvals = tmap.values_view()
+                let group_committed = false
+                for ti in 0..tkeys.len() {
+                    let topic_name = tkeys[ti]
+                    if topic_name.len() > 0 {
+                        let pmap = tvals[ti]
+                        let pkeys = pmap.keys_view()
+                        let pvals = pmap.values_view()
+                        for pi in 0..pkeys.len() {
+                            let off = pvals[pi]
+                            if off >= 0 {
+                                group_offset_put(
+                                    mut group_offsets,
+                                    gid,
+                                    topic_name,
+                                    pkeys[pi],
+                                    off,
+                                    "",
+                                )
+                                group_committed = true
+                            }
+                        }
+                    }
+                }
+                if group_committed {
+                    committed_groups.push(gid.clone())
+                }
+            }
+        }
+        txn.active = false
+        txn.partitions = []
+        txn.partition_index = Map.new()
+        txn.offsets = Map.new()
+    })
+    std.mem.replace(mut e.topics, move topics)
+    std.mem.replace(mut e.group_offsets, move group_offsets)
+    for i in 0..committed_groups.len() {
+        let gid = committed_groups[i]
+        if !e.classic_groups.contains_str(gid)
+            && !e.kip_groups.contains_str(gid)
+            && !e.share_groups.contains_str(gid)
+        {
+            e.classic_groups.insert_str_view(gid, ClassicGroup.empty(gid))
+        }
+    }
+    EndTxnResult {
+        error_code: tailbird_types.ERR_NONE,
+        committed,
+        control_offset,
+    }
+}
+
+priv fn current_time_ms() -> i64 {
+    (std.perf.now_ns() / 1_000_000u64).to_i64()
+}
+
+priv fn txn_state_name(active: bool) -> str {
+    if active {
+        "Ongoing"
+    } else {
+        "Empty"
+    }
+}
+
+priv fn ascii_lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 {
+        c + 32u8
+    } else {
+        c
+    }
+}
+
+priv fn str_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn BrokerEngine.describe_transactions(
+    e: BrokerEngine,
+    transactional_ids: Vec<str>,
+) -> Vec<DescribedTransaction> {
+    let out: Vec<DescribedTransaction> = Vec.with_capacity(transactional_ids.len())
+    for i in 0..transactional_ids.len() {
+        let tid = transactional_ids[i]
+        if e.txn_by_id.get_view_str(tid) is .Some(txn) {
+            let parts: Vec<tailbird_types.TopicPartition> = Vec.with_capacity(txn.partitions.len())
+            for j in 0..txn.partitions.len() {
+                let tp = txn.partitions[j]
+                parts.push(tailbird_types.TopicPartition {
+                    topic: tp.topic.clone(),
+                    partition: tp.partition,
+                })
+            }
+            out.push(DescribedTransaction {
+                error_code: tailbird_types.ERR_NONE,
+                transactional_id: tid.clone(),
+                state: txn_state_name(txn.active).clone(),
+                timeout_ms: txn.timeout_ms,
+                start_time_ms: txn.start_time_ms,
+                producer_id: txn.producer_id,
+                producer_epoch: txn.producer_epoch,
+                partitions: parts,
+            })
+        } else {
+            out.push(DescribedTransaction {
+                error_code: tailbird_types.ERR_INVALID_TXN_STATE,
+                transactional_id: tid.clone(),
+                state: "",
+                timeout_ms: 0,
+                start_time_ms: -1,
+                producer_id: -1,
+                producer_epoch: -1,
+                partitions: [],
+            })
+        }
+    }
+    out
+}
+
+pub fn BrokerEngine.list_transactions(
+    e: BrokerEngine,
+    state_filters: Vec<str>,
+    producer_id_filters: Vec<i64>,
+) -> Vec<ListedTransaction> {
+    let keys = e.txn_by_id.keys_view()
+    let vals = e.txn_by_id.values_view()
+    let out: Vec<ListedTransaction> = []
+    for i in 0..vals.len() {
+        let txn = vals[i]
+        let state = txn_state_name(txn.active)
+        let state_ok = state_filters.len() == 0
+        for j in 0..state_filters.len() {
+            if str_eq_ci(state_filters[j], state) {
+                state_ok = true
+            }
+        }
+        let pid_ok = producer_id_filters.len() == 0
+        for j in 0..producer_id_filters.len() {
+            if producer_id_filters[j] == txn.producer_id {
+                pid_ok = true
+            }
+        }
+        if state_ok && pid_ok {
+            out.push(ListedTransaction {
+                transactional_id: keys[i].clone(),
+                producer_id: txn.producer_id,
+                state: state.clone(),
+            })
+        }
+    }
+    out
+}
+
+priv fn build_control_batch(base_offset: i64, producer_id: i64, producer_epoch: i16, committed: bool) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(78)
+    out.push_u64_be(base_offset.to_u64())
+    out.push_u32_be(66)
+    out.push_u32_be(0xffffffff)
+    out.push_bytes(b"")
+    out.push_u32_be(0)
+    out.push_u16_be(0x0030)
+    out.push_u32_be(0)
+    out.push_u64_be(0)
+    out.push_u64_be(0)
+    out.push_u64_be(producer_id.to_u64())
+    out.push_u16_be(producer_epoch.to_u16())
+    out.push_u32_be(0xffffffff)
+    out.push_u32_be(1)
+    let control: [u8] = if committed {
+        b"\x20\x00\x00\x00\x08\x00\x00\x00\x01\x0c\x00\x00\x00\x00\x00\x00\x00"
+    } else {
+        b"\x20\x00\x00\x00\x08\x00\x00\x00\x00\x0c\x00\x00\x00\x00\x00\x00\x00"
+    }
+    out.push_bytes(control)
+    out.put_u32_be(17, std.hash.crc32c(out[21..]))
+    out
+}
+
+priv fn finish_txn_on_topic(
+    mut ts: TopicState,
+    partition: i32,
+    txn_id: str,
+    producer_id: i64,
+    producer_epoch: i16,
+    committed: bool,
+) -> i64 {
+    let pidx = partition.to_u64()
+    let control_offset = ts.partitions[pidx].next_offset
+    ts.partitions[pidx].next_offset += 1
+    let marker_raw = build_control_batch(control_offset, producer_id, producer_epoch, committed)
+    let marker_len = marker_raw.len()
+    ts.partitions[pidx].batches.push(tailbird_types.StoredBatch {
+        base_offset: control_offset,
+        record_count: 1,
+        producer_id,
+        producer_epoch,
+        base_sequence: -1,
+        base_timestamp: 0,
+        max_timestamp: 0,
+        is_transactional: true,
+        is_control: true,
+        is_aborted: false,
+        raw_bytes: marker_raw,
+    })
+    ts.partitions[pidx].total_bytes += marker_len
+    let offsets = ts.partitions[pidx].batch_txn_offsets.remove(txn_id) ?? []
+    if !committed {
+        let first: i64 = -1
+        let last: i64 = -1
+        for k in 0..offsets.len() {
+            let base = offsets[k]
+            let bidx = find_batch_by_base_offset(ts.partitions[pidx].batches, base)
+            if bidx >= 0 {
+                let bu = bidx.to_u64()
+                if ts.partitions[pidx].batches[bu].is_transactional
+                    && !ts.partitions[pidx].batches[bu].is_control
+                {
+                    ts.partitions[pidx].batches[bu].is_aborted = true
+                    let bo = ts.partitions[pidx].batches[bu].base_offset
+                    let end = bo + ts.partitions[pidx].batches[bu].record_count.to_i64() - 1
+                    if first < 0 || bo < first {
+                        first = bo
+                    }
+                    if last < 0 || end > last {
+                        last = end
+                    }
+                }
+            }
+        }
+        if first >= 0 {
+            ts.partitions[pidx].aborted_txns.push(AbortedTxn {
+                producer_id,
+                first_offset: first,
+                last_offset: last,
+            })
+        }
+    }
+    ts.partitions[pidx].ongoing.retain(|o| o.transactional_id != txn_id)
+    control_offset
+}
+
+priv fn finish_txn_partitions(
+    mut topics: Map<str, TopicState>,
+    txn: TxnState,
+    committed: bool,
+) -> i64 {
+    let last_control: i64 = -1
+    let tid = txn.transactional_id
+    let txn_pid = txn.producer_id
+    let txn_epoch = txn.producer_epoch
+    for i in 0..txn.partitions.len() {
+        let tp = txn.partitions[i]
+        let tidx_opt = topics.index_of_str_opt(tp.topic)
+        if tidx_opt is .Some(tidx) {
+            let valid: bool = if topics.get_view_str(tp.topic) is .Some(ts) {
+                tp.partition >= 0 && tp.partition < ts.config.partitions
+            } else {
+                false
+            }
+            if valid {
+                let ctrl: i64 = -1
+                topics.with_value_mut(tidx, |mut ts| {
+                    ctrl = finish_txn_on_topic(
+                        mut ts,
+                        tp.partition,
+                        tid,
+                        txn_pid,
+                        txn_epoch,
+                        committed,
+                    )
+                })
+                last_control = ctrl
+            }
+        }
+    }
+    last_control
+}
+
+pub fn BrokerEngine.offset_commit(
+    mut e: BrokerEngine,
+    group_id: str,
+    topic: str,
+    partition: i32,
+    offset: i64,
+    metadata: str,
+) -> i16 {
+    if group_id.len() == 0 {
+        return tailbird_types.ERR_INVALID_GROUP_ID
+    }
+    if offset < 0 {
+        return ERR_INVALID_COMMIT_OFFSET_SIZE
+    }
+    if e.topics.get_view_str(topic) is .Some(ts) {
+        if partition < 0 || partition >= ts.config.partitions {
+            return tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+        }
+    } else {
+        return tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+    }
+    group_offset_put(
+        mut e.group_offsets,
+        group_id,
+        topic,
+        partition,
+        offset,
+        metadata,
+    )
+    if !e.classic_groups.contains_str(group_id)
+        && !e.kip_groups.contains_str(group_id)
+        && !e.share_groups.contains_str(group_id)
+    {
+        e.classic_groups.insert_str_view(group_id, ClassicGroup.empty(group_id))
+    }
+    tailbird_types.ERR_NONE
+}
+
+pub fn BrokerEngine.offset_fetch(
+    e: BrokerEngine,
+    group_id: str,
+    topic: str,
+    partition: i32,
+) -> OffsetFetchResult {
+    if group_id.len() == 0 {
+        return OffsetFetchResult {
+            error_code: tailbird_types.ERR_INVALID_GROUP_ID,
+            offset: -1,
+            metadata: "",
+            found: false,
+        }
+    }
+    if e.group_offsets.get_view_str(group_id) is .Some(topics) {
+        if topics.get_view_str(topic) is .Some(parts) {
+            if parts.get_view(partition) is .Some(ov) {
+                return OffsetFetchResult {
+                    error_code: tailbird_types.ERR_NONE,
+                    offset: ov.offset,
+                    metadata: ov.metadata.clone(),
+                    found: true,
+                }
+            }
+        }
+    }
+    OffsetFetchResult {
+        error_code: tailbird_types.ERR_NONE,
+        offset: -1,
+        metadata: "",
+        found: false,
+    }
+}
+
+priv fn group_has_committed_offsets(
+    offsets: Map<str, Map<str, Map<i32, OffsetValue>>>,
+    group_id: str,
+) -> bool {
+    if offsets.get_view_str(group_id) is .Some(topics) {
+        let tvals = topics.values_view()
+        for i in 0..tvals.len() {
+            if tvals[i].len() > 0 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn BrokerEngine.delete_group(mut e: BrokerEngine, group_id: str) -> i16 {
+    if group_id.len() == 0 {
+        return tailbird_types.ERR_INVALID_GROUP_ID
+    }
+    if e.classic_groups.get_view_str(group_id) is .Some(cg) {
+        if cg.members.len() > 0 {
+            return tailbird_types.ERR_NON_EMPTY_GROUP
+        }
+    }
+    if e.kip_groups.get_view_str(group_id) is .Some(kg) {
+        if kg.members.len() > 0 {
+            return tailbird_types.ERR_NON_EMPTY_GROUP
+        }
+    }
+    let in_classic = e.classic_groups.contains_str(group_id)
+    let in_kip = e.kip_groups.contains_str(group_id)
+    let in_share = e.share_groups.contains_str(group_id)
+    let has_offsets = group_has_committed_offsets(e.group_offsets, group_id)
+    if !in_classic && !in_kip && !in_share && !has_offsets {
+        return tailbird_types.ERR_GROUP_ID_NOT_FOUND
+    }
+    let _ = e.classic_groups.remove(group_id)
+    let _ = e.kip_groups.remove(group_id)
+    let _ = e.share_groups.remove(group_id)
+    invalidate_share_group_cache(mut e)
+    let _ = e.group_offsets.remove(group_id)
+    tailbird_types.ERR_NONE
+}
+
+pub fn BrokerEngine.delete_offset(
+    mut e: BrokerEngine,
+    group_id: str,
+    topic: str,
+    partition: i32,
+) -> i16 {
+    if group_id.len() == 0 {
+        return tailbird_types.ERR_INVALID_GROUP_ID
+    }
+    if e.topics.get_view_str(topic) is .Some(ts) {
+        if partition < 0 || partition >= ts.config.partitions {
+            return tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+        }
+    } else {
+        return tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+    }
+    if e.classic_groups.get_view_str(group_id) is .Some(cg) {
+        if cg.members.len() > 0 {
+            return tailbird_types.ERR_GROUP_SUBSCRIBED_TO_TOPIC
+        }
+    }
+    if e.kip_groups.get_view_str(group_id) is .Some(kg) {
+        if kg.members.len() > 0 {
+            return tailbird_types.ERR_GROUP_SUBSCRIBED_TO_TOPIC
+        }
+    }
+    if e.group_offsets.index_of_str_opt(group_id) is .Some(gi) {
+        let drop_group = false
+        e.group_offsets.with_value_mut(gi, |mut topics| {
+            if topics.index_of_str_opt(topic) is .Some(ti) {
+                let drop_topic = false
+                topics.with_value_mut(ti, |mut parts| {
+                    let _ = parts.remove(partition)
+                    drop_topic = parts.len() == 0
+                })
+                if drop_topic {
+                    let _ = topics.remove(topic)
+                }
+            }
+            drop_group = topics.len() == 0
+        })
+        if drop_group {
+            let _ = e.group_offsets.remove(group_id)
+        }
+    }
+    tailbird_types.ERR_NONE
+}
+
+priv fn member_supports_protocol(protocols: Vec<str>, name: str) -> bool {
+    for i in 0..protocols.len() {
+        if protocols[i] == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn choose_join_protocol(g: ClassicGroup) -> str {
+    if g.members.len() == 0 {
+        if g.protocol_name.len() > 0 {
+            return g.protocol_name.clone()
+        }
+        return "range"
+    }
+    let candidates: Vec<str> = []
+    if g.member_index.get_cloned_str(g.leader_id) is .Some(li) {
+        let lp = g.members[li].protocols
+        for i in 0..lp.len() {
+            candidates.push(lp[i].clone())
+        }
+    }
+    if candidates.len() == 0 {
+        if g.protocol_name.len() > 0 {
+            candidates.push(g.protocol_name.clone())
+        } else {
+            candidates.push("range")
+        }
+    }
+    for c in 0..candidates.len() {
+        let cand = candidates[c]
+        let ok_all = for m in 0..g.members.len() {
+            let mp = g.members[m].protocols
+            if mp.len() > 0 && !member_supports_protocol(mp, cand) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok_all {
+            return cand.clone()
+        }
+    }
+    if g.protocol_name.len() > 0 {
+        return g.protocol_name.clone()
+    }
+    candidates[0].clone()
+}
+
+pub fn BrokerEngine.join_group(
+    mut e: BrokerEngine,
+    group_id: str,
+    member_id: Option<str>,
+    client_id: str,
+    client_host: str,
+    session_timeout_ms: i32,
+    rebalance_timeout_ms: i32,
+    protocol_type: str,
+    protocols: Vec<str>,
+) -> JoinGroupResult {
+    if group_id.len() == 0 {
+        return join_error(tailbird_types.ERR_INVALID_GROUP_ID)
+    }
+    let mid: str = ""
+    let has_mid = false
+    if member_id is .Some(m) {
+        if m.len() > 0 {
+            mid = m.clone()
+            has_mid = true
+        }
+    }
+    if has_mid {
+        if e.classic_groups.get_view_str(group_id) is .Some(existing_g) {
+            if existing_g.member_index.get_cloned_str(mid) is .None {
+                return join_error(tailbird_types.ERR_UNKNOWN_MEMBER_ID)
+            }
+        } else {
+            return join_error(tailbird_types.ERR_UNKNOWN_MEMBER_ID)
+        }
+    }
+    let g = e.classic_groups.remove(group_id) ?? ClassicGroup.empty(group_id)
+    if !has_mid {
+        g.next_member_seq += 1
+        mid = "$client_id-${g.next_member_seq}"
+    }
+    if g.member_index.get_cloned_str(mid) is .Some(idx) {
+        let u = idx
+        g.members[u].client_id = client_id.clone()
+        g.members[u].client_host = client_host.clone()
+        g.members[u].session_timeout_ms = session_timeout_ms
+        g.members[u].rebalance_timeout_ms = rebalance_timeout_ms
+        g.members[u].protocols = protocols.clone()
+    } else {
+        let new_idx = g.members.len()
+        g.member_index.insert(mid.clone(), new_idx)
+        g.members.push(ClassicMember {
+            member_id: mid.clone(),
+            client_id: client_id.clone(),
+            client_host: client_host.clone(),
+            session_timeout_ms,
+            rebalance_timeout_ms,
+            protocols: protocols.clone(),
+            assignment: [],
+        })
+    }
+    if g.state != "PreparingRebalance" {
+        for i in 0..g.members.len() {
+            g.members[i].assignment = []
+        }
+        g.generation_id += 1
+        g.state = "PreparingRebalance"
+        g.joined_in_gen = []
+        g.joined_in_gen.push(mid.clone())
+    } else {
+        let already = for i in 0..g.joined_in_gen.len() {
+            if g.joined_in_gen[i] == mid {
+                break true
+            }
+        } else {
+            false
+        }
+        if !already {
+            g.joined_in_gen.push(mid.clone())
+        }
+    }
+    if protocol_type.len() > 0 {
+        g.protocol_type = protocol_type.clone()
+    }
+    if g.protocol_type.len() == 0 {
+        g.protocol_type = "consumer"
+    }
+    if g.member_index.get_cloned_str(g.leader_id) is .None {
+        g.leader_id = if g.members.len() > 0 { g.members[0].member_id.clone() } else { "" }
+    }
+    g.protocol_name = choose_join_protocol(g)
+    if g.joined_in_gen.len() >= g.members.len() {
+        g.state = "CompletingRebalance"
+    }
+    let summaries = Vec.with_capacity<GroupMemberSummary>(g.members.len())
+    for i in 0..g.members.len() {
+        let m = g.members[i]
+        summaries.push(GroupMemberSummary {
+            member_id: m.member_id.clone(),
+            client_id: m.client_id.clone(),
+            client_host: m.client_host.clone(),
+            protocols: m.protocols.clone(),
+        })
+    }
+    let result = JoinGroupResult {
+        error_code: tailbird_types.ERR_NONE,
+        generation_id: g.generation_id,
+        protocol_name: g.protocol_name.clone(),
+        leader_id: g.leader_id.clone(),
+        member_id: mid,
+        members: summaries,
+    }
+    e.classic_groups.insert(group_id.clone(), g)
+    result
+}
+
+pub fn BrokerEngine.classic_group_join_complete(
+    e: BrokerEngine,
+    group_id: str,
+    generation_id: i32,
+) -> bool {
+    if e.classic_groups.get_view_str(group_id) is .Some(g) {
+        if g.generation_id != generation_id {
+            return true
+        }
+        if g.joined_in_gen.len() >= g.members.len() {
+            return true
+        }
+        if g.state != "PreparingRebalance" {
+            return true
+        }
+        return false
+    }
+    true
+}
+
+pub fn BrokerEngine.classic_group_join_snapshot(
+    mut e: BrokerEngine,
+    group_id: str,
+    member_id: str,
+    generation_id: i32,
+) -> JoinGroupResult {
+    let .Some(gi) = e.classic_groups.index_of_str_opt(group_id) else {
+        return join_error(tailbird_types.ERR_UNKNOWN_MEMBER_ID)
+    }
+    let res = join_error(tailbird_types.ERR_UNKNOWN_MEMBER_ID)
+    e.classic_groups.with_value_mut(gi, |mut g| {
+        if g.generation_id != generation_id {
+            res = join_error(tailbird_types.ERR_ILLEGAL_GENERATION)
+        } else if g.member_index.get_cloned_str(member_id) is .None {
+            res = join_error(tailbird_types.ERR_UNKNOWN_MEMBER_ID)
+        } else {
+            if g.state == "PreparingRebalance" {
+                g.state = "CompletingRebalance"
+            }
+            let summaries = Vec.with_capacity<GroupMemberSummary>(g.members.len())
+            for i in 0..g.members.len() {
+                let m = g.members[i]
+                summaries.push(GroupMemberSummary {
+                    member_id: m.member_id.clone(),
+                    client_id: m.client_id.clone(),
+                    client_host: m.client_host.clone(),
+                    protocols: m.protocols.clone(),
+                })
+            }
+            res = JoinGroupResult {
+                error_code: tailbird_types.ERR_NONE,
+                generation_id: g.generation_id,
+                protocol_name: g.protocol_name.clone(),
+                leader_id: g.leader_id.clone(),
+                member_id: member_id.clone(),
+                members: summaries,
+            }
+        }
+    })
+    res
+}
+
+pub fn BrokerEngine.sync_group(
+    mut e: BrokerEngine,
+    group_id: str,
+    member_id: str,
+    generation_id: i32,
+    assignments: Vec<MemberAssignment>,
+) -> SyncGroupResult {
+    let .Some(gi) = e.classic_groups.index_of_str_opt(group_id) else {
+        return sync_error(tailbird_types.ERR_UNKNOWN_MEMBER_ID)
+    }
+    let out_err: i16 = tailbird_types.ERR_NONE
+    let out_assignment: Vec<tailbird_types.TopicPartition> = []
+    e.classic_groups.with_value_mut(gi, |mut g| {
+        let midx_opt = g.member_index.get_cloned_str(member_id)
+        if generation_id != g.generation_id {
+            out_err = tailbird_types.ERR_ILLEGAL_GENERATION
+        } else if midx_opt is .None {
+            out_err = tailbird_types.ERR_UNKNOWN_MEMBER_ID
+        } else if member_id == g.leader_id {
+            for i in 0..g.members.len() {
+                g.members[i].assignment = []
+            }
+            for i in 0..assignments.len() {
+                let ma = assignments[i]
+                if g.member_index.get_cloned_str(ma.member_id) is .Some(mi) {
+                    let j = mi
+                    let topic = ma.topic.clone()
+                    for p in 0..ma.partitions.len() {
+                        let pnum = ma.partitions[p]
+                        let duplicate = false
+                        for m in 0..g.members.len() {
+                            let alen = g.members[m].assignment.len()
+                            for k in 0..alen {
+                                if g.members[m].assignment[k].topic == topic
+                                    && g.members[m].assignment[k].partition == pnum
+                                {
+                                    duplicate = true
+                                }
+                            }
+                        }
+                        if !duplicate {
+                            g.members[j].assignment.push(tailbird_types.TopicPartition {
+                                topic: topic.clone(),
+                                partition: pnum,
+                            })
+                        }
+                    }
+                }
+            }
+            g.synced_generation = g.generation_id
+            g.state = "Stable"
+            if g.member_index.get_cloned_str(member_id) is .Some(li) {
+                out_assignment = g.members[li].assignment.clone()
+            }
+        } else if g.synced_generation != g.generation_id && assignments.len() == 0 {
+            out_err = 27i16
+        } else {
+            let mi = midx_opt ?? 0
+            out_assignment = g.members[mi].assignment.clone()
+        }
+    })
+    if out_err != tailbird_types.ERR_NONE {
+        return sync_error(out_err)
+    }
+    SyncGroupResult {
+        error_code: tailbird_types.ERR_NONE,
+        assignment: out_assignment,
+    }
+}
+
+pub fn BrokerEngine.heartbeat(
+    mut e: BrokerEngine,
+    group_id: str,
+    member_id: str,
+    generation_id: i32,
+) -> i16 {
+    if e.classic_groups.get_view_str(group_id) is .Some(g) {
+        if g.member_index.get_cloned_str(member_id) is .None {
+            return tailbird_types.ERR_UNKNOWN_MEMBER_ID
+        }
+        if g.state == "PreparingRebalance" {
+            return 27i16
+        }
+        if generation_id != g.generation_id {
+            return tailbird_types.ERR_ILLEGAL_GENERATION
+        }
+        return tailbird_types.ERR_NONE
+    }
+    tailbird_types.ERR_UNKNOWN_MEMBER_ID
+}
+
+pub fn BrokerEngine.leave_group(mut e: BrokerEngine, group_id: str, member_id: str) -> i16 {
+    let .Some(gi) = e.classic_groups.index_of_str_opt(group_id) else {
+        return tailbird_types.ERR_UNKNOWN_MEMBER_ID
+    }
+    let out: i16 = tailbird_types.ERR_UNKNOWN_MEMBER_ID
+    e.classic_groups.with_value_mut(gi, |mut g| {
+        if g.member_index.get_cloned_str(member_id) is .Some(idx) {
+            let _ = g.members.try_remove(idx)
+            g.member_index = Map.new()
+            for i in 0..g.members.len() {
+                g.member_index.insert(g.members[i].member_id.clone(), i)
+                g.members[i].assignment = []
+            }
+            g.generation_id += 1
+            g.joined_in_gen = []
+            if g.members.len() == 0 {
+                g.state = "Empty"
+                g.leader_id = ""
+                g.protocol_name = ""
+            } else {
+                g.state = "PreparingRebalance"
+                if g.leader_id == member_id {
+                    g.leader_id = g.members[0].member_id.clone()
+                }
+            }
+            out = tailbird_types.ERR_NONE
+        }
+    })
+    out
+}
+
+pub fn BrokerEngine.describe_groups(
+    e: BrokerEngine,
+    group_ids: Vec<str>,
+) -> Vec<GroupDescription> {
+    let out: Vec<GroupDescription> = Vec.with_capacity(group_ids.len())
+    for i in 0..group_ids.len() {
+        let gid = group_ids[i]
+        if e.classic_groups.get_view_str(gid) is .Some(cg) {
+            out.push(classic_group_description(cg))
+            continue
+        }
+        if e.kip_groups.get_view_str(gid) is .Some(kg) {
+            out.push(kip_group_description(kg))
+            continue
+        }
+        out.push(GroupDescription {
+            error_code: tailbird_types.ERR_UNKNOWN_MEMBER_ID,
+            group_id: gid.clone(),
+            state: "",
+            generation_id: -1,
+            protocol_type: "",
+            protocol: "",
+            member_count: 0,
+            members: [],
+        })
+    }
+    out
+}
+
+pub fn BrokerEngine.list_groups(e: BrokerEngine) -> Vec<GroupDescription> {
+    let out: Vec<GroupDescription> = Vec.with_capacity(e.classic_groups.len() + e.kip_groups.len())
+    for cg in e.classic_groups.values_view() {
+        out.push(classic_group_description(cg))
+    }
+    for kg in e.kip_groups.values_view() {
+        out.push(kip_group_description(kg))
+    }
+    out
+}
+
+priv fn classic_group_description(g: ClassicGroup) -> GroupDescription {
+    let members: Vec<GroupMemberDescription> = Vec.with_capacity(g.members.len())
+    for i in 0..g.members.len() {
+        let m = g.members[i]
+        members.push(GroupMemberDescription {
+            member_id: m.member_id.clone(),
+            client_id: m.client_id.clone(),
+            client_host: m.client_host.clone(),
+            assignment: m.assignment.clone(),
+        })
+    }
+    GroupDescription {
+        error_code: tailbird_types.ERR_NONE,
+        group_id: g.group_id.clone(),
+        state: g.state.clone(),
+        generation_id: g.generation_id,
+        protocol_type: g.protocol_type.clone(),
+        protocol: g.protocol_name.clone(),
+        member_count: members.len().to_u32(),
+        members,
+    }
+}
+
+priv fn kip_group_description(g: KipGroup) -> GroupDescription {
+    let members: Vec<GroupMemberDescription> = Vec.with_capacity(g.members.len())
+    let max_epoch: i32 = 0
+    for i in 0..g.members.len() {
+        let m = g.members[i]
+        if m.epoch > max_epoch {
+            max_epoch = m.epoch
+        }
+        members.push(GroupMemberDescription {
+            member_id: m.member_id.clone(),
+            client_id: m.client_id.clone(),
+            client_host: "",
+            assignment: m.assignment.clone(),
+        })
+    }
+    GroupDescription {
+        error_code: tailbird_types.ERR_NONE,
+        group_id: g.group_id.clone(),
+        state: if members.len() == 0 { "Empty" } else { "Stable" },
+        generation_id: max_epoch,
+        protocol_type: "consumer",
+        protocol: g.strategy.clone(),
+        member_count: members.len().to_u32(),
+        members,
+    }
+}
+
+@inline(never)
+priv fn copy_subscriptions(subs: Vec<TopicSubscription>) -> Vec<TopicSubscription> {
+    subs.clone()
+}
+
+@inline(never)
+priv fn copy_assignments(a: Vec<tailbird_types.TopicPartition>) -> Vec<tailbird_types.TopicPartition> {
+    a.clone()
+}
+
+@inline(never)
+priv fn push_kip_member(mut members: Vec<KipMember>, move member: KipMember) {
+    members.push(move member)
+}
+
+priv fn kip_heartbeat_apply(
+    mut g: KipGroup,
+    group_id: str,
+    member_id: str,
+    member_epoch: i32,
+    client_id: str,
+    strategy: str,
+    subscriptions: Vec<TopicSubscription>,
+) -> ConsumerGroupHeartbeatResult {
+    if g.strategy.len() == 0 {
+        g.strategy = "range"
+    }
+    let mid = copy_str_owned(member_id)
+    if mid.len() == 0 {
+        g.next_member_seq += 1
+        mid = "cg-$group_id-${g.next_member_seq}"
+    }
+    let idx_opt = g.member_index.get_cloned_str(mid)
+    let changed = false
+    let member_idx: u64 = 0
+    if idx_opt is .Some(idx) {
+        member_idx = idx
+        if g.members[member_idx].epoch != member_epoch {
+            return hb_error(tailbird_types.ERR_FENCED_MEMBER_EPOCH)
+        }
+        if !subscriptions_equal(g.members[member_idx].subscriptions, subscriptions) {
+            g.members[member_idx].subscriptions = copy_subscriptions(subscriptions)
+            changed = true
+        }
+        if client_id.len() > 0 {
+            g.members[member_idx].client_id = copy_str_owned(client_id)
+        }
+        if strategy.len() > 0 && strategy != g.strategy {
+            g.strategy = copy_str_owned(strategy)
+            changed = true
+        }
+    } else {
+        if member_epoch != 0 {
+            return hb_error(tailbird_types.ERR_FENCED_MEMBER_EPOCH)
+        }
+        if strategy.len() > 0 {
+            g.strategy = copy_str_owned(strategy)
+        }
+        member_idx = g.members.len()
+        push_kip_member(mut g.members, KipMember {
+            member_id: copy_str_owned(mid),
+            client_id: copy_str_owned(client_id),
+            epoch: 0,
+            subscriptions: copy_subscriptions(subscriptions),
+            assignment: [],
+        })
+        g.member_index.insert_str_view(mid, member_idx)
+        changed = true
+    }
+    if changed {
+        recompute_kip_assignments(mut g)
+        for i in 0..g.members.len() {
+            g.members[i].epoch += 1
+        }
+    }
+    ConsumerGroupHeartbeatResult {
+        error_code: tailbird_types.ERR_NONE,
+        member_id: mid,
+        member_epoch: g.members[member_idx].epoch,
+        assignment: copy_assignments(g.members[member_idx].assignment),
+        heartbeat_interval_ms: 5000,
+    }
+}
+
+pub fn BrokerEngine.consumer_group_heartbeat(
+    mut e: BrokerEngine,
+    group_id: str,
+    member_id: str,
+    member_epoch: i32,
+    client_id: str,
+    strategy: str,
+    subscriptions: Vec<TopicSubscription>,
+) -> ConsumerGroupHeartbeatResult {
+    if group_id.len() == 0 {
+        return hb_error(tailbird_types.ERR_INVALID_GROUP_ID)
+    }
+    if e.kip_groups.index_of_str_opt(group_id) is .Some(gi) {
+        let res = hb_error(tailbird_types.ERR_FENCED_MEMBER_EPOCH)
+        e.kip_groups.with_value_mut(gi, |mut g| {
+            res = kip_heartbeat_apply(mut g, group_id, member_id, member_epoch, client_id, strategy, subscriptions)
+        })
+        return res
+    }
+    let g = KipGroup {
+        group_id: copy_str_owned(group_id),
+        strategy: if strategy.len() > 0 { copy_str_owned(strategy) } else { "range" },
+        next_member_seq: 0,
+        members: [],
+        member_index: Map.new(),
+    }
+    let res = kip_heartbeat_apply(mut g, group_id, member_id, member_epoch, client_id, strategy, subscriptions)
+    if res.error_code == tailbird_types.ERR_NONE {
+        e.kip_groups.insert_str_view(group_id, g)
+    }
+    res
+}
+
+pub fn BrokerEngine.consumer_group_leave(mut e: BrokerEngine, group_id: str, member_id: str) -> i16 {
+    let .Some(gi) = e.kip_groups.index_of_str_opt(group_id) else {
+        return tailbird_types.ERR_UNKNOWN_MEMBER_ID
+    }
+    let out: i16 = tailbird_types.ERR_UNKNOWN_MEMBER_ID
+    e.kip_groups.with_value_mut(gi, |mut g| {
+        if g.member_index.get_cloned_str(member_id) is .Some(idx) {
+            let _ = g.members.try_remove(idx)
+            g.member_index = Map.new()
+            for i in 0..g.members.len() {
+                g.member_index.insert(g.members[i].member_id.clone(), i)
+            }
+            if g.members.len() > 0 {
+                recompute_kip_assignments(mut g)
+                for i in 0..g.members.len() {
+                    g.members[i].epoch += 1
+                }
+            }
+            out = tailbird_types.ERR_NONE
+        }
+    })
+    out
+}
+
+@inline
+priv fn subscriptions_equal(a: Vec<TopicSubscription>, b: Vec<TopicSubscription>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let exact = for i in 0..a.len() {
+        if a[i].topic != b[i].topic || a[i].partitions != b[i].partitions {
+            break false
+        }
+    } else {
+        true
+    }
+    if exact {
+        return true
+    }
+    for i in 0..a.len() {
+        let ca: u64 = 0
+        for j in 0..a.len() {
+            if a[j].topic == a[i].topic && a[j].partitions == a[i].partitions {
+                ca += 1
+            }
+        }
+        let cb: u64 = 0
+        for j in 0..b.len() {
+            if b[j].topic == a[i].topic && b[j].partitions == a[i].partitions {
+                cb += 1
+            }
+        }
+        if ca != cb {
+            return false
+        }
+    }
+    true
+}
+
+@inline(never)
+priv fn push_kip_assignment(mut out: Vec<tailbird_types.TopicPartition>, topic: str, partition: i32) {
+    out.push(tailbird_types.TopicPartition {
+        topic: copy_str_owned(topic),
+        partition,
+    })
+}
+
+@inline(never)
+priv fn member_has_topic(subs: Vec<TopicSubscription>, topic: str) -> bool {
+    for i in 0..subs.len() {
+        if subs[i].partitions > 0 && subs[i].topic == topic {
+            return true
+        }
+    }
+    false
+}
+
+@inline(never)
+priv fn recompute_kip_assignments(mut g: KipGroup) {
+    let n = g.members.len()
+    for i in 0..n {
+        g.members[i].assignment.clear()
+    }
+    if n == 0 {
+        return
+    }
+    let uniform = g.strategy == "uniform"
+    for m in 0..n {
+        let sub_count = g.members[m].subscriptions.len()
+        for j in 0..sub_count {
+            let parts = g.members[m].subscriptions[j].partitions
+            if parts <= 0 {
+                continue
+            }
+            let topic_name = copy_str_owned(g.members[m].subscriptions[j].topic)
+            let seen = false
+            for m2 in 0..=m {
+                let s2_count = g.members[m2].subscriptions.len()
+                let s2_end = if m2 == m { j } else { s2_count }
+                for j2 in 0..s2_end {
+                    if g.members[m2].subscriptions[j2].partitions > 0
+                        && g.members[m2].subscriptions[j2].topic == topic_name
+                    {
+                        seen = true
+                        break
+                    }
+                }
+                if seen {
+                    break
+                }
+            }
+            if seen {
+                continue
+            }
+            let count: u64 = 0
+            for m3 in 0..n {
+                if member_has_topic(g.members[m3].subscriptions, topic_name) {
+                    count += 1
+                }
+            }
+            if count == 0 {
+                continue
+            }
+            let total = parts.to_u64()
+            let pos: u64 = 0
+            for m4 in 0..n {
+                if !member_has_topic(g.members[m4].subscriptions, topic_name) {
+                    continue
+                }
+                if uniform {
+                    let p = pos
+                    while p < total {
+                        push_kip_assignment(mut g.members[m4].assignment, topic_name, p.to_i32())
+                        p += count
+                    }
+                } else {
+                    let start = total * pos / count
+                    let end = total * (pos + 1) / count
+                    for p in start..end {
+                        push_kip_assignment(mut g.members[m4].assignment, topic_name, p.to_i32())
+                    }
+                }
+                pos += 1
+            }
+        }
+    }
+}
+
+pub fn BrokerEngine.configure_share_group(
+    mut e: BrokerEngine,
+    group_id: str,
+    max_delivery_attempts: i32,
+) -> i16 {
+    if group_id.len() == 0 {
+        return tailbird_types.ERR_INVALID_GROUP_ID
+    }
+    if max_delivery_attempts <= 0 {
+        return tailbird_types.ERR_INVALID_CONFIG
+    }
+    if broker_share_group_index(mut e, group_id) is .Some(gi) {
+        let groups = e.share_groups.values_view_mut()
+        groups[gi].max_delivery_attempts = max_delivery_attempts
+    } else {
+        e.share_groups.insert(group_id.clone(), ShareGroup {
+            max_delivery_attempts,
+            partitions: [],
+            cached_slot: 0,
+            cached_slot_valid: false,
+        })
+        invalidate_share_group_cache(mut e)
+    }
+    tailbird_types.ERR_NONE
+}
+
+priv fn share_partition_empty() -> SharePartitionState {
+    SharePartitionState {
+        next_discover_offset: 0,
+        scan_idx: 0,
+        records: [],
+        payloads: [],
+    }
+}
+
+@inline
+priv fn find_share_record_idx(records: Vec<ShareRecordState>, offset: i64) -> i64 {
+    let lo: u64 = 0
+    let hi: u64 = records.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let cur = records[mid].offset
+        if cur < offset {
+            lo = mid + 1
+        } else if cur > offset {
+            hi = mid
+        } else {
+            return mid.to_i64()
+        }
+    }
+    -1
+}
+
+priv struct ShareAckOutcome {
+    result: ShareAckResult,
+    payload: Vec<u8>,
+}
+
+priv fn share_ack_error(code: i16, offset: i64) -> ShareAckOutcome {
+    ShareAckOutcome {
+        result: ShareAckResult {
+            error_code: code,
+            offset,
+            delivery_count: 0,
+            dead_lettered: false,
+            dlq_topic: "",
+            dlq_offset: -1,
+        },
+        payload: [],
+    }
+}
+
+priv fn share_ack_invalid(offset: i64) -> ShareAckOutcome {
+    share_ack_error(tailbird_types.ERR_INVALID_REQUEST, offset)
+}
+
+@inline(never)
+priv fn share_group_add_slot(mut sg: ShareGroup, topic_id: u64, partition: i32) -> u64 {
+    sg.partitions.push(SharePartitionEntry {
+        topic_id,
+        partition,
+        state: share_partition_empty(),
+    })
+    let idx = sg.partitions.len() - 1
+    sg.cached_slot = idx
+    sg.cached_slot_valid = true
+    idx
+}
+
+@inline
+priv fn share_group_slot_index(
+    mut sg: ShareGroup,
+    topic_id: u64,
+    partition: i32,
+    create: bool,
+) -> Option<u64> {
+    let n = sg.partitions.len()
+    if sg.cached_slot_valid && sg.cached_slot < n {
+        let cached = sg.partitions[sg.cached_slot]
+        if cached.topic_id == topic_id && cached.partition == partition {
+            return .Some(sg.cached_slot)
+        }
+    }
+    for i in 0..n {
+        let cur = sg.partitions[i]
+        if cur.topic_id == topic_id && cur.partition == partition {
+            sg.cached_slot = i
+            sg.cached_slot_valid = true
+            return .Some(i)
+        }
+    }
+    if !create {
+        return .None
+    }
+    .Some(share_group_add_slot(mut sg, topic_id, partition))
+}
+
+@inline(never)
+priv fn share_fetch_discover(mut sp: SharePartitionState, pstate: PartitionState) {
+    let lso = partition_lso(pstate)
+    let start_idx = find_first_batch_idx(pstate.batches, sp.next_discover_offset)
+    for i in start_idx..pstate.batches.len() {
+        let b = pstate.batches[i]
+        let batch_end = b.base_offset + b.record_count.to_i64()
+        if b.base_offset >= lso || batch_end > lso {
+            break
+        }
+        if !b.is_control && !b.is_aborted {
+            let inner_start = if b.base_offset > sp.next_discover_offset {
+                b.base_offset
+            } else {
+                sp.next_discover_offset
+            }
+            if inner_start < batch_end {
+                sp.payloads.push(b.raw_bytes.clone())
+                let pl_idx = sp.payloads.len() - 1
+                let off = inner_start
+                while off < batch_end {
+                    sp.records.push(ShareRecordState {
+                        offset: off,
+                        state: 0,
+                        delivery_count: 0,
+                        owner: "",
+                        payload_idx: pl_idx,
+                    })
+                    off += 1
+                }
+            }
+        }
+        if batch_end > sp.next_discover_offset {
+            sp.next_discover_offset = batch_end
+        }
+    }
+}
+
+@inline(never)
+priv fn share_fetch_apply(
+    mut sp: SharePartitionState,
+    pstate: PartitionState,
+    member_id: str,
+    topic: str,
+    partition: i32,
+    max_records: i32,
+) -> ShareFetchResult {
+    let log_start = pstate.log_start_offset
+    if sp.next_discover_offset < log_start {
+        sp.next_discover_offset = log_start
+    }
+    if sp.records.len() > 0 && sp.records[0].offset < log_start {
+        let drop_records: u64 = 0
+        while drop_records < sp.records.len()
+            && sp.records[drop_records].offset < log_start
+        {
+            drop_records += 1
+        }
+        if drop_records > 0 {
+            sp.records.drop_front(drop_records)
+            if sp.scan_idx >= drop_records {
+                sp.scan_idx -= drop_records
+            } else {
+                sp.scan_idx = 0
+            }
+        }
+    }
+    if sp.next_discover_offset < pstate.next_offset {
+        share_fetch_discover(mut sp, pstate)
+    }
+    let limit = max_records.to_u64()
+    let n = sp.records.len()
+    let idx = sp.scan_idx
+    let cap = if limit < 8 { limit } else { 8 }
+    let avail = if n > idx { n - idx } else { 0 }
+    let out: Vec<ShareRecord> = Vec.with_capacity(if cap > avail { avail } else { cap })
+    let emitted: u64 = 0
+    while idx < n && emitted < limit {
+        if sp.records[idx].state == 0 {
+            sp.records[idx].state = 1
+            sp.records[idx].owner = member_id.clone()
+            sp.records[idx].delivery_count += 1
+            let off = sp.records[idx].offset
+            let dcount = sp.records[idx].delivery_count
+            let pl_idx = sp.records[idx].payload_idx
+            let payload = sp.payloads[pl_idx]
+            let copied: Vec<u8> = Vec.with_capacity(payload.len())
+            copied.push_bytes(payload)
+            out.push(ShareRecord {
+                topic: topic.clone(),
+                partition,
+                offset: off,
+                delivery_count: dcount,
+                payload: copied,
+            })
+            emitted += 1
+        }
+        idx += 1
+    }
+    sp.scan_idx = idx
+    ShareFetchResult {
+        error_code: tailbird_types.ERR_NONE,
+        records: out,
+    }
+}
+
+priv fn share_fetch_group(
+    mut sg: ShareGroup,
+    pstate: PartitionState,
+    topic_id: u64,
+    member_id: str,
+    topic: str,
+    partition: i32,
+    max_records: i32,
+) -> ShareFetchResult {
+    let slot = share_group_slot_index(mut sg, topic_id, partition, true) ?? 0
+    share_fetch_apply(mut sg.partitions[slot].state, pstate, member_id, topic, partition, max_records)
+}
+
+pub fn BrokerEngine.share_fetch(
+    mut e: BrokerEngine,
+    group_id: str,
+    member_id: str,
+    topic: str,
+    partition: i32,
+    max_records: i32,
+) -> ShareFetchResult {
+    if group_id.len() == 0 || member_id.len() == 0 {
+        return ShareFetchResult { error_code: tailbird_types.ERR_INVALID_GROUP_ID, records: [] }
+    }
+    if max_records <= 0 {
+        return ShareFetchResult { error_code: tailbird_types.ERR_INVALID_REQUEST, records: [] }
+    }
+    let tidx_opt = broker_topic_index(mut e, topic)
+    if tidx_opt is .None {
+        return ShareFetchResult { error_code: tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION, records: [] }
+    }
+    let topic_idx = tidx_opt ?? 0
+    let tv = e.topics.values_view()
+    let ts = tv[topic_idx]
+    if partition < 0 || partition >= ts.config.partitions {
+        return ShareFetchResult { error_code: tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION, records: [] }
+    }
+    let topic_id = ts.id
+    let pstate = ts.partitions[partition.to_u64()]
+    if broker_share_group_index(mut e, group_id) is .Some(gi) {
+        let groups = e.share_groups.values_view_mut()
+        return share_fetch_group(mut groups[gi], pstate, topic_id, member_id, topic, partition, max_records)
+    }
+    let sg = ShareGroup {
+        max_delivery_attempts: 3,
+        partitions: [],
+        cached_slot: 0,
+        cached_slot_valid: false,
+    }
+    let res = share_fetch_group(mut sg, pstate, topic_id, member_id, topic, partition, max_records)
+    e.share_groups.insert(group_id.clone(), move sg)
+    invalidate_share_group_cache(mut e)
+    res
+}
+
+priv fn share_ack_record(
+    mut sp: SharePartitionState,
+    max_attempts: i32,
+    member_id: str,
+    offset: i64,
+    ack_type: ShareAckType,
+) -> ShareAckOutcome {
+    let rec_idx = find_share_record_idx(sp.records, offset)
+    if rec_idx < 0 {
+        return share_ack_invalid(offset)
+    }
+    let ridx = rec_idx.to_u64()
+    if sp.records[ridx].state != 1 || sp.records[ridx].owner != member_id {
+        return share_ack_invalid(offset)
+    }
+    let delivery = sp.records[ridx].delivery_count
+    sp.records[ridx].owner = ""
+    let dead = false
+    match ack_type {
+        .Accept => {
+            sp.records[ridx].state = 2
+        }
+        .Release => {
+            if delivery >= max_attempts {
+                sp.records[ridx].state = 3
+                dead = true
+            } else {
+                sp.records[ridx].state = 0
+                if ridx < sp.scan_idx {
+                    sp.scan_idx = ridx
+                }
+            }
+        }
+        .Reject => {
+            sp.records[ridx].state = 3
+            dead = true
+        }
+    }
+    let payload: Vec<u8> = if dead {
+        let src = sp.payloads[sp.records[ridx].payload_idx]
+        let copied: Vec<u8> = Vec.with_capacity(src.len())
+        copied.push_bytes(src)
+        copied
+    } else {
+        []
+    }
+    ShareAckOutcome {
+        result: ShareAckResult {
+            error_code: tailbird_types.ERR_NONE,
+            offset,
+            delivery_count: delivery,
+            dead_lettered: dead,
+            dlq_topic: "",
+            dlq_offset: -1,
+        },
+        payload,
+    }
+}
+
+priv fn share_ack_group(
+    mut sg: ShareGroup,
+    topic_id: u64,
+    member_id: str,
+    partition: i32,
+    offset: i64,
+    ack_type: ShareAckType,
+) -> ShareAckOutcome {
+    let slot_opt = share_group_slot_index(mut sg, topic_id, partition, false)
+    if slot_opt is .None {
+        return share_ack_invalid(offset)
+    }
+    let slot = slot_opt ?? 0
+    let max_attempts = sg.max_delivery_attempts
+    share_ack_record(mut sg.partitions[slot].state, max_attempts, member_id, offset, ack_type)
+}
+
+pub fn BrokerEngine.share_acknowledge(
+    mut e: BrokerEngine,
+    group_id: str,
+    member_id: str,
+    topic: str,
+    partition: i32,
+    offset: i64,
+    ack_type: ShareAckType,
+) -> ShareAckResult {
+    if group_id.len() == 0 || member_id.len() == 0 {
+        return share_ack_error(tailbird_types.ERR_INVALID_GROUP_ID, offset).result
+    }
+    if offset < 0 {
+        return share_ack_invalid(offset).result
+    }
+    let topic_id: u64 = 0
+    if broker_topic_index(mut e, topic) is .Some(tidx) {
+        let tvals = e.topics.values_view()
+        if tidx < tvals.len() {
+            let ts = tvals[tidx]
+            topic_id = ts.id
+            if partition >= 0 && partition < ts.config.partitions {
+                if offset < ts.partitions[partition.to_u64()].log_start_offset {
+                    return share_ack_invalid(offset).result
+                }
+            }
+        }
+    }
+    if topic_id == 0 {
+        return share_ack_invalid(offset).result
+    }
+    let gi_opt = broker_share_group_index(mut e, group_id)
+    if gi_opt is .None {
+        return share_ack_invalid(offset).result
+    }
+    let gi = gi_opt ?? 0
+    let groups = e.share_groups.values_view_mut()
+    let outcome = share_ack_group(mut groups[gi], topic_id, member_id, partition, offset, ack_type)
+    let result = outcome.result
+    let payload = outcome.payload
+    if result.error_code == tailbird_types.ERR_NONE && result.dead_lettered {
+        let dlq_topic = "$topic.dlq"
+        let dlq_offset: i64 = -1
+        let dlq_err = ensure_dlq_topic(mut e, topic)
+        if dlq_err == tailbird_types.ERR_NONE {
+            let pr = e.produce(dlq_topic, 0, payload, 1, -1, -1, -1, 0, 0, false)
+            if pr.error_code == tailbird_types.ERR_NONE {
+                dlq_offset = pr.base_offset
+            }
+        }
+        return ShareAckResult {
+            error_code: result.error_code,
+            offset: result.offset,
+            delivery_count: result.delivery_count,
+            dead_lettered: true,
+            dlq_topic,
+            dlq_offset,
+        }
+    }
+    result
+}
+
+pub fn BrokerEngine.create_delegation_token(
+    mut e: BrokerEngine,
+    spec: DelegationTokenCreate,
+) -> DelegationToken {
+    e.next_token_seq += 1
+    let token_id = "token-${e.next_token_seq}"
+    let expiry = spec.now_ms.saturating_add(spec.max_lifetime_ms)
+    let hmac = delegation_mac_bytes(DelegationMacInput {
+        token_id: token_id.clone()
+        owner_type: spec.owner_principal_type.clone()
+        owner_name: spec.owner_principal_name.clone()
+        requester_type: spec.requester_principal_type.clone()
+        requester_name: spec.requester_principal_name.clone()
+        renewers: spec.renewers.clone()
+        issue_ms: spec.now_ms
+        max_ms: expiry
+    })
+    let token = DelegationToken {
+        token_id,
+        owner_principal_type: spec.owner_principal_type.clone(),
+        owner_principal_name: spec.owner_principal_name.clone(),
+        requester_principal_type: spec.requester_principal_type.clone(),
+        requester_principal_name: spec.requester_principal_name.clone(),
+        renewers: spec.renewers.clone(),
+        issue_timestamp_ms: spec.now_ms,
+        expiry_timestamp_ms: expiry,
+        max_timestamp_ms: expiry,
+        hmac,
+    }
+    e.delegation_tokens.push(token.clone())
+    token
+}
+
+pub fn BrokerEngine.renew_delegation_token(
+    mut e: BrokerEngine,
+    hmac: [u8],
+    renew_period_ms: i64,
+    now_ms: i64,
+) -> (i16, i64) {
+    let idx_opt = delegation_token_index(e, hmac)
+    if idx_opt is .None {
+        return (ERR_DELEGATION_TOKEN_NOT_FOUND, -1)
+    }
+    let idx = idx_opt ?? 0
+    if !delegation_token_signature_valid(e.delegation_tokens[idx]) {
+        return (ERR_DELEGATION_TOKEN_NOT_FOUND, -1)
+    }
+    if e.delegation_tokens[idx].expiry_timestamp_ms <= now_ms {
+        return (ERR_DELEGATION_TOKEN_EXPIRED, -1)
+    }
+    let max_ts = e.delegation_tokens[idx].max_timestamp_ms
+    let new_expiry = now_ms.saturating_add(renew_period_ms)
+    if new_expiry > max_ts {
+        new_expiry = max_ts
+    }
+    e.delegation_tokens[idx].expiry_timestamp_ms = new_expiry
+    (tailbird_types.ERR_NONE, new_expiry)
+}
+
+pub fn BrokerEngine.expire_delegation_token(
+    mut e: BrokerEngine,
+    hmac: [u8],
+    expiry_time_period_ms: i64,
+    now_ms: i64,
+) -> (i16, i64) {
+    let idx_opt = delegation_token_index(e, hmac)
+    if idx_opt is .None {
+        return (ERR_DELEGATION_TOKEN_NOT_FOUND, -1)
+    }
+    let idx = idx_opt ?? 0
+    if !delegation_token_signature_valid(e.delegation_tokens[idx]) {
+        return (ERR_DELEGATION_TOKEN_NOT_FOUND, -1)
+    }
+    if expiry_time_period_ms < 0 {
+        let _ = e.delegation_tokens.try_remove(idx)
+        return (tailbird_types.ERR_NONE, -1)
+    }
+    if e.delegation_tokens[idx].expiry_timestamp_ms <= now_ms {
+        return (ERR_DELEGATION_TOKEN_EXPIRED, -1)
+    }
+    let max_ts = e.delegation_tokens[idx].max_timestamp_ms
+    let new_expiry = now_ms.saturating_add(expiry_time_period_ms)
+    if new_expiry > max_ts {
+        new_expiry = max_ts
+    }
+    e.delegation_tokens[idx].expiry_timestamp_ms = new_expiry
+    (tailbird_types.ERR_NONE, new_expiry)
+}
+
+pub fn BrokerEngine.describe_delegation_tokens(
+    e: BrokerEngine,
+    owners: Option<Vec<(str, str)>>,
+    now_ms: i64,
+) -> Vec<DelegationToken> {
+    let out: Vec<DelegationToken> = Vec.with_capacity(e.delegation_tokens.len())
+    match owners {
+        .None => {
+            for i in 0..e.delegation_tokens.len() {
+                let tok = e.delegation_tokens[i]
+                if tok.expiry_timestamp_ms > now_ms {
+                    out.push(tok.clone())
+                }
+            }
+        }
+        .Some(list) => {
+            for i in 0..e.delegation_tokens.len() {
+                let tok = e.delegation_tokens[i]
+                if tok.expiry_timestamp_ms <= now_ms {
+                    continue
+                }
+                for j in 0..list.len() {
+                    if list[j].0 == tok.owner_principal_type
+                        && list[j].1 == tok.owner_principal_name
+                    {
+                        out.push(tok.clone())
+                        break
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn BrokerEngine.describe_share_group_offsets(
+    e: BrokerEngine,
+    group_id: str,
+    topic: str,
+    partition: i32,
+) -> (i16, i64, i32) {
+    if group_id.len() == 0 {
+        return (tailbird_types.ERR_INVALID_GROUP_ID, -1, -1)
+    }
+    let .Some(sg) = e.share_groups.get_view_str(group_id) else {
+        return (tailbird_types.ERR_GROUP_ID_NOT_FOUND, -1, -1)
+    }
+    let .Some(ts) = e.topics.get_view_str(topic) else {
+        return (tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION, -1, -1)
+    }
+    if partition < 0 || partition >= ts.config.partitions {
+        return (tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION, -1, -1)
+    }
+    let log_start = ts.partitions[partition.to_u64()].log_start_offset
+    let start_offset = log_start
+    for i in 0..sg.partitions.len() {
+        let entry = sg.partitions[i]
+        if entry.topic_id == ts.id && entry.partition == partition {
+            let sp = entry.state
+            start_offset = sp.next_discover_offset
+            for j in 0..sp.records.len() {
+                let st = sp.records[j].state
+                if st == 0 || st == 1 {
+                    start_offset = sp.records[j].offset
+                    break
+                }
+            }
+            break
+        }
+    }
+    if start_offset < log_start {
+        start_offset = log_start
+    }
+    (tailbird_types.ERR_NONE, start_offset, 0)
+}
+
+pub fn BrokerEngine.alter_share_group_offsets(
+    mut e: BrokerEngine,
+    group_id: str,
+    topic: str,
+    partition: i32,
+    start_offset: i64,
+) -> i16 {
+    if group_id.len() == 0 {
+        return tailbird_types.ERR_INVALID_GROUP_ID
+    }
+    let gi_opt = broker_share_group_index(mut e, group_id)
+    if gi_opt is .None {
+        return tailbird_types.ERR_GROUP_ID_NOT_FOUND
+    }
+    if start_offset < 0 {
+        return tailbird_types.ERR_INVALID_REQUEST
+    }
+    let topic_id: u64 = 0
+    let partition_count: i32 = 0
+    if e.topics.get_view_str(topic) is .Some(ts) {
+        topic_id = ts.id
+        partition_count = ts.config.partitions
+    } else {
+        return tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+    }
+    if partition < 0 || partition >= partition_count {
+        return tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+    }
+    let gi = gi_opt ?? 0
+    let groups = e.share_groups.values_view_mut()
+    let slot = share_group_slot_index(mut groups[gi], topic_id, partition, true) ?? 0
+    groups[gi].partitions[slot].state.next_discover_offset = start_offset
+    groups[gi].partitions[slot].state.scan_idx = 0
+    groups[gi].partitions[slot].state.records.clear()
+    groups[gi].partitions[slot].state.payloads.clear()
+    tailbird_types.ERR_NONE
+}
+
+pub fn BrokerEngine.delete_share_group_offsets(
+    mut e: BrokerEngine,
+    group_id: str,
+    topic: str,
+) -> i16 {
+    if group_id.len() == 0 {
+        return tailbird_types.ERR_INVALID_GROUP_ID
+    }
+    let gi_opt = broker_share_group_index(mut e, group_id)
+    if gi_opt is .None {
+        return tailbird_types.ERR_GROUP_ID_NOT_FOUND
+    }
+    let topic_id: u64 = 0
+    if e.topics.get_view_str(topic) is .Some(ts) {
+        topic_id = ts.id
+    } else {
+        return tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+    }
+    let gi = gi_opt ?? 0
+    let groups = e.share_groups.values_view_mut()
+    groups[gi].partitions.retain(|p| p.topic_id != topic_id)
+    groups[gi].cached_slot_valid = false
+    tailbird_types.ERR_NONE
+}
+
+pub fn BrokerEngine.route_request(
+    e: BrokerEngine,
+    topic: str,
+    partition: i32,
+    ip: str,
+    client_id: str,
+    rack: str,
+) -> RouteDecision {
+    let kind = tailbird_types.TopicKind.Replicated
+    if e.topics.get_view_str(topic) is .Some(ts) {
+        kind = ts.config.kind
+    }
+    e.router.route(topic, partition, kind, ip, client_id, rack)
+}
+
+priv const DELEGATION_TOKEN_SECRET: str = "tailbird-broker-delegation-token-v1"
+
+priv fn delegation_mac_push_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_be(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv struct DelegationMacInput {
+    token_id: str,
+    owner_type: str,
+    owner_name: str,
+    requester_type: str,
+    requester_name: str,
+    renewers: Vec<(str, str)>,
+    issue_ms: i64,
+    max_ms: i64,
+}
+
+priv fn delegation_mac_bytes(input: DelegationMacInput) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("tailbirddt1")
+    delegation_mac_push_str(mut out, input.token_id)
+    delegation_mac_push_str(mut out, input.owner_type)
+    delegation_mac_push_str(mut out, input.owner_name)
+    delegation_mac_push_str(mut out, input.requester_type)
+    delegation_mac_push_str(mut out, input.requester_name)
+    out.push_u32_be(input.renewers.len().to_u32())
+    for i in 0..input.renewers.len() {
+        delegation_mac_push_str(mut out, input.renewers[i].0)
+        delegation_mac_push_str(mut out, input.renewers[i].1)
+    }
+    out.push_i64(input.issue_ms)
+    out.push_byte(0)
+    out.push_i64(input.max_ms)
+    let key = std.bytes.of_str(DELEGATION_TOKEN_SECRET)
+    let tag = std.crypto.hmac_sha256(key, out.view_of())
+    array32_to_vec(tag)
+}
+
+priv fn delegation_token_signature_valid(token: DelegationToken) -> bool {
+    let expected = delegation_mac_bytes(DelegationMacInput {
+        token_id: token.token_id.clone()
+        owner_type: token.owner_principal_type.clone()
+        owner_name: token.owner_principal_name.clone()
+        requester_type: token.requester_principal_type.clone()
+        requester_name: token.requester_principal_name.clone()
+        renewers: token.renewers.clone()
+        issue_ms: token.issue_timestamp_ms
+        max_ms: token.max_timestamp_ms
+    })
+    bytes_eq(expected, token.hmac)
+}
+
+priv fn delegation_token_index(e: BrokerEngine, hmac: [u8]) -> Option<u64> {
+    if hmac.len() != 32 {
+        return .None
+    }
+    for i in 0..e.delegation_tokens.len() {
+        if bytes_eq(e.delegation_tokens[i].hmac, hmac) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+@inline(never)
+priv fn copy_str_owned(s: str) -> str {
+    s.clone()
+}
+
+@inline(never)
+priv fn copy_byte_vec(bytes: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(bytes.len())
+    v.push_bytes(bytes)
+    v
+}
+
+@inline(never)
+priv fn array32_to_vec(a: [u8; 32]) -> Vec<u8> {
+    copy_byte_vec(a)
+}
+
+@inline
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i]
+    }
+    diff == 0
+}
+
+priv fn produce_error(code: i16) -> ProduceResult {
+    ProduceResult {
+        error_code: code,
+        base_offset: -1,
+        record_count: 0,
+        log_start_offset: -1,
+        log_append_time_ms: -1,
+        duplicate: false,
+    }
+}
+
+priv fn fetch_error(code: i16) -> FetchResult {
+    FetchResult {
+        error_code: code,
+        batches: [],
+        high_watermark: -1,
+        last_stable_offset: -1,
+        log_start_offset: -1,
+        aborted_transactions: [],
+    }
+}
+
+priv fn join_error(code: i16) -> JoinGroupResult {
+    JoinGroupResult {
+        error_code: code,
+        generation_id: -1,
+        protocol_name: "",
+        leader_id: "",
+        member_id: "",
+        members: [],
+    }
+}
+
+priv fn sync_error(code: i16) -> SyncGroupResult {
+    SyncGroupResult { error_code: code, assignment: [] }
+}
+
+priv fn hb_error(code: i16) -> ConsumerGroupHeartbeatResult {
+    ConsumerGroupHeartbeatResult {
+        error_code: code,
+        member_id: "",
+        member_epoch: -1,
+        assignment: [],
+        heartbeat_interval_ms: 0,
+    }
+}
+
+@inline
+priv fn partition_lso(p: PartitionState) -> i64 {
+    let min_off = p.next_offset
+    for i in 0..p.ongoing.len() {
+        if p.ongoing[i].first_offset < min_off {
+            min_off = p.ongoing[i].first_offset
+        }
+    }
+    if min_off < p.log_start_offset {
+        return p.log_start_offset
+    }
+    min_off
+}
+
+priv fn PartitionState.empty() -> PartitionState {
+    PartitionState {
+        log_start_offset: 0,
+        next_offset: 0,
+        total_bytes: 0,
+        batches: [],
+        producers: Map.new(),
+        ongoing: [],
+        aborted_txns: [],
+        batch_txn_offsets: Map.new(),
+    }
+}
+
+priv fn ClassicGroup.empty(group_id: str) -> ClassicGroup {
+    ClassicGroup {
+        group_id: group_id.clone(),
+        state: "Empty",
+        generation_id: 0,
+        synced_generation: -1,
+        protocol_type: "",
+        protocol_name: "",
+        leader_id: "",
+        next_member_seq: 0,
+        members: [],
+        member_index: Map.new(),
+        joined_in_gen: [],
+    }
+}
+

@@ -1,0 +1,1572 @@
+namespace tailbird_proto
+
+priv fn raw_of(r: Record) -> Vec<u8> {
+    let w = WireWriter.new()
+    encode_record(r, mut w)
+    w.into_vec()
+}
+
+priv fn fix_batch_crc(mut raw: Vec<u8>) {
+    let crc: u32 = std.hash.crc32c(raw[21..])
+    raw[17] = (crc >> 24).to_u8()
+    raw[18] = (crc >> 16).to_u8()
+    raw[19] = (crc >> 8).to_u8()
+    raw[20] = crc.to_u8()
+}
+
+test "record encode decode roundtrip" {
+    let key: Vec<u8> = b"my-key"
+    let val: Vec<u8> = b"my-value"
+    let hval: Vec<u8> = b"hval"
+    let headers: Vec<RecordHeader> = []
+    headers.push(RecordHeader.new("h1", .Some(hval.clone())))
+    headers.push(RecordHeader.new("h2", .None))
+    let rec = Record {
+        attributes: 0
+        timestamp_delta: 1234
+        offset_delta: 7
+        key: .Some(key.clone())
+        value: .Some(val.clone())
+        headers
+    }
+    let bytes: Vec<u8> = raw_of(rec)
+    let r = WireReader.new(bytes)
+    let dec = decode_record(mut r)?
+    assert r.remaining() == 0
+    assert dec.attributes == 0
+    assert dec.timestamp_delta == 1234
+    assert dec.offset_delta == 7
+    assert dec.key == .Some(key)
+    assert dec.value == .Some(val)
+    assert dec.headers.len() == 2
+    assert dec.headers[0].key == "h1"
+    assert dec.headers[0].value == .Some(hval)
+    assert dec.headers[1].key == "h2"
+    assert dec.headers[1].value == .None
+}
+
+test "record null and empty key value roundtrip" {
+    let rec = Record.new(.None, .None, -100, -3)
+    let bytes: Vec<u8> = raw_of(rec)
+    let r = WireReader.new(bytes)
+    let dec = decode_record(mut r)?
+    assert dec.key == .None
+    assert dec.value == .None
+    assert dec.timestamp_delta == -100
+    assert dec.offset_delta == -3
+    assert dec.headers.len() == 0
+
+    let empty: Vec<u8> = []
+    let rec2 = Record.new(.Some(empty.clone()), .Some(empty.clone()), 0, 0)
+    let bytes2: Vec<u8> = raw_of(rec2)
+    let r2 = WireReader.new(bytes2)
+    let dec2 = decode_record(mut r2)?
+    assert dec2.key == .Some(empty.clone())
+    assert dec2.value == .Some(empty)
+}
+
+test "record find header helper" {
+    let headers: Vec<RecordHeader> = []
+    headers.push(RecordHeader.new("a", .None))
+    let hx: Vec<u8> = b"x"
+    headers.push(RecordHeader.new("b", .Some(hx)))
+    assert find_record_header(headers, "a") == .None
+    let found = find_record_header(headers, "b")
+    assert found is .Some(v) && v == b"x"
+    assert find_record_header(headers, "missing") == .None
+}
+
+test "record batch encode decode roundtrip and crc" {
+    let recs: Vec<Record> = []
+    let headers: Vec<RecordHeader> = []
+    headers.push(RecordHeader.new("trace", .Some(b"abc")))
+    recs.push(Record {
+        attributes: 0
+        timestamp_delta: 0
+        offset_delta: 0
+        key: .Some(b"k1")
+        value: .Some(b"v1")
+        headers
+    })
+    recs.push(Record {
+        attributes: 0
+        timestamp_delta: 25
+        offset_delta: 1
+        key: .Some(b"k2")
+        value: .None
+        headers: []
+    })
+    let raw: Vec<u8> = build_record_batch(100, 1700000000000, 1700000000025, 42, 3, 7, recs)
+    assert raw.len() > 61
+    let lenr = WireReader.new(raw)
+    let _ = lenr.read_i64()?
+    let blen: i32 = lenr.read_i32()?
+    assert blen == raw.len().to_i32() - 12
+
+    let b = decode_record_batch(raw)?
+    assert b.base_offset == 100
+    assert b.batch_length == blen
+    assert b.partition_leader_epoch == -1
+    assert b.magic == 2
+    assert b.attributes == 0
+    assert b.last_offset_delta == 1
+    assert b.base_timestamp == 1700000000000
+    assert b.max_timestamp == 1700000000025
+    assert b.producer_id == 42
+    assert b.producer_epoch == 3
+    assert b.base_sequence == 7
+    assert b.records_count == 2
+    assert b.crc == std.hash.crc32c(raw[21..])
+    assert b.compression_codec() == 0
+    assert b.timestamp_type() == 0
+    assert !b.is_transactional()
+    assert !b.is_control()
+    assert b.records.len() == 2
+    assert b.records[0] == recs[0]
+    assert b.records[1] == recs[1]
+    assert b.raw_records == std.slice.to_vec(raw[61..])
+
+    let raw2: Vec<u8> = encode_record_batch(b)
+    assert raw2 == raw
+}
+
+test "record batch crc corruption and header validation" {
+    let recs: Vec<Record> = []
+    recs.push(Record.new(.None, .Some(b"payload"), 0, 0))
+    let raw: Vec<u8> = build_record_batch(0, 10, 10, 1, 0, 0, recs)
+    let valid = decode_record_batch(raw)?
+    assert valid.records.len() == 1
+
+    let bad_crc = raw.clone()
+    bad_crc[raw.len() - 1] = bad_crc[raw.len() - 1] ^ 0xff
+    let k: ProtoErrorKind = .InvalidLength
+    try { let _ = decode_record_batch(bad_crc)? } catch { ProtoError { kind, .. } => { k = kind } }
+    assert k == .CrcMismatch
+
+    let bad_magic = raw.clone()
+    bad_magic[16] = 1
+    let k2: ProtoErrorKind = .InvalidLength
+    try { let _ = decode_record_batch(bad_magic)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .InvalidMagic
+
+    let bad_len = raw.clone()
+    bad_len[11] = 99
+    let k3: ProtoErrorKind = .InvalidLength
+    try { let _ = decode_record_batch_header(bad_len)? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .BatchLengthMismatch
+
+    let short: Vec<u8> = std.slice.to_vec(raw[0..40])
+    let k4: ProtoErrorKind = .InvalidLength
+    try { let _ = decode_record_batch(short)? } catch { ProtoError { kind, .. } => { k4 = kind } }
+    assert k4 == .BatchTooShort
+}
+
+test "record batch patch base offset preserves crc" {
+    let recs: Vec<Record> = []
+    recs.push(Record.new(.Some(b"k"), .Some(b"v"), 0, 0))
+    let raw: Vec<u8> = build_record_batch(5, 100, 100, 9, 1, 0, recs)
+    let before = decode_record_batch(raw)?
+    let patched = raw.clone()
+    patch_base_offset(mut patched, 1234567890123)
+    let after = decode_record_batch(patched)?
+    assert after.base_offset == 1234567890123
+    assert after.crc == before.crc
+    assert after.producer_id == 9
+    assert after.records.len() == 1
+    assert after.records[0].key == .Some(b"k")
+}
+
+test "control batches commit and abort" {
+    let commit_raw: Vec<u8> = encode_control_batch(500, 77, 2, 1700000123456, true)
+    let cb = decode_record_batch(commit_raw)?
+    assert cb.base_offset == 500
+    assert cb.magic == 2
+    assert cb.attributes == 0x30
+    assert cb.is_transactional()
+    assert cb.is_control()
+    assert is_transactional(cb.attributes)
+    assert is_control(cb.attributes)
+    assert cb.compression_codec() == 0
+    assert cb.timestamp_type() == 0
+    assert cb.producer_id == 77
+    assert cb.producer_epoch == 2
+    assert cb.base_sequence == -1
+    assert cb.base_timestamp == 1700000123456
+    assert cb.max_timestamp == 1700000123456
+    assert cb.records_count == 1
+    assert cb.last_offset_delta == 0
+    assert cb.records.len() == 1
+    let crec = cb.records[0]
+    assert crec.attributes == 0
+    assert crec.timestamp_delta == 0
+    assert crec.offset_delta == 0
+    assert crec.headers.len() == 0
+    let ckey: Vec<u8> = b"\x00\x00\x00\x01"
+    let cval: Vec<u8> = b"\x00\x00\x00\x00\x00\x00"
+    assert crec.key == .Some(ckey)
+    assert crec.value == .Some(cval)
+
+    let abort_raw: Vec<u8> = encode_control_batch(501, 77, 2, 1700000123457, false)
+    let ab = decode_record_batch(abort_raw)?
+    assert ab.base_offset == 501
+    assert ab.is_transactional()
+    assert ab.is_control()
+    assert ab.records.len() == 1
+    let arec = ab.records[0]
+    let akey: Vec<u8> = b"\x00\x00\x00\x00"
+    assert arec.key == .Some(akey)
+    let aval: Vec<u8> = b"\x00\x00\x00\x00\x00\x00"
+    assert arec.value == .Some(aval)
+}
+
+test "record batch attribute helpers" {
+    assert compression_codec(0) == 0
+    assert compression_codec(1) == 1
+    assert compression_codec(7) == 7
+    assert compression_codec(0x3f) == 7
+    assert timestamp_type(0) == 0
+    assert timestamp_type(8) == 1
+    assert timestamp_type(0x37) == 0
+    assert !is_transactional(0)
+    assert is_transactional(0x10)
+    assert !is_control(0x10)
+    assert is_control(0x20)
+    assert is_transactional(0x30) && is_control(0x30)
+}
+
+test "record batches stream decode" {
+    let r1: Vec<Record> = []
+    r1.push(Record.new(.Some(b"a"), .Some(b"1"), 0, 0))
+    let r2: Vec<Record> = []
+    r2.push(Record.new(.Some(b"b"), .Some(b"2"), 0, 0))
+    r2.push(Record.new(.Some(b"c"), .Some(b"3"), 1, 1))
+    let b1: Vec<u8> = build_record_batch(0, 10, 10, 5, 0, 0, r1)
+    let b2: Vec<u8> = build_record_batch(1, 11, 12, 5, 0, 2, r2)
+    let stream = WireWriter.new()
+    stream.write_raw(b1)
+    stream.write_raw(b2)
+    let data: Vec<u8> = stream.into_vec()
+    let batches: Vec<RecordBatch> = decode_record_batches(data)?
+    assert batches.len() == 2
+    assert batches[0].base_offset == 0
+    assert batches[0].records.len() == 1
+    assert batches[1].base_offset == 1
+    assert batches[1].records.len() == 2
+    assert batches[1].records[1].value == .Some(b"3")
+}
+
+test "record batch empty records" {
+    let recs: Vec<Record> = []
+    let raw: Vec<u8> = build_record_batch(0, 0, 0, -1, -1, -1, recs)
+    let b = decode_record_batch(raw)?
+    assert b.records_count == 0
+    assert b.records.len() == 0
+    assert b.raw_records.len() == 0
+}
+
+test "record truncated fails" {
+    let trunc: Vec<u8> = b"\x20\x00"
+    let r = WireReader.new(trunc)
+    let k: ProtoErrorKind = .InvalidLength
+    try { let _ = decode_record(mut r)? } catch { ProtoError { kind, .. } => { k = kind } }
+    assert k == .Truncated
+}
+
+test "record malformed lengths and trailing body bytes" {
+    let negative: Vec<u8> = b"\x01"
+    let r = WireReader.new(negative)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = decode_record(mut r)? } catch { ProtoError { kind, .. } => { k = kind } }
+    assert k == .InvalidLength
+
+    let zero_body: Vec<u8> = b"\x00"
+    let r2 = WireReader.new(zero_body)
+    let k2: ProtoErrorKind = .InvalidLength
+    try { let _ = decode_record(mut r2)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .Truncated
+
+    let over_body: Vec<u8> = b"\x04\x00"
+    let r3 = WireReader.new(over_body)
+    let k3: ProtoErrorKind = .InvalidLength
+    try { let _ = decode_record(mut r3)? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .Truncated
+
+    let valid = raw_of(Record.new(.None, .None, 0, 0))
+    let bad_key_len = valid.clone()
+    bad_key_len[4] = 3
+    let r4 = WireReader.new(bad_key_len)
+    let k4: ProtoErrorKind = .Truncated
+    try { let _ = decode_record(mut r4)? } catch { ProtoError { kind, .. } => { k4 = kind } }
+    assert k4 == .InvalidLength
+
+    let bad_hcount = valid.clone()
+    bad_hcount[6] = 1
+    let r5 = WireReader.new(bad_hcount)
+    let k5: ProtoErrorKind = .Truncated
+    try { let _ = decode_record(mut r5)? } catch { ProtoError { kind, .. } => { k5 = kind } }
+    assert k5 == .InvalidLength
+
+    let trailing = WireWriter.new()
+    trailing.write_raw(valid)
+    trailing.write_u8(0)
+    let trailing_bytes: Vec<u8> = trailing.into_vec()
+    trailing_bytes[0] = 14
+    let r6 = WireReader.new(trailing_bytes)
+    let k6: ProtoErrorKind = .InvalidLength
+    try { let _ = decode_record(mut r6)? } catch { ProtoError { kind, .. } => { k6 = kind } }
+    assert k6 == .TrailingBytes
+}
+
+test "record batch count mismatches and unsupported compression" {
+    let recs: Vec<Record> = []
+    recs.push(Record.new(.None, .Some(b"v"), 0, 0))
+    let raw: Vec<u8> = build_record_batch(0, 1, 1, 1, 0, 0, recs)
+    let zero_count = raw.clone()
+    zero_count[57] = 0
+    zero_count[58] = 0
+    zero_count[59] = 0
+    zero_count[60] = 0
+    fix_batch_crc(mut zero_count)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = decode_record_batch(zero_count)? } catch { ProtoError { kind, .. } => { k = kind } }
+    assert k == .RecordCountMismatch
+
+    let two_count = raw.clone()
+    two_count[59] = 0
+    two_count[60] = 2
+    fix_batch_crc(mut two_count)
+    let k2: ProtoErrorKind = .Truncated
+    try { let _ = decode_record_batch(two_count)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .RecordCountMismatch
+
+    let two_recs: Vec<Record> = []
+    two_recs.push(Record.new(.None, .Some(b"a"), 0, 0))
+    two_recs.push(Record.new(.None, .Some(b"b"), 0, 1))
+    let raw2: Vec<u8> = build_record_batch(0, 1, 1, 1, 0, 0, two_recs)
+    let one_count = raw2.clone()
+    one_count[59] = 0
+    one_count[60] = 1
+    fix_batch_crc(mut one_count)
+    let k3: ProtoErrorKind = .Truncated
+    try { let _ = decode_record_batch(one_count)? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .RecordCountMismatch
+
+    let compressed = raw.clone()
+    compressed[22] = 5
+    fix_batch_crc(mut compressed)
+    let k4: ProtoErrorKind = .Truncated
+    try { let _ = decode_record_batch(compressed.clone())? } catch { ProtoError { kind, .. } => { k4 = kind } }
+    assert k4 == .UnsupportedCompression
+    let k5: ProtoErrorKind = .Truncated
+    try { let _ = decode_record_batch_header(compressed.clone())? } catch { ProtoError { kind, .. } => { k5 = kind } }
+    assert k5 == .UnsupportedCompression
+    let hdr = decode_record_batch_header(raw)?
+    assert hdr.compression_codec() == 0
+    assert hdr.records_count == 1
+}
+
+test "record batch slices and truncated streams" {
+    let r1: Vec<Record> = []
+    r1.push(Record.new(.Some(b"a"), .Some(b"1"), 0, 0))
+    let r2: Vec<Record> = []
+    r2.push(Record.new(.Some(b"b"), .Some(b"2"), 0, 0))
+    let b1: Vec<u8> = build_record_batch(10, 1, 1, 1, 0, 0, r1)
+    let b2: Vec<u8> = build_record_batch(11, 2, 2, 1, 0, 1, r2)
+    let w = WireWriter.new()
+    w.write_raw(b1)
+    w.write_raw(b2)
+    let stream: Vec<u8> = w.into_vec()
+    let slices = decode_record_batch_slices(stream)?
+    assert slices.len() == 2
+    assert slices[0].start == 0 && slices[0].end == b1.len()
+    assert slices[0].header.base_offset == 10
+    assert slices[0].header.records_count == 1
+    assert slices[0].header.records.len() == 0
+    assert slices[0].header.raw_records.len() == 0
+    assert slices[1].start == b1.len()
+    assert slices[1].end == stream.len()
+    assert slices[1].header.base_offset == 11
+
+    let truncated = stream[0..stream.len() - 1].to_vec()
+    let k: ProtoErrorKind = .InvalidLength
+    try { let _ = decode_record_batches(truncated)? } catch { ProtoError { kind, .. } => { k = kind } }
+    assert k == .Truncated
+
+    let partial: Vec<u8> = b"\x00\x00\x00\x00\x00\x00\x00\x00"
+    let k2: ProtoErrorKind = .InvalidLength
+    try { let _ = decode_record_batch_slices(partial)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .BatchTooShort
+}
+
+test "record patch base offset ignores short buffers and crc32c vector" {
+    let raw: Vec<u8> = b"\x01\x02\x03"
+    patch_base_offset(mut raw, 99)
+    assert raw.len() == 3 && raw[0] == 1 && raw[2] == 3
+    assert std.hash.crc32c(b"123456789") == 0xe3069283
+}
+
+priv fn compression_test_records() -> Vec<Record> {
+    let recs: Vec<Record> = []
+    let headers1: Vec<RecordHeader> = []
+    headers1.push(RecordHeader.new("trace", .Some(b"abc-123")))
+    headers1.push(RecordHeader.new("empty", .None))
+    recs.push(Record {
+        attributes: 0
+        timestamp_delta: 0
+        offset_delta: 0
+        key: .Some(b"key-one")
+        value: .Some(b"value-one-value-one-value-one")
+        headers: headers1
+    })
+    recs.push(Record {
+        attributes: 0
+        timestamp_delta: 25
+        offset_delta: 1
+        key: .Some(b"key-two")
+        value: .None
+        headers: []
+    })
+    let headers3: Vec<RecordHeader> = []
+    headers3.push(RecordHeader.new("h", .Some(b"z")))
+    recs.push(Record {
+        attributes: 0
+        timestamp_delta: 50
+        offset_delta: 2
+        key: .None
+        value: .Some(b"value-three")
+        headers: headers3
+    })
+    recs
+}
+
+test "compressed record batch roundtrip all codecs" {
+    for codec in [1i16, 2i16, 3i16, 4i16] {
+        let recs: Vec<Record> = compression_test_records()
+        let raw: Vec<u8> = build_compressed_record_batch(100, 1700000000000, 1700000000050, 42, 3, 7, codec, recs)?
+        assert raw.len() > 61
+        assert raw[22] == codec.to_u8()
+        assert raw[22] & 0xf8 == 0
+
+        let hdr = decode_record_batch_header(raw)?
+        assert hdr.compression_codec() == codec
+        assert hdr.records_count == 3
+        assert hdr.records.len() == 0
+        assert hdr.raw_records.len() == 0
+        assert hdr.batch_length == raw.len().to_i32() - 12
+        assert hdr.crc == std.hash.crc32c(raw[21..])
+
+        let b = decode_record_batch(raw)?
+        assert b.base_offset == 100
+        assert b.compression_codec() == codec
+        assert b.records_count == 3
+        assert b.records == recs
+        assert b.records[0].key == recs[0].key
+        assert b.records[0].value == recs[0].value
+        assert b.records[0].headers == recs[0].headers
+        assert b.records[1].key == recs[1].key
+        assert b.records[1].value == .None
+        assert b.records[2].headers == recs[2].headers
+        assert b.raw_records == std.slice.to_vec(raw[61..])
+
+        let reencoded: Vec<u8> = encode_record_batch(b)
+        assert reencoded == raw
+        let b2 = decode_record_batch(reencoded)?
+        assert b2.compression_codec() == codec
+        assert b2.records == recs
+    }
+}
+
+test "compressed record batch codec none matches plain" {
+    let recs: Vec<Record> = compression_test_records()
+    let plain: Vec<u8> = build_record_batch(7, 1000, 1050, 9, 1, 2, recs)
+    let built: Vec<u8> = build_compressed_record_batch(7, 1000, 1050, 9, 1, 2, COMPRESSION_NONE, recs)?
+    assert built == plain
+    let b = decode_record_batch(built)?
+    assert b.compression_codec() == 0
+    assert b.records.len() == 3
+}
+
+test "compressed record batch empty records all codecs" {
+    for codec in [0i16, 1i16, 2i16, 3i16, 4i16] {
+        let recs: Vec<Record> = []
+        let raw: Vec<u8> = build_compressed_record_batch(0, 0, 0, -1, -1, -1, codec, recs)?
+        let hdr = decode_record_batch_header(raw)?
+        assert hdr.compression_codec() == codec
+        assert hdr.records_count == 0
+        let b = decode_record_batch(raw)?
+        assert b.compression_codec() == codec
+        assert b.records_count == 0
+        assert b.records.len() == 0
+        assert b.raw_records.len() == 0
+    }
+}
+
+test "compression codecs roundtrip payload sizes and exact max_out" {
+    assert COMPRESSION_NONE == 0
+    assert COMPRESSION_GZIP == 1
+    assert COMPRESSION_SNAPPY == 2
+    assert COMPRESSION_LZ4 == 3
+    assert COMPRESSION_ZSTD == 4
+    assert MAX_DECOMPRESSED_BYTES == 67108864
+
+    let payload: Vec<u8> = Vec.with_capacity(70000)
+    let i: u64 = 0
+    while i < 70000 {
+        let v: u8 = (i % 251).to_u8()
+        payload.push(v)
+        i += 1
+    }
+    let empty: Vec<u8> = []
+    let small: Vec<u8> = b"abcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabc"
+    for codec in [0i16, 1i16, 2i16, 3i16, 4i16] {
+        let comp_empty: Vec<u8> = compress_records(codec, empty)?
+        let dec_empty: Vec<u8> = decompress_records(codec, comp_empty, MAX_DECOMPRESSED_BYTES)?
+        assert dec_empty.len() == 0
+
+        let comp: Vec<u8> = compress_records(codec, payload)?
+        let dec: Vec<u8> = decompress_records(codec, comp, MAX_DECOMPRESSED_BYTES)?
+        assert dec == payload
+
+        let comp_small: Vec<u8> = compress_records(codec, small)?
+        let dec_small: Vec<u8> = decompress_records(codec, comp_small, small.len())?
+        assert dec_small == small
+
+        let k: ProtoErrorKind = .Truncated
+        try { let _ = decompress_records(codec, comp_small, 10)? } catch { ProtoError { kind, .. } => { k = kind } }
+        assert k == .InvalidLength
+    }
+}
+
+test "compression unknown codec rejected everywhere" {
+    let data: Vec<u8> = b"payload"
+    let k1: ProtoErrorKind = .Truncated
+    let o1: u64 = 0
+    try { let _ = compress_records(5, data)? } catch { ProtoError { kind, offset } => { k1 = kind; o1 = offset } }
+    assert k1 == .UnsupportedCompression && o1 == 21
+
+    let k2: ProtoErrorKind = .Truncated
+    let o2: u64 = 0
+    try { let _ = decompress_records(5, data, 1024)? } catch { ProtoError { kind, offset } => { k2 = kind; o2 = offset } }
+    assert k2 == .UnsupportedCompression && o2 == 21
+
+    let k3: ProtoErrorKind = .Truncated
+    let o3: u64 = 0
+    try { let _ = compress_records(-1, data)? } catch { ProtoError { kind, offset } => { k3 = kind; o3 = offset } }
+    assert k3 == .UnsupportedCompression && o3 == 21
+
+    let recs: Vec<Record> = []
+    let k4: ProtoErrorKind = .Truncated
+    let o4: u64 = 0
+    try { let _ = build_compressed_record_batch(0, 0, 0, 0, 0, 0, 5, recs)? } catch { ProtoError { kind, offset } => { k4 = kind; o4 = offset } }
+    assert k4 == .UnsupportedCompression && o4 == 21
+}
+
+test "snappy raw blocks xerial framing and malformed inputs" {
+    let raw_hello: Vec<u8> = b"\x05\x10hello"
+    let hello: Vec<u8> = b"hello"
+    assert decompress_records(COMPRESSION_SNAPPY, raw_hello, 64)? == hello
+
+    let raw_copy2: Vec<u8> = b"\x0a\x0c\x61\x62\x63\x64\x16\x04\x00"
+    let expected_copy2: Vec<u8> = b"abcdabcdab"
+    assert decompress_records(COMPRESSION_SNAPPY, raw_copy2, 64)? == expected_copy2
+
+    let raw_copy1: Vec<u8> = b"\x0a\x00\x61\x15\x01"
+    let expected_copy1: Vec<u8> = b"aaaaaaaaaa"
+    assert decompress_records(COMPRESSION_SNAPPY, raw_copy1, 64)? == expected_copy1
+
+    let framed: Vec<u8> = Vec.with_capacity(64)
+    framed.push_bytes(b"\x82SNAPPY\x00")
+    framed.push_u32_be(1u32)
+    framed.push_u32_be(1u32)
+    framed.push_u32_be(7u32)
+    framed.push_bytes(raw_hello)
+    let raw_world: Vec<u8> = b"\x05\x10world"
+    framed.push_u32_be(7u32)
+    framed.push_bytes(raw_world)
+    let expected_framed: Vec<u8> = b"helloworld"
+    assert decompress_records(COMPRESSION_SNAPPY, framed, 64)? == expected_framed
+
+    let own: Vec<u8> = compress_records(COMPRESSION_SNAPPY, expected_framed)?
+    assert own[0] == 0x82 && own[7] == 0
+    assert own[8] == 0 && own[9] == 0 && own[10] == 0 && own[11] == 1
+    assert own[12] == 0 && own[13] == 0 && own[14] == 0 && own[15] == 1
+
+    let k1: ProtoErrorKind = .InvalidLength
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, b"\x05\x10hi", 64)? } catch { ProtoError { kind, .. } => { k1 = kind } }
+    assert k1 == .Truncated
+
+    let k2: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, b"\x06\x00a\x16\x04\x00", 64)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .InvalidLength
+
+    let k3: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, b"\x01\x00a\x00b", 64)? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .InvalidLength
+
+    let cut: Vec<u8> = std.slice.to_vec(framed[0..framed.len() - 2])
+    let k4: ProtoErrorKind = .InvalidLength
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, cut, 64)? } catch { ProtoError { kind, .. } => { k4 = kind } }
+    assert k4 == .Truncated
+}
+
+test "lz4 compressed and uncompressed blocks checksums and corruption" {
+    assert xxhash32(b"123456789") == 0x937bad67u32
+    assert xxhash32(b"abc") == 0x32d153ffu32
+    assert xxhash32(b"") == 0x02cc5d05u32
+    let small: Vec<u8> = b"hello"
+    let raw_small: Vec<u8> = compress_records(COMPRESSION_LZ4, small)?
+    assert raw_small[0] == 0x04 && raw_small[1] == 0x22 && raw_small[2] == 0x4d && raw_small[3] == 0x18
+    assert raw_small[4] == 0x60 && raw_small[5] == 0x70 && raw_small[6] == 0x73
+    assert raw_small[10] == 0x80
+    assert decompress_records(COMPRESSION_LZ4, raw_small, 64)? == small
+
+    let repeat: Vec<u8> = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let raw_repeat: Vec<u8> = compress_records(COMPRESSION_LZ4, repeat)?
+    assert (raw_repeat[10] & 0x80) == 0
+    assert raw_repeat.len() < repeat.len()
+    assert decompress_records(COMPRESSION_LZ4, raw_repeat, 1024)? == repeat
+
+    let bad_hc: Vec<u8> = raw_repeat.clone()
+    bad_hc[6] = bad_hc[6] ^ 0xff
+    let k1: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_LZ4, bad_hc, 1024)? } catch { ProtoError { kind, .. } => { k1 = kind } }
+    assert k1 == .InvalidLength
+
+    let bad_magic: Vec<u8> = raw_small.clone()
+    bad_magic[0] = 0x05
+    let k2: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_LZ4, bad_magic, 1024)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .InvalidLength
+
+    let cut: Vec<u8> = std.slice.to_vec(raw_repeat[0..raw_repeat.len() - 1])
+    let k3: ProtoErrorKind = .InvalidLength
+    try { let _ = decompress_records(COMPRESSION_LZ4, cut, 1024)? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .Truncated
+
+    let content: Vec<u8> = b"content-checksum-payload-content-checksum-payload-content-checksum-payload"
+    let frame: Vec<u8> = lz4_frame_with_checksums(content, false)
+    assert decompress_records(COMPRESSION_LZ4, frame, 4096)? == content
+    let bad_cc: Vec<u8> = frame.clone()
+    bad_cc[bad_cc.len() - 1] = bad_cc[bad_cc.len() - 1] ^ 0xff
+    let k4: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_LZ4, bad_cc, 4096)? } catch { ProtoError { kind, .. } => { k4 = kind } }
+    assert k4 == .InvalidLength
+
+    let frame_bc: Vec<u8> = lz4_frame_with_checksums(content, true)
+    assert decompress_records(COMPRESSION_LZ4, frame_bc, 4096)? == content
+    let bad_bc: Vec<u8> = frame_bc.clone()
+    bad_bc[11] = bad_bc[11] ^ 0xff
+    let k5: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_LZ4, bad_bc, 4096)? } catch { ProtoError { kind, .. } => { k5 = kind } }
+    assert k5 == .InvalidLength
+
+    let frame_cs: Vec<u8> = lz4_frame_with_content_size(content)
+    assert decompress_records(COMPRESSION_LZ4, frame_cs, 4096)? == content
+
+    let trailing: Vec<u8> = frame.clone()
+    trailing.push_byte(0u8)
+    let k6: ProtoErrorKind = .InvalidLength
+    try { let _ = decompress_records(COMPRESSION_LZ4, trailing, 4096)? } catch { ProtoError { kind, .. } => { k6 = kind } }
+    assert k6 == .TrailingBytes
+}
+
+priv fn lz4_frame_with_checksums(data: Vec<u8>, block_checksum: bool) -> Vec<u8> {
+    let flg: u8 = if block_checksum { 0x74u8 } else { 0x64u8 }
+    let out: Vec<u8> = Vec.with_capacity(data.len() + 40)
+    out.push_u32_le(0x184d2204u32)
+    out.push_byte(flg)
+    out.push_byte(0x70u8)
+    let desc: [u8; 2] = [flg, 0x70u8]
+    let hc: u32 = xxhash32(desc)
+    out.push_byte(((hc >> 8) & 0xff).to_u8())
+    out.push_u32_le(0x80000000u32 | data.len().to_u32())
+    out.push_bytes(data)
+    if block_checksum {
+        let bc: u32 = xxhash32(data)
+        out.push_u32_le(bc)
+    }
+    out.push_u32_le(0u32)
+    let cc: u32 = xxhash32(data)
+    out.push_u32_le(cc)
+    out
+}
+
+priv fn lz4_frame_with_content_size(data: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len() + 40)
+    out.push_u32_le(0x184d2204u32)
+    out.push_byte(0x68u8)
+    out.push_byte(0x70u8)
+    out.push_u64_le(data.len())
+    let desc: Vec<u8> = Vec.with_capacity(10)
+    desc.push_byte(0x68u8)
+    desc.push_byte(0x70u8)
+    desc.push_u64_le(data.len())
+    let hc: u32 = xxhash32(desc)
+    out.push_byte(((hc >> 8) & 0xff).to_u8())
+    out.push_u32_le(0x80000000u32 | data.len().to_u32())
+    out.push_bytes(data)
+    out.push_u32_le(0u32)
+    out
+}
+
+test "compression corruption and zip bomb rejection" {
+    let zeros: Vec<u8> = Vec.filled(100000u64, 0u8)
+    for codec in [1i16, 2i16, 3i16, 4i16] {
+        let comp: Vec<u8> = compress_records(codec, zeros)?
+        assert comp.len() < zeros.len()
+        let k: ProtoErrorKind = .Truncated
+        try { let _ = decompress_records(codec, comp, 1024)? } catch { ProtoError { kind, .. } => { k = kind } }
+        assert k == .InvalidLength
+
+        let truncated: Vec<u8> = std.slice.to_vec(comp[0..comp.len() - 1])
+        let k2: ProtoErrorKind = .InvalidLength
+        try { let _ = decompress_records(codec, truncated, MAX_DECOMPRESSED_BYTES)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+        assert k2 == .Truncated || k2 == .InvalidLength
+    }
+
+    let tailbird: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_NONE, zeros, 1024)? } catch { ProtoError { kind, .. } => { tailbird = kind } }
+    assert tailbird == .InvalidLength
+
+    for codec in [1i16, 2i16, 3i16, 4i16] {
+        let recs: Vec<Record> = compression_test_records()
+        let raw: Vec<u8> = build_compressed_record_batch(0, 1, 1, 1, 0, 0, codec, recs)?
+        let bad: Vec<u8> = raw.clone()
+        let i: u64 = 61
+        while i < bad.len() {
+            bad[i] = 0xffu8
+            i += 1
+        }
+        fix_batch_crc(mut bad)
+        let k: ProtoErrorKind = .Truncated
+        try { let _ = decode_record_batch(bad)? } catch { ProtoError { kind, .. } => { k = kind } }
+        assert k == .InvalidLength || k == .Truncated
+    }
+}
+
+
+priv fn raw_batch_with_payload(attributes: i16, records_count: i32, payload: [u8]) -> Vec<u8> {
+    let w = WireWriter.new()
+    w.write_i64(0)
+    w.write_i32(0)
+    w.write_i32(-1)
+    w.write_i8(2)
+    w.write_u32(0)
+    w.write_i16(attributes)
+    w.write_i32(0)
+    w.write_i64(0)
+    w.write_i64(0)
+    w.write_i64(-1)
+    w.write_i16(-1)
+    w.write_i32(-1)
+    w.write_i32(records_count)
+    w.write_raw(payload)
+    let out: Vec<u8> = w.into_vec()
+    let blen: u64 = out.len() - 12
+    out[8] = (blen >> 24).to_u8()
+    out[9] = (blen >> 16).to_u8()
+    out[10] = (blen >> 8).to_u8()
+    out[11] = blen.to_u8()
+    fix_batch_crc(mut out)
+    out
+}
+
+priv fn slices_error_kind(raw: Vec<u8>) -> ProtoErrorKind {
+    let k: ProtoErrorKind = .UnsupportedApi
+    try { let _ = decode_record_batch_slices(raw)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+priv fn reject_slices(raw: Vec<u8>) {
+    assert slices_error_kind(raw) != .UnsupportedApi
+}
+
+test "record batch slices reject malicious counts and malformed records" {
+    let rec_bytes: Vec<u8> = raw_of(Record.new(.Some(b"k"), .Some(b"v"), 0, 0))
+
+    let huge_count: Vec<u8> = raw_batch_with_payload(0, 2147483647, b"12345678901234567890")
+    let kh: ProtoErrorKind = slices_error_kind(huge_count)
+    assert kh == .Truncated || kh == .InvalidLength || kh == .RecordCountMismatch
+
+    let trunc_payload: Vec<u8> = std.slice.to_vec(rec_bytes[0..rec_bytes.len() - 1])
+    reject_slices(raw_batch_with_payload(0, 1, trunc_payload))
+
+    let trailing = WireWriter.new()
+    trailing.write_raw(rec_bytes)
+    trailing.write_u8(0x7f)
+    reject_slices(raw_batch_with_payload(0, 1, trailing.into_vec()))
+
+    reject_slices(raw_batch_with_payload(0, 1, b"\x0e\x00\x00\x00\x01\x01\x00\x00"))
+    reject_slices(raw_batch_with_payload(0, 1, b"\x00"))
+    reject_slices(raw_batch_with_payload(0, 1, b"\x01"))
+    reject_slices(raw_batch_with_payload(0, 1, b"\xfe\xff\xff\xff\x0f\x00"))
+
+    let neg_hcount: Vec<u8> = b"\x0c\x00\x00\x00\x01\x01\x01"
+    reject_slices(raw_batch_with_payload(0, 1, neg_hcount))
+
+    let neg_hkey: Vec<u8> = b"\x12\x00\x00\x00\x01\x01\x02\x01\x68\x01"
+    reject_slices(raw_batch_with_payload(0, 1, neg_hkey))
+
+    let bad_hval: Vec<u8> = b"\x12\x00\x00\x00\x01\x01\x02\x02\x68\x03"
+    reject_slices(raw_batch_with_payload(0, 1, bad_hval))
+
+    let good_recs: Vec<Record> = []
+    good_recs.push(Record.new(.Some(b"ok"), .Some(b"value"), 0, 0))
+    let good: Vec<u8> = build_record_batch(0, 1, 1, 1, 0, 0, good_recs)
+    let stream = WireWriter.new()
+    stream.write_raw(good)
+    stream.write_raw(raw_batch_with_payload(0, 1, b"\x00"))
+    reject_slices(stream.into_vec())
+}
+
+test "record batch slices reject corrupt compressed payloads with valid crc" {
+    for codec in [1i16, 2i16, 3i16, 4i16] {
+        let recs: Vec<Record> = compression_test_records()
+        let raw: Vec<u8> = build_compressed_record_batch(0, 1, 1, 1, 0, 0, codec, recs)?
+        let bad: Vec<u8> = raw.clone()
+        let i: u64 = 61
+        while i < bad.len() {
+            bad[i] = 0xffu8
+            i += 1
+        }
+        fix_batch_crc(mut bad)
+        reject_slices(bad)
+
+        let trunc_payload: Vec<u8> = std.slice.to_vec(raw[61..raw.len() - 1])
+        reject_slices(raw_batch_with_payload(codec, 3, trunc_payload))
+
+        let cut_len: u64 = raw.len() - 1
+        let cut: Vec<u8> = std.slice.to_vec(raw[0..cut_len])
+        reject_slices(cut)
+    }
+
+    let zeros: Vec<u8> = Vec.filled(100000u64, 0u8)
+    for codec in [1i16, 2i16, 3i16, 4i16] {
+        let comp: Vec<u8> = compress_records(codec, zeros)?
+        reject_slices(raw_batch_with_payload(codec, 1, comp))
+    }
+}
+
+test "record batch slices accept valid compressed payloads all codecs" {
+    for codec in [0i16, 1i16, 2i16, 3i16, 4i16] {
+        let recs: Vec<Record> = compression_test_records()
+        let raw: Vec<u8> = build_compressed_record_batch(123, 1000, 1050, 7, 1, 2, codec, recs)?
+        let slices = decode_record_batch_slices(raw)?
+        assert slices.len() == 1
+        assert slices[0].header.compression_codec() == codec
+        assert slices[0].header.records_count == 3
+        let hdr = decode_record_batch_header(raw)?
+        validate_record_batch_payload(raw, hdr)?
+
+        let no_recs: Vec<Record> = []
+        let empty_raw: Vec<u8> = build_compressed_record_batch(0, 0, 0, -1, -1, -1, codec, no_recs)?
+        let empty_slices = decode_record_batch_slices(empty_raw)?
+        assert empty_slices.len() == 1
+        assert empty_slices[0].header.records_count == 0
+    }
+}
+
+priv fn sized_test_payload(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let p: u64 = i % 32
+        let v: u8 = if p < 16 { (65 + p).to_u8() } else { ((p - 16) * 3 + 7).to_u8() }
+        out.push(v)
+        i += 1
+    }
+    out
+}
+
+priv fn lz4_single_block_frame(block: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(block.len() + 20)
+    out.push_u32_le(0x184d2204u32)
+    out.push_byte(0x60u8)
+    out.push_byte(0x70u8)
+    let desc: [u8; 2] = [0x60u8, 0x70u8]
+    let hc: u32 = xxhash32(desc)
+    out.push_byte(((hc >> 8) & 0xff).to_u8())
+    out.push_u32_le(block.len().to_u32())
+    out.push_bytes(block)
+    out.push_u32_le(0u32)
+    out
+}
+
+test "compression dynamic hash tables across payload sizes" {
+    let sizes: [u64; 13] = [0u64, 1u64, 15u64, 64u64, 512u64, 1024u64, 1025u64, 4096u64, 4097u64, 16384u64, 16385u64, 65536u64, 70000u64]
+    for codec in [COMPRESSION_SNAPPY, COMPRESSION_LZ4] {
+        for sz in sizes {
+            let payload: Vec<u8> = sized_test_payload(sz)
+            let comp: Vec<u8> = compress_records(codec, payload)?
+            let dec: Vec<u8> = decompress_records(codec, comp, MAX_DECOMPRESSED_BYTES)?
+            assert dec == payload
+            if sz >= 512 {
+                assert comp.len() < payload.len()
+                let dec_exact: Vec<u8> = decompress_records(codec, comp, sz)?
+                assert dec_exact == payload
+            }
+        }
+    }
+}
+
+test "snappy and lz4 overlapping rle copies" {
+    let d: u64 = 1
+    while d <= 3 {
+        let raw: Vec<u8> = Vec.with_capacity(16)
+        raw.push_byte((d + 100).to_u8())
+        raw.push_byte(((d - 1) << 2).to_u8())
+        let j: u64 = 0
+        while j < d {
+            raw.push_byte((65 + j).to_u8())
+            j += 1
+        }
+        raw.push_byte((2u8 | (63u8 << 2)))
+        raw.push_u16_le(d.to_u16())
+        raw.push_byte((2u8 | (35u8 << 2)))
+        raw.push_u16_le(d.to_u16())
+        let dec: Vec<u8> = decompress_records(COMPRESSION_SNAPPY, raw, 1024)?
+        let expected: Vec<u8> = Vec.with_capacity(d + 100)
+        let i: u64 = 0
+        while i < d + 100 {
+            expected.push((65 + (i % d)).to_u8())
+            i += 1
+        }
+        assert dec == expected
+        let comp: Vec<u8> = compress_records(COMPRESSION_SNAPPY, expected)?
+        assert decompress_records(COMPRESSION_SNAPPY, comp, 1024)? == expected
+
+        let block: Vec<u8> = Vec.with_capacity(d + 12)
+        block.push_byte(((d.to_u8() << 4) | 15u8))
+        j = 0
+        while j < d {
+            block.push_byte((65 + j).to_u8())
+            j += 1
+        }
+        block.push_u16_le(d.to_u16())
+        block.push_byte(76u8)
+        block.push_byte(0x50u8)
+        let k: u64 = 0
+        while k < 5 {
+            block.push_byte((65 + ((95 + k) % d)).to_u8())
+            k += 1
+        }
+        let frame: Vec<u8> = lz4_single_block_frame(block)
+        assert decompress_records(COMPRESSION_LZ4, frame, 1024)? == expected
+        let comp_lz4: Vec<u8> = compress_records(COMPRESSION_LZ4, expected)?
+        assert decompress_records(COMPRESSION_LZ4, comp_lz4, 1024)? == expected
+        d += 1
+    }
+}
+
+test "snappy and lz4 non-overlapping copies" {
+    let prefix: Vec<u8> = b"0123456789abcdef"
+    for offset in [8u64, 16u64] {
+        let expected: Vec<u8> = Vec.with_capacity(24)
+        expected.push_bytes(prefix)
+        let src_start: u64 = 16 - offset
+        let j: u64 = 0
+        while j < 8 {
+            expected.push(prefix[src_start + j])
+            j += 1
+        }
+        let raw: Vec<u8> = Vec.with_capacity(24)
+        raw.push_byte(24u8)
+        raw.push_byte((15u8 << 2))
+        raw.push_bytes(prefix)
+        raw.push_byte((2u8 | (7u8 << 2)))
+        raw.push_u16_le(offset.to_u16())
+        assert decompress_records(COMPRESSION_SNAPPY, raw, 1024)? == expected
+
+        let block: Vec<u8> = Vec.with_capacity(36)
+        block.push_byte(0xf4u8)
+        block.push_byte(1u8)
+        block.push_bytes(prefix)
+        block.push_u16_le(offset.to_u16())
+        block.push_byte(0x50u8)
+        let k: u64 = 0
+        while k < 5 {
+            block.push_byte((65 + k).to_u8())
+            k += 1
+        }
+        let lz4_expected: Vec<u8> = Vec.with_capacity(29)
+        lz4_expected.push_bytes(prefix)
+        let j2: u64 = 0
+        while j2 < 8 {
+            lz4_expected.push(prefix[src_start + j2])
+            j2 += 1
+        }
+        lz4_expected.push_bytes(b"ABCDE")
+        let frame: Vec<u8> = lz4_single_block_frame(block)
+        assert decompress_records(COMPRESSION_LZ4, frame, 1024)? == lz4_expected
+    }
+}
+
+test "snappy and lz4 corrupt stream edge cases" {
+    let k1: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, b"\x04\x04ab\x06\x00\x00", 64)? } catch { ProtoError { kind, .. } => { k1 = kind } }
+    assert k1 == .InvalidLength
+
+    let k2: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, b"\x04\x04ab\x06\x03\x00", 64)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .InvalidLength
+
+    let k3: ProtoErrorKind = .InvalidLength
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, b"\x80\x80", 64)? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .Truncated
+
+    let k4: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, b"\x80\x80\x80\x80\x80\x00", 64)? } catch { ProtoError { kind, .. } => { k4 = kind } }
+    assert k4 == .InvalidLength
+
+    let k5: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, b"\x0a\x04ab", 64)? } catch { ProtoError { kind, .. } => { k5 = kind } }
+    assert k5 == .Truncated
+
+    let k6: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, b"\x02\x04ab\x00", 64)? } catch { ProtoError { kind, .. } => { k6 = kind } }
+    assert k6 == .InvalidLength
+
+    let k7: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, b"\xff\xff\xff\xff\x0f", MAX_DECOMPRESSED_BYTES)? } catch { ProtoError { kind, .. } => { k7 = kind } }
+    assert k7 == .InvalidLength
+
+    let f1: Vec<u8> = lz4_single_block_frame(b"\x10A\x00\x00")
+    let l1: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_LZ4, f1, 1024)? } catch { ProtoError { kind, .. } => { l1 = kind } }
+    assert l1 == .InvalidLength
+
+    let f2: Vec<u8> = lz4_single_block_frame(b"\x10A\x02\x00")
+    let l2: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_LZ4, f2, 1024)? } catch { ProtoError { kind, .. } => { l2 = kind } }
+    assert l2 == .InvalidLength
+
+    let f3: Vec<u8> = lz4_single_block_frame(b"\xf0")
+    let l3: ProtoErrorKind = .InvalidLength
+    try { let _ = decompress_records(COMPRESSION_LZ4, f3, 1024)? } catch { ProtoError { kind, .. } => { l3 = kind } }
+    assert l3 == .Truncated
+
+    let f4: Vec<u8> = lz4_single_block_frame(b"\x00\x01")
+    let l4: ProtoErrorKind = .InvalidLength
+    try { let _ = decompress_records(COMPRESSION_LZ4, f4, 1024)? } catch { ProtoError { kind, .. } => { l4 = kind } }
+    assert l4 == .Truncated
+
+    let f5: Vec<u8> = lz4_single_block_frame(b"\x1fA\x01\x00\xff\xff\xff\xff")
+    let l5: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_LZ4, f5, 1024)? } catch { ProtoError { kind, .. } => { l5 = kind } }
+    assert l5 == .InvalidLength
+
+    let good: Vec<u8> = compress_records(COMPRESSION_LZ4, b"trailing-check")?
+    let trailing: Vec<u8> = good.clone()
+    trailing.push_byte(0u8)
+    let l6: ProtoErrorKind = .InvalidLength
+    try { let _ = decompress_records(COMPRESSION_LZ4, trailing, 1024)? } catch { ProtoError { kind, .. } => { l6 = kind } }
+    assert l6 == .TrailingBytes
+}
+
+priv fn snappy_raw_block(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    snappy_compress_raw_into(mut out, data)
+    out
+}
+
+priv fn snappy_append_chunk(mut out: Vec<u8>, ctype: u8, payload: [u8]) {
+    out.push_byte(ctype)
+    let n: u32 = payload.len().to_u32()
+    out.push_byte(n.to_u8())
+    out.push_byte((n >> 8).to_u8())
+    out.push_byte((n >> 16).to_u8())
+    out.push_bytes(payload)
+}
+
+priv fn snappy_framed_bytes(ctype: u8, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"\xff\x06\x00\x00sNaPpY")
+    snappy_append_chunk(mut out, ctype, payload)
+    out
+}
+
+priv fn masked_crc_of(data: [u8]) -> u32 {
+    snappy_mask_crc(std.hash.crc32c(data))
+}
+
+priv fn snappy_payload_with_crc(data: [u8]) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    payload.push_u32_le(masked_crc_of(data))
+    payload.push_bytes(data)
+    payload
+}
+
+test "snappy standard framing chunks checksums armor and skippables" {
+    let hello: Vec<u8> = b"hello"
+    let hello_block: Vec<u8> = snappy_raw_block(hello)
+    let hello_payload: Vec<u8> = []
+    hello_payload.push_u32_le(masked_crc_of(hello))
+    hello_payload.push_bytes(hello_block)
+    let compressed_frame: Vec<u8> = snappy_framed_bytes(0x00, hello_payload)
+    assert decompress_records(COMPRESSION_SNAPPY, compressed_frame, 64)? == hello
+
+    let world: Vec<u8> = b"world"
+    let world_payload: Vec<u8> = snappy_payload_with_crc(world)
+    let uncompressed_frame: Vec<u8> = snappy_framed_bytes(0x01, world_payload)
+    assert decompress_records(COMPRESSION_SNAPPY, uncompressed_frame, 64)? == world
+
+    let skip_frame: Vec<u8> = []
+    skip_frame.push_bytes(b"\xff\x06\x00\x00sNaPpY")
+    snappy_append_chunk(mut skip_frame, 0x80, b"skip-me")
+    snappy_append_chunk(mut skip_frame, 0x00, hello_payload)
+    snappy_append_chunk(mut skip_frame, 0xfd, b"pad-med")
+    snappy_append_chunk(mut skip_frame, 0x01, world_payload)
+    let expected: Vec<u8> = b"helloworld"
+    assert decompress_records(COMPRESSION_SNAPPY, skip_frame, 64)? == expected
+
+    let identifier_only: Vec<u8> = b"\xff\x06\x00\x00sNaPpY"
+    let empty: Vec<u8> = []
+    assert decompress_records(COMPRESSION_SNAPPY, identifier_only, 64)? == empty
+
+    let bad_cc: Vec<u8> = hello_payload.clone()
+    bad_cc[0] = bad_cc[0] ^ 0xff
+    let bad_compressed: Vec<u8> = snappy_framed_bytes(0x00, bad_cc)
+    let k1: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, bad_compressed, 64)? } catch { ProtoError { kind, .. } => { k1 = kind } }
+    assert k1 == .InvalidLength
+
+    let bad_up: Vec<u8> = world_payload.clone()
+    bad_up[0] = bad_up[0] ^ 0xff
+    let bad_uncompressed: Vec<u8> = snappy_framed_bytes(0x01, bad_up)
+    let k2: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, bad_uncompressed, 64)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .InvalidLength
+
+    let bad_id: Vec<u8> = b"\xff\x06\x00\x00sNaPpX"
+    let k3: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, bad_id, 64)? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .InvalidLength
+
+    let short_id: Vec<u8> = b"\xff\x06\x00\x00sNa"
+    let k4: ProtoErrorKind = .InvalidLength
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, short_id, 64)? } catch { ProtoError { kind, .. } => { k4 = kind } }
+    assert k4 == .Truncated
+
+    let reserved: Vec<u8> = snappy_framed_bytes(0x02, b"x")
+    let k5: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, reserved, 64)? } catch { ProtoError { kind, .. } => { k5 = kind } }
+    assert k5 == .InvalidLength
+
+    let pad_type: Vec<u8> = snappy_framed_bytes(0xfe, b"x")
+    let k6: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, pad_type, 64)? } catch { ProtoError { kind, .. } => { k6 = kind } }
+    assert k6 == .InvalidLength
+
+    let no_crc: Vec<u8> = snappy_framed_bytes(0x00, b"ab")
+    let k7: ProtoErrorKind = .InvalidLength
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, no_crc, 64)? } catch { ProtoError { kind, .. } => { k7 = kind } }
+    assert k7 == .Truncated
+
+    let trunc_chunk: Vec<u8> = []
+    trunc_chunk.push_bytes(b"\xff\x06\x00\x00sNaPpY")
+    trunc_chunk.push_byte(0x00u8)
+    trunc_chunk.push_byte(10u8)
+    trunc_chunk.push_byte(0u8)
+    trunc_chunk.push_byte(0u8)
+    trunc_chunk.push_bytes(b"\x01\x02")
+    let k8: ProtoErrorKind = .InvalidLength
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, trunc_chunk, 64)? } catch { ProtoError { kind, .. } => { k8 = kind } }
+    assert k8 == .Truncated
+
+    let bomb: Vec<u8> = snappy_payload_with_crc(Vec.filled(100u64, 65u8))
+    let k9: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, snappy_framed_bytes(0x01, bomb), 10)? } catch { ProtoError { kind, .. } => { k9 = kind } }
+    assert k9 == .InvalidLength
+
+    let bomb_block: Vec<u8> = snappy_raw_block(Vec.filled(100u64, 65u8))
+    let bomb_payload: Vec<u8> = []
+    bomb_payload.push_u32_le(masked_crc_of(Vec.filled(100u64, 65u8)))
+    bomb_payload.push_bytes(bomb_block)
+    let k10: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, snappy_framed_bytes(0x00, bomb_payload), 10)? } catch { ProtoError { kind, .. } => { k10 = kind } }
+    assert k10 == .InvalidLength
+}
+
+test "snappy raw offsets varint limits and xerial header failures" {
+    let k1: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, b"\x06\x00a\x01\x00", 64)? } catch { ProtoError { kind, .. } => { k1 = kind } }
+    assert k1 == .InvalidLength
+
+    let k2: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, b"\x06\x00a\x01\x02", 64)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .InvalidLength
+
+    let k3: ProtoErrorKind = .InvalidLength
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, b"\x80", 64)? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .Truncated
+
+    let k4: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, b"\x80\x80\x80\x80\x10", 64)? } catch { ProtoError { kind, .. } => { k4 = kind } }
+    assert k4 == .InvalidLength
+
+    let k5: ProtoErrorKind = .InvalidLength
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, b"\x01\x01", 64)? } catch { ProtoError { kind, .. } => { k5 = kind } }
+    assert k5 == .Truncated
+
+    let k6: ProtoErrorKind = .InvalidLength
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, b"\x01\x03\x01\x02", 64)? } catch { ProtoError { kind, .. } => { k6 = kind } }
+    assert k6 == .Truncated
+
+    let no_copy_data: Vec<u8> = b"\x01\x03"
+    let k7: ProtoErrorKind = .InvalidLength
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, no_copy_data, 64)? } catch { ProtoError { kind, .. } => { k7 = kind } }
+    assert k7 == .Truncated
+
+    let bad_version: Vec<u8> = []
+    bad_version.push_bytes(b"\x82SNAPPY\x00")
+    bad_version.push_u32_be(2u32)
+    bad_version.push_u32_be(1u32)
+    let k8: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, bad_version, 64)? } catch { ProtoError { kind, .. } => { k8 = kind } }
+    assert k8 == .UnsupportedCompression
+
+    let bad_compat: Vec<u8> = []
+    bad_compat.push_bytes(b"\x82SNAPPY\x00")
+    bad_compat.push_u32_be(1u32)
+    bad_compat.push_u32_be(2u32)
+    let k9: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, bad_compat, 64)? } catch { ProtoError { kind, .. } => { k9 = kind } }
+    assert k9 == .UnsupportedCompression
+
+    let zero_chunk: Vec<u8> = []
+    zero_chunk.push_bytes(b"\x82SNAPPY\x00")
+    zero_chunk.push_u32_be(1u32)
+    zero_chunk.push_u32_be(1u32)
+    zero_chunk.push_u32_be(0u32)
+    let k10: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_SNAPPY, zero_chunk, 64)? } catch { ProtoError { kind, .. } => { k10 = kind } }
+    assert k10 == .InvalidLength
+}
+
+priv fn lz4_frame_with_size_and_checksum(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len() + 40)
+    out.push_u32_le(0x184d2204u32)
+    out.push_byte(0x6cu8)
+    out.push_byte(0x70u8)
+    out.push_u64_le(data.len())
+    let desc: Vec<u8> = Vec.with_capacity(10)
+    desc.push_byte(0x6cu8)
+    desc.push_byte(0x70u8)
+    desc.push_u64_le(data.len())
+    let hc: u32 = xxhash32(desc)
+    out.push_byte(((hc >> 8) & 0xff).to_u8())
+    out.push_u32_le(0x80000000u32 | data.len().to_u32())
+    out.push_bytes(data)
+    out.push_u32_le(0u32)
+    out.push_u32_le(xxhash32(data))
+    out
+}
+
+priv fn lz4_frame_with_declared_size(data: [u8], declared: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len() + 40)
+    out.push_u32_le(0x184d2204u32)
+    out.push_byte(0x68u8)
+    out.push_byte(0x70u8)
+    out.push_u64_le(declared)
+    let desc: Vec<u8> = Vec.with_capacity(10)
+    desc.push_byte(0x68u8)
+    desc.push_byte(0x70u8)
+    desc.push_u64_le(declared)
+    let hc: u32 = xxhash32(desc)
+    out.push_byte(((hc >> 8) & 0xff).to_u8())
+    out.push_u32_le(0x80000000u32 | data.len().to_u32())
+    out.push_bytes(data)
+    out.push_u32_le(0u32)
+    out
+}
+
+test "lz4 frame flags size checksum and offset limits" {
+    let content: Vec<u8> = b"lz4-uncompressed-checksum-and-size-payload"
+    let combined: Vec<u8> = lz4_frame_with_size_and_checksum(content)
+    assert decompress_records(COMPRESSION_LZ4, combined, 4096)? == content
+
+    let bad_declared: Vec<u8> = lz4_frame_with_declared_size(content, content.len() + 1)
+    let k1: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_LZ4, bad_declared, 4096)? } catch { ProtoError { kind, .. } => { k1 = kind } }
+    assert k1 == .InvalidLength
+
+    let sized: Vec<u8> = lz4_frame_with_content_size(content)
+    let k2: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_LZ4, sized, content.len() - 1)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .InvalidLength
+
+    let bad_ver: Vec<u8> = lz4_single_block_frame(b"\x10A")
+    bad_ver[4] = 0x20u8
+    let k3: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_LZ4, bad_ver, 1024)? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .InvalidLength
+
+    let bad_reserved: Vec<u8> = lz4_single_block_frame(b"\x10A")
+    bad_reserved[4] = 0x62u8
+    let k4: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_LZ4, bad_reserved, 1024)? } catch { ProtoError { kind, .. } => { k4 = kind } }
+    assert k4 == .InvalidLength
+
+    let bad_bd_reserved: Vec<u8> = lz4_single_block_frame(b"\x10A")
+    bad_bd_reserved[5] = 0x71u8
+    let k5: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_LZ4, bad_bd_reserved, 1024)? } catch { ProtoError { kind, .. } => { k5 = kind } }
+    assert k5 == .InvalidLength
+
+    let bad_bmax: Vec<u8> = lz4_single_block_frame(b"\x10A")
+    bad_bmax[5] = 0x30u8
+    let k6: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_LZ4, bad_bmax, 1024)? } catch { ProtoError { kind, .. } => { k6 = kind } }
+    assert k6 == .InvalidLength
+
+    let checksum_frame: Vec<u8> = lz4_frame_with_checksums(content, false)
+    let cut_cc: Vec<u8> = std.slice.to_vec(checksum_frame[0..checksum_frame.len() - 2])
+    let k7: ProtoErrorKind = .InvalidLength
+    try { let _ = decompress_records(COMPRESSION_LZ4, cut_cc, 4096)? } catch { ProtoError { kind, .. } => { k7 = kind } }
+    assert k7 == .Truncated
+
+    let small: Vec<u8> = compress_records(COMPRESSION_LZ4, b"block-truncation-check")?
+    let cut_block: Vec<u8> = std.slice.to_vec(small[0..small.len() - 8])
+    let k8: ProtoErrorKind = .InvalidLength
+    try { let _ = decompress_records(COMPRESSION_LZ4, cut_block, 1024)? } catch { ProtoError { kind, .. } => { k8 = kind } }
+    assert k8 == .Truncated
+
+    let offset_zero: Vec<u8> = lz4_single_block_frame(b"\x10A\x00\x00")
+    let k9: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_LZ4, offset_zero, 1024)? } catch { ProtoError { kind, .. } => { k9 = kind } }
+    assert k9 == .InvalidLength
+
+    let offset_past: Vec<u8> = lz4_single_block_frame(b"\x14AB\x03\x00")
+    let k10: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_LZ4, offset_past, 1024)? } catch { ProtoError { kind, .. } => { k10 = kind } }
+    assert k10 == .InvalidLength
+
+    let cut_size_field: Vec<u8> = std.slice.to_vec(sized[0..sized.len() - 6])
+    let k11: ProtoErrorKind = .InvalidLength
+    try { let _ = decompress_records(COMPRESSION_LZ4, cut_size_field, 4096)? } catch { ProtoError { kind, .. } => { k11 = kind } }
+    assert k11 == .Truncated
+}
+
+test "gzip zstd corrupt headers truncation trailing garbage and bombs" {
+    let data: Vec<u8> = b"gzip-and-zstd-edge-case-payload-gzip-and-zstd-edge-case-payload"
+    let gz: Vec<u8> = compress_records(COMPRESSION_GZIP, data)?
+    let gz_bad_magic: Vec<u8> = gz.clone()
+    gz_bad_magic[0] = 0u8
+    let k1: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_GZIP, gz_bad_magic, MAX_DECOMPRESSED_BYTES)? } catch { ProtoError { kind, .. } => { k1 = kind } }
+    assert k1 == .InvalidLength
+
+    let gz_trunc: Vec<u8> = std.slice.to_vec(gz[0..gz.len() - 1])
+    let k2: ProtoErrorKind = .InvalidLength
+    try { let _ = decompress_records(COMPRESSION_GZIP, gz_trunc, MAX_DECOMPRESSED_BYTES)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .Truncated || k2 == .InvalidLength
+
+    let gz_trailing: Vec<u8> = gz.clone()
+    gz_trailing.push_bytes(b"\xde\xad\xbe\xef")
+    let k3: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_GZIP, gz_trailing, MAX_DECOMPRESSED_BYTES)? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .InvalidLength
+
+    let empty: Vec<u8> = []
+    let k4: ProtoErrorKind = .InvalidLength
+    try { let _ = decompress_records(COMPRESSION_GZIP, empty, MAX_DECOMPRESSED_BYTES)? } catch { ProtoError { kind, .. } => { k4 = kind } }
+    assert k4 == .Truncated
+
+    let zeros: Vec<u8> = Vec.filled(100000u64, 0u8)
+    let gz_bomb: Vec<u8> = compress_records(COMPRESSION_GZIP, zeros)?
+    let k5: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_GZIP, gz_bomb, 1024)? } catch { ProtoError { kind, .. } => { k5 = kind } }
+    assert k5 == .InvalidLength
+
+    let zs: Vec<u8> = compress_records(COMPRESSION_ZSTD, data)?
+    let zs_bad_magic: Vec<u8> = zs.clone()
+    zs_bad_magic[0] = 0u8
+    let k6: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_ZSTD, zs_bad_magic, MAX_DECOMPRESSED_BYTES)? } catch { ProtoError { kind, .. } => { k6 = kind } }
+    assert k6 == .InvalidLength
+
+    let zs_trunc: Vec<u8> = std.slice.to_vec(zs[0..zs.len() - 1])
+    let k7: ProtoErrorKind = .InvalidLength
+    try { let _ = decompress_records(COMPRESSION_ZSTD, zs_trunc, MAX_DECOMPRESSED_BYTES)? } catch { ProtoError { kind, .. } => { k7 = kind } }
+    assert k7 == .Truncated || k7 == .InvalidLength
+
+    let zs_trailing: Vec<u8> = zs.clone()
+    zs_trailing.push_bytes(b"\x01\x02\x03\x04")
+    let k8: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_ZSTD, zs_trailing, MAX_DECOMPRESSED_BYTES)? } catch { ProtoError { kind, .. } => { k8 = kind } }
+    assert k8 == .InvalidLength
+
+    let k9: ProtoErrorKind = .InvalidLength
+    try { let _ = decompress_records(COMPRESSION_ZSTD, empty, MAX_DECOMPRESSED_BYTES)? } catch { ProtoError { kind, .. } => { k9 = kind } }
+    assert k9 == .Truncated
+
+    let zs_bomb: Vec<u8> = compress_records(COMPRESSION_ZSTD, zeros)?
+    let k10: ProtoErrorKind = .Truncated
+    try { let _ = decompress_records(COMPRESSION_ZSTD, zs_bomb, 1024)? } catch { ProtoError { kind, .. } => { k10 = kind } }
+    assert k10 == .InvalidLength
+}
+
+priv fn set_batch_u32(mut raw: Vec<u8>, at: u64, v: u32) {
+    std.bytes.store_u32_be_slice(mut raw, at, v)
+}
+
+test "record batch flags lengths counts and last offset validation" {
+    let rec_payload: Vec<u8> = raw_of(Record.new(.Some(b"k"), .Some(b"v"), 0, 0))
+    let txn_raw: Vec<u8> = raw_batch_with_payload(0x10, 1, rec_payload)
+    let txn_hdr = decode_record_batch_header(txn_raw)?
+    assert txn_hdr.is_transactional() && !txn_hdr.is_control()
+    let txn_full = decode_record_batch(txn_raw)?
+    assert txn_full.records.len() == 1
+    assert txn_full.records[0].key == .Some(b"k")
+
+    let control_only: Vec<u8> = raw_batch_with_payload(0x20, 1, rec_payload)
+    let ctl_hdr = decode_record_batch_header(control_only)?
+    assert ctl_hdr.is_control() && !ctl_hdr.is_transactional()
+    let ctl_full = decode_record_batch(control_only)?
+    assert ctl_full.records.len() == 1
+
+    let empty_recs: Vec<Record> = []
+    let attrs_empty: Vec<u8> = build_record_batch(0, 0, 0, -1, -1, -1, empty_recs)
+    let ctrl_empty: Vec<u8> = attrs_empty.clone()
+    ctrl_empty[21] = 0u8
+    ctrl_empty[22] = 0x30u8
+    fix_batch_crc(mut ctrl_empty)
+    let k1: ProtoErrorKind = .Truncated
+    try { let _ = decode_record_batch(ctrl_empty)? } catch { ProtoError { kind, .. } => { k1 = kind } }
+    assert k1 == .RecordCountMismatch
+    let bad_empty_delta: Vec<u8> = attrs_empty.clone()
+    set_batch_u32(mut bad_empty_delta, 23, 1u32)
+    fix_batch_crc(mut bad_empty_delta)
+    let k2: ProtoErrorKind = .Truncated
+    try { let _ = decode_record_batch(bad_empty_delta)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .RecordCountMismatch
+
+    let two_recs: Vec<Record> = []
+    two_recs.push(Record.new(.None, .Some(b"a"), 0, 0))
+    two_recs.push(Record.new(.None, .Some(b"b"), 0, 1))
+    let raw2: Vec<u8> = build_record_batch(0, 1, 1, 1, 0, 0, two_recs)
+    let low_delta: Vec<u8> = raw2.clone()
+    set_batch_u32(mut low_delta, 23, 0u32)
+    fix_batch_crc(mut low_delta)
+    let k3: ProtoErrorKind = .Truncated
+    try { let _ = decode_record_batch_header(low_delta)? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .RecordCountMismatch
+    let k4: ProtoErrorKind = .Truncated
+    try { let _ = decode_record_batch(low_delta)? } catch { ProtoError { kind, .. } => { k4 = kind } }
+    assert k4 == .RecordCountMismatch
+
+    let high_delta: Vec<u8> = raw2.clone()
+    set_batch_u32(mut high_delta, 23, 99u32)
+    fix_batch_crc(mut high_delta)
+    assert slices_error_kind(high_delta) == .RecordCountMismatch
+    let k5: ProtoErrorKind = .Truncated
+    try { let _ = decode_record_batch(high_delta)? } catch { ProtoError { kind, .. } => { k5 = kind } }
+    assert k5 == .RecordCountMismatch
+
+    let neg_delta: Vec<u8> = raw2.clone()
+    set_batch_u32(mut neg_delta, 23, 0xffffffffu32)
+    fix_batch_crc(mut neg_delta)
+    let k6: ProtoErrorKind = .Truncated
+    try { let _ = decode_record_batch_header(neg_delta)? } catch { ProtoError { kind, .. } => { k6 = kind } }
+    assert k6 == .RecordCountMismatch
+
+    let neg_length: Vec<u8> = raw2.clone()
+    set_batch_u32(mut neg_length, 8, 0x80000000u32)
+    let k7: ProtoErrorKind = .Truncated
+    try { let _ = decode_record_batch_header(neg_length)? } catch { ProtoError { kind, .. } => { k7 = kind } }
+    assert k7 == .BatchLengthMismatch
+    let k8: ProtoErrorKind = .Truncated
+    try { let _ = decode_record_batch(neg_length)? } catch { ProtoError { kind, .. } => { k8 = kind } }
+    assert k8 == .BatchLengthMismatch
+    assert slices_error_kind(neg_length) == .InvalidLength
+
+    let neg_count: Vec<u8> = raw2.clone()
+    set_batch_u32(mut neg_count, 57, 0xffffffffu32)
+    fix_batch_crc(mut neg_count)
+    let k9: ProtoErrorKind = .Truncated
+    try { let _ = decode_record_batch(neg_count)? } catch { ProtoError { kind, .. } => { k9 = kind } }
+    assert k9 == .RecordCountMismatch
+
+    let bad_magic: Vec<u8> = raw2.clone()
+    bad_magic[16] = 1u8
+    assert slices_error_kind(bad_magic) == .InvalidMagic
+    let k10: ProtoErrorKind = .Truncated
+    try { let _ = decode_record_batch_header(bad_magic)? } catch { ProtoError { kind, .. } => { k10 = kind } }
+    assert k10 == .InvalidMagic
+
+    let bad_crc: Vec<u8> = raw2.clone()
+    bad_crc[bad_crc.len() - 1] = bad_crc[bad_crc.len() - 1] ^ 0xff
+    assert slices_error_kind(bad_crc) == .CrcMismatch
+}
+
+test "record validate wire varint overflow header bounds and utf8" {
+    let overflow_len: Vec<u8> = b"\x80\x80\x80\x80\x10"
+    let r = WireReader.new(overflow_len)
+    let k1: ProtoErrorKind = .Truncated
+    try { let _ = decode_record(mut r)? } catch { ProtoError { kind, .. } => { k1 = kind } }
+    assert k1 == .InvalidVarint
+    assert slices_error_kind(raw_batch_with_payload(0, 1, overflow_len)) == .InvalidVarint
+
+    let trunc_var: Vec<u8> = b"\x80\x80"
+    let r2 = WireReader.new(trunc_var)
+    let k2: ProtoErrorKind = .InvalidLength
+    try { let _ = decode_record(mut r2)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .Truncated
+    assert slices_error_kind(raw_batch_with_payload(0, 1, trunc_var)) == .Truncated
+
+    let ts_overflow: Vec<u8> = b"\x1e\x00\x80\x80\x80\x80\x80\x80\x80\x80\x80\x02\x01\x01\x00\x00"
+    let r3 = WireReader.new(ts_overflow)
+    let k3: ProtoErrorKind = .Truncated
+    try { let _ = decode_record(mut r3)? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .InvalidVarint
+    assert slices_error_kind(raw_batch_with_payload(0, 1, ts_overflow)) == .InvalidVarint
+
+    let off_overflow: Vec<u8> = b"\x14\x00\x00\x80\x80\x80\x80\x10\x01\x01\x00"
+    let r4 = WireReader.new(off_overflow)
+    let k4: ProtoErrorKind = .Truncated
+    try { let _ = decode_record(mut r4)? } catch { ProtoError { kind, .. } => { k4 = kind } }
+    assert k4 == .InvalidVarint
+    assert slices_error_kind(raw_batch_with_payload(0, 1, off_overflow)) == .InvalidVarint
+
+    let key_trunc: Vec<u8> = b"\x0e\x00\x00\x00\x01\x01\x02\x0a"
+    let r5 = WireReader.new(key_trunc)
+    let k5: ProtoErrorKind = .InvalidLength
+    try { let _ = decode_record(mut r5)? } catch { ProtoError { kind, .. } => { k5 = kind } }
+    assert k5 == .Truncated
+    assert slices_error_kind(raw_batch_with_payload(0, 1, key_trunc)) == .Truncated
+
+    let val_trunc: Vec<u8> = b"\x12\x00\x00\x00\x01\x01\x02\x02\x61\x0a"
+    let r6 = WireReader.new(val_trunc)
+    let k6: ProtoErrorKind = .InvalidLength
+    try { let _ = decode_record(mut r6)? } catch { ProtoError { kind, .. } => { k6 = kind } }
+    assert k6 == .Truncated
+    assert slices_error_kind(raw_batch_with_payload(0, 1, val_trunc)) == .Truncated
+
+    let bad_utf8: Vec<u8> = b"\x12\x00\x00\x00\x01\x01\x02\x02\xff\x01"
+    let r7 = WireReader.new(bad_utf8)
+    let k7: ProtoErrorKind = .Truncated
+    try { let _ = decode_record(mut r7)? } catch { ProtoError { kind, .. } => { k7 = kind } }
+    assert k7 == .InvalidUtf8
+    assert slices_error_kind(raw_batch_with_payload(0, 1, bad_utf8)) == .InvalidUtf8
+
+    let bad_hval: Vec<u8> = b"\x12\x00\x00\x00\x01\x01\x02\x02\x61\x03"
+    let r8 = WireReader.new(bad_hval)
+    let k8: ProtoErrorKind = .Truncated
+    try { let _ = decode_record(mut r8)? } catch { ProtoError { kind, .. } => { k8 = kind } }
+    assert k8 == .InvalidLength
+    assert slices_error_kind(raw_batch_with_payload(0, 1, bad_hval)) == .InvalidLength
+
+    let good: Vec<u8> = raw_of(Record.new(.Some(b"k"), .Some(b"v"), 0, 0))
+    validate_records_wire(good, 1)?
+    let k9: ProtoErrorKind = .Truncated
+    try { validate_records_wire(good, 0)? } catch { ProtoError { kind, .. } => { k9 = kind } }
+    assert k9 == .RecordCountMismatch
+
+    let raw_one: Vec<Record> = []
+    raw_one.push(Record.new(.Some(b"k"), .Some(b"v"), 0, 0))
+    let patch_raw: Vec<u8> = build_record_batch(5, 100, 100, 9, 1, 0, raw_one)
+    patch_base_offset(mut patch_raw, -42)
+    let patched = decode_record_batch(patch_raw)?
+    assert patched.base_offset == -42
+    assert patched.records.len() == 1
+}

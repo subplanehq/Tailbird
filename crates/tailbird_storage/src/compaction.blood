@@ -1,0 +1,198 @@
+namespace tailbird_storage
+
+@derive(Eq, Show)
+pub struct KeyedRecord {
+    pub offset: i64
+    pub timestamp_ms: i64
+    pub key: Vec<u8>
+    pub value: Option<Vec<u8>>
+}
+
+@inline
+@overflow(wrap)
+priv fn key_hash(k: [u8]) -> u64 {
+    let n = k.len()
+    if n >= 8 {
+        let h: u64 = n.wrapping_mul(0x9e3779b97f4a7c15)
+        let i: u64 = 0
+        while i + 8 <= n {
+            h = (h ^ std.bytes.load_u64_le(k, i)).wrapping_mul(0x100000001b3)
+            i += 8
+        }
+        if i < n {
+            h = (h ^ std.bytes.load_u64_le(k, n - 8)).wrapping_mul(0x100000001b3)
+        }
+        let x = h ^ (h >> 32)
+        return x.wrapping_mul(0x94d049bb133111eb)
+    }
+    if n >= 4 {
+        let a = std.bytes.load_u32_le(k, 0).to_u64()
+        let b = std.bytes.load_u32_le(k, n - 4).to_u64()
+        let x = ((a << 32) | b) ^ n.wrapping_mul(0x9e3779b97f4a7c15)
+        let h = x.wrapping_mul(0xbf58476d1ce4e5b9)
+        return h ^ (h >> 32)
+    }
+    let h: u64 = n.wrapping_mul(0x9e3779b97f4a7c15) ^ 0x517cc1b727220a95
+    for i in 0..n {
+        h = (h ^ k[i].to_u64()).wrapping_mul(0x100000001b3)
+    }
+    h
+}
+
+@inline
+priv fn copy_bytes(src: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len())
+    out.push_bytes(src)
+    out
+}
+
+@inline
+priv fn copy_value(v: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    match v {
+        .Some(bytes) => .Some(copy_bytes(bytes)),
+        .None => .None,
+    }
+}
+
+pub fn compact_keyed_records(records: Vec<KeyedRecord>, delete_horizon_ms: i64) -> Vec<KeyedRecord> {
+    let n = records.len()
+    if n == 0 {
+        return Vec.new()
+    }
+    let cap: u64 = 8
+    while cap < n {
+        cap <<= 1
+    }
+    let table: Vec<u64> = Vec.filled(cap, 0u64)
+    let mask = cap - 1
+    let ordered = true
+    let prev_offset: i64 = 0
+    for i in 0..n {
+        let rec = records[i]
+        let off = rec.offset
+        if i > 0 && off < prev_offset {
+            ordered = false
+        }
+        prev_offset = off
+        let key: [u8] = rec.key
+        let pos = key_hash(key) & mask
+        loop {
+            let slot = table[pos]
+            if slot == 0 {
+                table[pos] = i + 1
+                break
+            }
+            let cur = slot - 1
+            if records[cur].key == rec.key {
+                if ordered || off >= records[cur].offset {
+                    table[pos] = i + 1
+                }
+                break
+            }
+            pos = (pos + 1) & mask
+        }
+    }
+    let kept: u64 = 0
+    if ordered {
+        let flags = Vec.filled(n, 0u8)
+        for slot in table {
+            if slot != 0 {
+                let idx = slot - 1
+                let r = records[idx]
+                if r.value.is_some() || r.timestamp_ms >= delete_horizon_ms {
+                    flags[idx] = 1
+                    kept += 1
+                }
+            }
+        }
+        let out = Vec.with_capacity<KeyedRecord>(kept)
+        for i in 0..n {
+            if flags[i] != 0 {
+                let r = records[i]
+                out.push(KeyedRecord {
+                    offset: r.offset,
+                    timestamp_ms: r.timestamp_ms,
+                    key: copy_bytes(r.key),
+                    value: copy_value(r.value),
+                })
+            }
+        }
+        return out
+    }
+    let picked = Vec.with_capacity<u64>(n)
+    for slot in table {
+        if slot != 0 {
+            let idx = slot - 1
+            let r = records[idx]
+            if r.value.is_some() || r.timestamp_ms >= delete_horizon_ms {
+                picked.push(idx)
+            }
+        }
+    }
+    picked.sort_by { a, b =>
+        let c = records[a].offset.cmp(records[b].offset)
+        match c {
+            .Equal => a.cmp(b),
+            .Less | .Greater => c,
+        }
+    }
+    let out = Vec.with_capacity<KeyedRecord>(picked.len())
+    for idx in picked {
+        let r = records[idx]
+        out.push(KeyedRecord {
+            offset: r.offset,
+            timestamp_ms: r.timestamp_ms,
+            key: copy_bytes(r.key),
+            value: copy_value(r.value),
+        })
+    }
+    out
+}
+
+pub fn apply_retention(manifest: PartitionManifest, now_ms: i64, retention_ms: i64, retention_bytes: i64) -> (PartitionManifest, Vec<str>) {
+    let expired = Vec.with_capacity<str>(manifest.segments.len())
+    let kept_idx = Vec.with_capacity<u64>(manifest.segments.len())
+
+    for i in 0..manifest.segments.len() {
+        let seg = manifest.segments[i]
+        let age_expired = retention_ms >= 0 && now_ms >= seg.max_ts
+            && now_ms.to_u64().wrapping_sub(seg.max_ts.to_u64()) > retention_ms.to_u64()
+        if age_expired {
+            expired.push(seg.key.clone())
+        } else {
+            kept_idx.push(i)
+        }
+    }
+
+    let drop_count: u64 = 0
+    if retention_bytes >= 0 && !kept_idx.is_empty() {
+        let limit = retention_bytes.to_u64()
+        drop_count = loop (pos: u64 = kept_idx.len(), used: u64 = 0) {
+            if pos == 0 {
+                break 0
+            }
+            let next = pos - 1
+            let size = manifest.segments[kept_idx[next]].byte_size
+            if size > limit - used {
+                break pos
+            }
+            continue(next, used + size)
+        }
+        for i in 0..drop_count {
+            expired.push(manifest.segments[kept_idx[i]].key.clone())
+        }
+    }
+
+    let final_segments = Vec.with_capacity<L1Segment>(kept_idx.len() - drop_count)
+    for i in drop_count..kept_idx.len() {
+        final_segments.push(manifest.segments[kept_idx[i]].clone())
+    }
+
+    let updated = PartitionManifest {
+        topic: manifest.topic.clone(),
+        partition: manifest.partition,
+        generation: manifest.generation,
+        segments: final_segments,
+    }
+    (updated, expired)
+}

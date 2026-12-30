@@ -1,0 +1,354 @@
+namespace tailbird_proto
+
+@derive(Eq, Show)
+pub struct RaftVoterListener {
+    pub name: str
+    pub host: str
+    pub port: u32
+}
+
+@derive(Eq, Show)
+pub struct AddRaftVoterRequest {
+    pub cluster_id: Option<str> = .None
+    pub timeout_ms: i32
+    pub voter_id: i32
+    pub voter_directory_id: Uuid
+    pub listeners: Vec<RaftVoterListener> = []
+}
+
+pub fn AddRaftVoterRequest.decode(mut r: WireReader, version: i16) -> AddRaftVoterRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_ADD_RAFT_VOTER, version)
+    let cluster_id: Option<str> = codec_read_nullable_str(mut r, flex)?
+    let timeout_ms: i32 = r.read_i32()?
+    let voter_id: i32 = r.read_i32()?
+    let voter_directory_id: Uuid = r.read_uuid()?
+    let n: u32 = codec_read_array_len(mut r, flex)?
+    let listeners: Vec<RaftVoterListener> = Vec.with_capacity(codec_vec_cap(n))
+    let i: u32 = 0
+    while i < n {
+        let name: str = codec_read_str(mut r, flex)?
+        let host: str = codec_read_str(mut r, flex)?
+        let port: u32 = r.read_u16()?.to_u32()
+        codec_skip_tags(mut r, flex)?
+        listeners.push(RaftVoterListener { name, host, port })
+        i += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    AddRaftVoterRequest { cluster_id, timeout_ms, voter_id, voter_directory_id, listeners }
+}
+
+pub fn AddRaftVoterRequest.encode(req: AddRaftVoterRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_ADD_RAFT_VOTER, version)
+    codec_write_nullable_str(mut w, req.cluster_id, flex)
+    w.write_i32(req.timeout_ms)
+    w.write_i32(req.voter_id)
+    w.write_uuid(req.voter_directory_id)
+    codec_write_array_len(mut w, req.listeners.len(), flex)
+    for listener in req.listeners {
+        codec_write_str(mut w, listener.name, flex)
+        codec_write_str(mut w, listener.host, flex)
+        w.write_u16(listener.port.to_u16())
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct AddRaftVoterResponse {
+    pub throttle_time_ms: i32 = 0
+    pub error_code: i16 = 0
+    pub error_message: Option<str> = .None
+}
+
+pub fn AddRaftVoterResponse.decode(mut r: WireReader, version: i16) -> AddRaftVoterResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_ADD_RAFT_VOTER, version)
+    let throttle_time_ms: i32 = r.read_i32()?
+    let error_code: i16 = r.read_i16()?
+    let error_message: Option<str> = codec_read_nullable_str(mut r, flex)?
+    codec_skip_tags(mut r, flex)?
+    AddRaftVoterResponse { throttle_time_ms, error_code, error_message }
+}
+
+pub fn AddRaftVoterResponse.encode(resp: AddRaftVoterResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_ADD_RAFT_VOTER, version)
+    w.write_i32(resp.throttle_time_ms)
+    w.write_i16(resp.error_code)
+    codec_write_nullable_str(mut w, resp.error_message, flex)
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct RemoveRaftVoterRequest {
+    pub cluster_id: Option<str> = .None
+    pub timeout_ms: i32
+    pub voter_id: i32
+    pub voter_directory_id: Uuid
+}
+
+pub fn RemoveRaftVoterRequest.decode(mut r: WireReader, version: i16) -> RemoveRaftVoterRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_REMOVE_RAFT_VOTER, version)
+    let cluster_id: Option<str> = codec_read_nullable_str(mut r, flex)?
+    let timeout_ms: i32 = r.read_i32()?
+    let voter_id: i32 = r.read_i32()?
+    let voter_directory_id: Uuid = r.read_uuid()?
+    codec_skip_tags(mut r, flex)?
+    RemoveRaftVoterRequest { cluster_id, timeout_ms, voter_id, voter_directory_id }
+}
+
+pub fn RemoveRaftVoterRequest.encode(req: RemoveRaftVoterRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_REMOVE_RAFT_VOTER, version)
+    codec_write_nullable_str(mut w, req.cluster_id, flex)
+    w.write_i32(req.timeout_ms)
+    w.write_i32(req.voter_id)
+    w.write_uuid(req.voter_directory_id)
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct RemoveRaftVoterResponse {
+    pub throttle_time_ms: i32 = 0
+    pub error_code: i16 = 0
+    pub error_message: Option<str> = .None
+}
+
+pub fn RemoveRaftVoterResponse.decode(mut r: WireReader, version: i16) -> RemoveRaftVoterResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_REMOVE_RAFT_VOTER, version)
+    let throttle_time_ms: i32 = r.read_i32()?
+    let error_code: i16 = r.read_i16()?
+    let error_message: Option<str> = codec_read_nullable_str(mut r, flex)?
+    codec_skip_tags(mut r, flex)?
+    RemoveRaftVoterResponse { throttle_time_ms, error_code, error_message }
+}
+
+pub fn RemoveRaftVoterResponse.encode(resp: RemoveRaftVoterResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_REMOVE_RAFT_VOTER, version)
+    w.write_i32(resp.throttle_time_ms)
+    w.write_i16(resp.error_code)
+    codec_write_nullable_str(mut w, resp.error_message, flex)
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Copy, Eq, Show)
+pub struct AlterShareGroupOffsetsRequestPartition {
+    pub partition_index: i32
+    pub start_offset: i64
+}
+
+@derive(Eq, Show)
+pub struct AlterShareGroupOffsetsRequestTopic {
+    pub topic_name: str
+    pub partitions: Vec<AlterShareGroupOffsetsRequestPartition> = []
+}
+
+@derive(Eq, Show)
+pub struct AlterShareGroupOffsetsRequest {
+    pub group_id: str
+    pub topics: Vec<AlterShareGroupOffsetsRequestTopic> = []
+}
+
+pub fn AlterShareGroupOffsetsRequest.decode(mut r: WireReader, version: i16) -> AlterShareGroupOffsetsRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_ALTER_SHARE_GROUP_OFFSETS, version)
+    let group_id: str = codec_read_str(mut r, flex)?
+    let tn: u32 = codec_read_array_len(mut r, flex)?
+    let topics: Vec<AlterShareGroupOffsetsRequestTopic> = Vec.with_capacity(codec_vec_cap(tn))
+    let ti: u32 = 0
+    while ti < tn {
+        let topic_name: str = codec_read_str(mut r, flex)?
+        let pn: u32 = codec_read_array_len(mut r, flex)?
+        let partitions: Vec<AlterShareGroupOffsetsRequestPartition> = Vec.with_capacity(codec_vec_cap(pn))
+        let pi: u32 = 0
+        while pi < pn {
+            let partition_index: i32 = r.read_i32()?
+            let start_offset: i64 = r.read_i64()?
+            codec_skip_tags(mut r, flex)?
+            partitions.push(AlterShareGroupOffsetsRequestPartition { partition_index, start_offset })
+            pi += 1
+        }
+        codec_skip_tags(mut r, flex)?
+        topics.push(AlterShareGroupOffsetsRequestTopic { topic_name, partitions })
+        ti += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    AlterShareGroupOffsetsRequest { group_id, topics }
+}
+
+pub fn AlterShareGroupOffsetsRequest.encode(req: AlterShareGroupOffsetsRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_ALTER_SHARE_GROUP_OFFSETS, version)
+    codec_write_str(mut w, req.group_id, flex)
+    codec_write_array_len(mut w, req.topics.len(), flex)
+    for topic in req.topics {
+        codec_write_str(mut w, topic.topic_name, flex)
+        codec_write_array_len(mut w, topic.partitions.len(), flex)
+        for partition in topic.partitions {
+            w.write_i32(partition.partition_index)
+            w.write_i64(partition.start_offset)
+            codec_write_tags(mut w, flex)
+        }
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct AlterShareGroupOffsetsResponsePartition {
+    pub partition_index: i32
+    pub error_code: i16 = 0
+    pub error_message: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct AlterShareGroupOffsetsResponseTopic {
+    pub topic_name: str
+    pub topic_id: Uuid
+    pub partitions: Vec<AlterShareGroupOffsetsResponsePartition> = []
+}
+
+@derive(Eq, Show)
+pub struct AlterShareGroupOffsetsResponse {
+    pub throttle_time_ms: i32 = 0
+    pub error_code: i16 = 0
+    pub error_message: Option<str> = .None
+    pub responses: Vec<AlterShareGroupOffsetsResponseTopic> = []
+}
+
+pub fn AlterShareGroupOffsetsResponse.decode(mut r: WireReader, version: i16) -> AlterShareGroupOffsetsResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_ALTER_SHARE_GROUP_OFFSETS, version)
+    let throttle_time_ms: i32 = r.read_i32()?
+    let error_code: i16 = r.read_i16()?
+    let error_message: Option<str> = codec_read_nullable_str(mut r, flex)?
+    let rn: u32 = codec_read_array_len(mut r, flex)?
+    let responses: Vec<AlterShareGroupOffsetsResponseTopic> = Vec.with_capacity(codec_vec_cap(rn))
+    let ri: u32 = 0
+    while ri < rn {
+        let topic_name: str = codec_read_str(mut r, flex)?
+        let topic_id: Uuid = r.read_uuid()?
+        let pn: u32 = codec_read_array_len(mut r, flex)?
+        let partitions: Vec<AlterShareGroupOffsetsResponsePartition> = Vec.with_capacity(codec_vec_cap(pn))
+        let pi: u32 = 0
+        while pi < pn {
+            let partition_index: i32 = r.read_i32()?
+            let error_code: i16 = r.read_i16()?
+            let error_message: Option<str> = codec_read_nullable_str(mut r, flex)?
+            codec_skip_tags(mut r, flex)?
+            partitions.push(AlterShareGroupOffsetsResponsePartition { partition_index, error_code, error_message })
+            pi += 1
+        }
+        codec_skip_tags(mut r, flex)?
+        responses.push(AlterShareGroupOffsetsResponseTopic { topic_name, topic_id, partitions })
+        ri += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    AlterShareGroupOffsetsResponse { throttle_time_ms, error_code, error_message, responses }
+}
+
+pub fn AlterShareGroupOffsetsResponse.encode(resp: AlterShareGroupOffsetsResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_ALTER_SHARE_GROUP_OFFSETS, version)
+    w.write_i32(resp.throttle_time_ms)
+    w.write_i16(resp.error_code)
+    codec_write_nullable_str(mut w, resp.error_message, flex)
+    codec_write_array_len(mut w, resp.responses.len(), flex)
+    for response in resp.responses {
+        codec_write_str(mut w, response.topic_name, flex)
+        w.write_uuid(response.topic_id)
+        codec_write_array_len(mut w, response.partitions.len(), flex)
+        for partition in response.partitions {
+            w.write_i32(partition.partition_index)
+            w.write_i16(partition.error_code)
+            codec_write_nullable_str(mut w, partition.error_message, flex)
+            codec_write_tags(mut w, flex)
+        }
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct DeleteShareGroupOffsetsRequestTopic {
+    pub topic_name: str
+}
+
+@derive(Eq, Show)
+pub struct DeleteShareGroupOffsetsRequest {
+    pub group_id: str
+    pub topics: Vec<DeleteShareGroupOffsetsRequestTopic> = []
+}
+
+pub fn DeleteShareGroupOffsetsRequest.decode(mut r: WireReader, version: i16) -> DeleteShareGroupOffsetsRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_DELETE_SHARE_GROUP_OFFSETS, version)
+    let group_id: str = codec_read_str(mut r, flex)?
+    let tn: u32 = codec_read_array_len(mut r, flex)?
+    let topics: Vec<DeleteShareGroupOffsetsRequestTopic> = Vec.with_capacity(codec_vec_cap(tn))
+    let ti: u32 = 0
+    while ti < tn {
+        let topic_name: str = codec_read_str(mut r, flex)?
+        codec_skip_tags(mut r, flex)?
+        topics.push(DeleteShareGroupOffsetsRequestTopic { topic_name })
+        ti += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    DeleteShareGroupOffsetsRequest { group_id, topics }
+}
+
+pub fn DeleteShareGroupOffsetsRequest.encode(req: DeleteShareGroupOffsetsRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_DELETE_SHARE_GROUP_OFFSETS, version)
+    codec_write_str(mut w, req.group_id, flex)
+    codec_write_array_len(mut w, req.topics.len(), flex)
+    for topic in req.topics {
+        codec_write_str(mut w, topic.topic_name, flex)
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct DeleteShareGroupOffsetsResponseTopic {
+    pub topic_name: str
+    pub topic_id: Uuid
+    pub error_code: i16 = 0
+    pub error_message: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct DeleteShareGroupOffsetsResponse {
+    pub throttle_time_ms: i32 = 0
+    pub error_code: i16 = 0
+    pub error_message: Option<str> = .None
+    pub responses: Vec<DeleteShareGroupOffsetsResponseTopic> = []
+}
+
+pub fn DeleteShareGroupOffsetsResponse.decode(mut r: WireReader, version: i16) -> DeleteShareGroupOffsetsResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_DELETE_SHARE_GROUP_OFFSETS, version)
+    let throttle_time_ms: i32 = r.read_i32()?
+    let error_code: i16 = r.read_i16()?
+    let error_message: Option<str> = codec_read_nullable_str(mut r, flex)?
+    let rn: u32 = codec_read_array_len(mut r, flex)?
+    let responses: Vec<DeleteShareGroupOffsetsResponseTopic> = Vec.with_capacity(codec_vec_cap(rn))
+    let ri: u32 = 0
+    while ri < rn {
+        let topic_name: str = codec_read_str(mut r, flex)?
+        let topic_id: Uuid = r.read_uuid()?
+        let error_code: i16 = r.read_i16()?
+        let error_message: Option<str> = codec_read_nullable_str(mut r, flex)?
+        codec_skip_tags(mut r, flex)?
+        responses.push(DeleteShareGroupOffsetsResponseTopic { topic_name, topic_id, error_code, error_message })
+        ri += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    DeleteShareGroupOffsetsResponse { throttle_time_ms, error_code, error_message, responses }
+}
+
+pub fn DeleteShareGroupOffsetsResponse.encode(resp: DeleteShareGroupOffsetsResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_DELETE_SHARE_GROUP_OFFSETS, version)
+    w.write_i32(resp.throttle_time_ms)
+    w.write_i16(resp.error_code)
+    codec_write_nullable_str(mut w, resp.error_message, flex)
+    codec_write_array_len(mut w, resp.responses.len(), flex)
+    for response in resp.responses {
+        codec_write_str(mut w, response.topic_name, flex)
+        w.write_uuid(response.topic_id)
+        w.write_i16(response.error_code)
+        codec_write_nullable_str(mut w, response.error_message, flex)
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}

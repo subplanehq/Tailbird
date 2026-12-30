@@ -1,0 +1,671 @@
+namespace tailbird_proto
+
+@derive(Copy, Eq, Show)
+pub struct DescribeQuorumRequestPartition {
+    pub partition_index: i32
+}
+
+@derive(Eq, Show)
+pub struct DescribeQuorumRequestTopic {
+    pub topic_name: str
+    pub partitions: Vec<DescribeQuorumRequestPartition>
+}
+
+@derive(Eq, Show)
+pub struct DescribeQuorumRequest {
+    pub topics: Vec<DescribeQuorumRequestTopic>
+}
+
+pub fn DescribeQuorumRequest.decode(mut r: WireReader, version: i16) -> DescribeQuorumRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_DESCRIBE_QUORUM, version)
+    let tn: u32 = codec_read_array_len(mut r, flex)?
+    let topics: Vec<DescribeQuorumRequestTopic> = Vec.with_capacity(codec_vec_cap(tn))
+    let ti: u32 = 0
+    while ti < tn {
+        let topic_name: str = codec_read_str(mut r, flex)?
+        let pn: u32 = codec_read_array_len(mut r, flex)?
+        let partitions: Vec<DescribeQuorumRequestPartition> = Vec.with_capacity(codec_vec_cap(pn))
+        let pi: u32 = 0
+        while pi < pn {
+            let partition_index: i32 = r.read_i32()?
+            codec_skip_tags(mut r, flex)?
+            partitions.push(DescribeQuorumRequestPartition { partition_index })
+            pi += 1
+        }
+        codec_skip_tags(mut r, flex)?
+        topics.push(DescribeQuorumRequestTopic { topic_name, partitions })
+        ti += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    DescribeQuorumRequest { topics }
+}
+
+pub fn DescribeQuorumRequest.encode(req: DescribeQuorumRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_DESCRIBE_QUORUM, version)
+    codec_write_array_len(mut w, req.topics.len(), flex)
+    for t in req.topics {
+        codec_write_str(mut w, t.topic_name, flex)
+        codec_write_array_len(mut w, t.partitions.len(), flex)
+        for p in t.partitions {
+            w.write_i32(p.partition_index)
+            codec_write_tags(mut w, flex)
+        }
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReplicaState {
+    pub replica_id: i32
+    pub replica_directory_id: Uuid
+    pub log_end_offset: i64
+    pub last_fetch_timestamp: i64 = -1
+    pub last_caught_up_timestamp: i64 = -1
+}
+
+priv fn decode_replica_state(mut r: WireReader, version: i16, flex: bool) -> ReplicaState fails { ProtoError } {
+    let replica_id: i32 = r.read_i32()?
+    let replica_directory_id: Uuid = if version >= 2 { r.read_uuid()? } else { Uuid.zero() }
+    let log_end_offset: i64 = r.read_i64()?
+    let last_fetch_timestamp: i64 = if version >= 1 { r.read_i64()? } else { -1 }
+    let last_caught_up_timestamp: i64 = if version >= 1 { r.read_i64()? } else { -1 }
+    codec_skip_tags(mut r, flex)?
+    ReplicaState { replica_id, replica_directory_id, log_end_offset, last_fetch_timestamp, last_caught_up_timestamp }
+}
+
+priv fn encode_replica_state(s: ReplicaState, mut w: WireWriter, version: i16, flex: bool) {
+    w.write_i32(s.replica_id)
+    if version >= 2 { w.write_uuid(s.replica_directory_id) }
+    w.write_i64(s.log_end_offset)
+    if version >= 1 {
+        w.write_i64(s.last_fetch_timestamp)
+        w.write_i64(s.last_caught_up_timestamp)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct DescribeQuorumResponsePartition {
+    pub partition_index: i32
+    pub error_code: i16 = 0
+    pub error_message: Option<str> = .None
+    pub leader_id: i32 = -1
+    pub leader_epoch: i32 = -1
+    pub high_watermark: i64 = -1
+    pub current_voters: Vec<ReplicaState> = []
+    pub observers: Vec<ReplicaState> = []
+}
+
+@derive(Eq, Show)
+pub struct DescribeQuorumResponseTopic {
+    pub topic_name: str
+    pub partitions: Vec<DescribeQuorumResponsePartition>
+}
+
+@derive(Eq, Show)
+pub struct DescribeQuorumListener {
+    pub name: str
+    pub host: str
+    pub port: u32
+}
+
+@derive(Eq, Show)
+pub struct DescribeQuorumNode {
+    pub node_id: i32
+    pub listeners: Vec<DescribeQuorumListener>
+}
+
+@derive(Eq, Show)
+pub struct DescribeQuorumResponse {
+    pub error_code: i16 = 0
+    pub error_message: Option<str> = .None
+    pub topics: Vec<DescribeQuorumResponseTopic> = []
+    pub nodes: Vec<DescribeQuorumNode> = []
+}
+
+pub fn DescribeQuorumResponse.decode(mut r: WireReader, version: i16) -> DescribeQuorumResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_DESCRIBE_QUORUM, version)
+    let error_code: i16 = r.read_i16()?
+    let error_message: Option<str> = if version >= 2 { codec_read_nullable_str(mut r, flex)? } else { .None }
+    let tn: u32 = codec_read_array_len(mut r, flex)?
+    let topics: Vec<DescribeQuorumResponseTopic> = Vec.with_capacity(codec_vec_cap(tn))
+    let ti: u32 = 0
+    while ti < tn {
+        let topic_name: str = codec_read_str(mut r, flex)?
+        let pn: u32 = codec_read_array_len(mut r, flex)?
+        let partitions: Vec<DescribeQuorumResponsePartition> = Vec.with_capacity(codec_vec_cap(pn))
+        let pi: u32 = 0
+        while pi < pn {
+            let partition_index: i32 = r.read_i32()?
+            let error_code: i16 = r.read_i16()?
+            let error_message: Option<str> = if version >= 2 { codec_read_nullable_str(mut r, flex)? } else { .None }
+            let leader_id: i32 = r.read_i32()?
+            let leader_epoch: i32 = r.read_i32()?
+            let high_watermark: i64 = r.read_i64()?
+            let vn: u32 = codec_read_array_len(mut r, flex)?
+            let current_voters: Vec<ReplicaState> = Vec.with_capacity(codec_vec_cap(vn))
+            let vi: u32 = 0
+            while vi < vn {
+                current_voters.push(decode_replica_state(mut r, version, flex)?)
+                vi += 1
+            }
+            let on: u32 = codec_read_array_len(mut r, flex)?
+            let observers: Vec<ReplicaState> = Vec.with_capacity(codec_vec_cap(on))
+            let oi: u32 = 0
+            while oi < on {
+                observers.push(decode_replica_state(mut r, version, flex)?)
+                oi += 1
+            }
+            codec_skip_tags(mut r, flex)?
+            partitions.push(DescribeQuorumResponsePartition { partition_index, error_code, error_message, leader_id, leader_epoch, high_watermark, current_voters, observers })
+            pi += 1
+        }
+        codec_skip_tags(mut r, flex)?
+        topics.push(DescribeQuorumResponseTopic { topic_name, partitions })
+        ti += 1
+    }
+    let nodes: Vec<DescribeQuorumNode> = []
+    if version >= 2 {
+        let nn: u32 = codec_read_array_len(mut r, flex)?
+        let ns: Vec<DescribeQuorumNode> = Vec.with_capacity(codec_vec_cap(nn))
+        let ni: u32 = 0
+        while ni < nn {
+            let node_id: i32 = r.read_i32()?
+            let ln: u32 = codec_read_array_len(mut r, flex)?
+            let listeners: Vec<DescribeQuorumListener> = Vec.with_capacity(codec_vec_cap(ln))
+            let li: u32 = 0
+            while li < ln {
+                let name: str = codec_read_str(mut r, flex)?
+                let host: str = codec_read_str(mut r, flex)?
+                let port: u32 = r.read_u16()?.to_u32()
+                codec_skip_tags(mut r, flex)?
+                listeners.push(DescribeQuorumListener { name, host, port })
+                li += 1
+            }
+            codec_skip_tags(mut r, flex)?
+            ns.push(DescribeQuorumNode { node_id, listeners })
+            ni += 1
+        }
+        nodes = ns
+    }
+    codec_skip_tags(mut r, flex)?
+    DescribeQuorumResponse { error_code, error_message, topics, nodes }
+}
+
+pub fn DescribeQuorumResponse.encode(resp: DescribeQuorumResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_DESCRIBE_QUORUM, version)
+    w.write_i16(resp.error_code)
+    if version >= 2 { codec_write_nullable_str(mut w, resp.error_message, flex) }
+    codec_write_array_len(mut w, resp.topics.len(), flex)
+    for t in resp.topics {
+        codec_write_str(mut w, t.topic_name, flex)
+        codec_write_array_len(mut w, t.partitions.len(), flex)
+        for p in t.partitions {
+            w.write_i32(p.partition_index)
+            w.write_i16(p.error_code)
+            if version >= 2 { codec_write_nullable_str(mut w, p.error_message, flex) }
+            w.write_i32(p.leader_id)
+            w.write_i32(p.leader_epoch)
+            w.write_i64(p.high_watermark)
+            codec_write_array_len(mut w, p.current_voters.len(), flex)
+            for rs in p.current_voters { encode_replica_state(rs, mut w, version, flex) }
+            codec_write_array_len(mut w, p.observers.len(), flex)
+            for rs in p.observers { encode_replica_state(rs, mut w, version, flex) }
+            codec_write_tags(mut w, flex)
+        }
+        codec_write_tags(mut w, flex)
+    }
+    if version >= 2 {
+        codec_write_array_len(mut w, resp.nodes.len(), flex)
+        for n in resp.nodes {
+            w.write_i32(n.node_id)
+            codec_write_array_len(mut w, n.listeners.len(), flex)
+            for l in n.listeners {
+                codec_write_str(mut w, l.name, flex)
+                codec_write_str(mut w, l.host, flex)
+                w.write_u16(l.port.to_u16())
+                codec_write_tags(mut w, flex)
+            }
+            codec_write_tags(mut w, flex)
+        }
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct ConsumerGroupDescribeRequest {
+    pub group_ids: Vec<str>
+    pub include_authorized_operations: bool = false
+}
+
+pub fn ConsumerGroupDescribeRequest.decode(mut r: WireReader, version: i16) -> ConsumerGroupDescribeRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_CONSUMER_GROUP_DESCRIBE, version)
+    let group_ids: Vec<str> = codec_read_str_vec(mut r, flex)?
+    let include_authorized_operations: bool = r.read_bool()?
+    codec_skip_tags(mut r, flex)?
+    ConsumerGroupDescribeRequest { group_ids, include_authorized_operations }
+}
+
+pub fn ConsumerGroupDescribeRequest.encode(req: ConsumerGroupDescribeRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_CONSUMER_GROUP_DESCRIBE, version)
+    codec_write_str_vec(mut w, req.group_ids, flex)
+    w.write_bool(req.include_authorized_operations)
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct ConsumerGroupDescribeTopicPartitions {
+    pub topic_id: Uuid
+    pub topic_name: str
+    pub partitions: Vec<i32>
+}
+
+@derive(Eq, Show)
+pub struct ConsumerGroupDescribeAssignment {
+    pub topic_partitions: Vec<ConsumerGroupDescribeTopicPartitions>
+}
+
+pub fn ConsumerGroupDescribeAssignment.decode(mut r: WireReader, flex: bool) -> ConsumerGroupDescribeAssignment fails { ProtoError } {
+    let n: u32 = codec_read_array_len(mut r, flex)?
+    let topic_partitions: Vec<ConsumerGroupDescribeTopicPartitions> = Vec.with_capacity(codec_vec_cap(n))
+    let i: u32 = 0
+    while i < n {
+        let topic_id: Uuid = r.read_uuid()?
+        let topic_name: str = codec_read_str(mut r, flex)?
+        let partitions: Vec<i32> = codec_read_i32_vec(mut r, flex)?
+        codec_skip_tags(mut r, flex)?
+        topic_partitions.push(ConsumerGroupDescribeTopicPartitions { topic_id, topic_name, partitions })
+        i += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    ConsumerGroupDescribeAssignment { topic_partitions }
+}
+
+pub fn ConsumerGroupDescribeAssignment.encode(a: ConsumerGroupDescribeAssignment, mut w: WireWriter, flex: bool) {
+    codec_write_array_len(mut w, a.topic_partitions.len(), flex)
+    for tp in a.topic_partitions {
+        w.write_uuid(tp.topic_id)
+        codec_write_str(mut w, tp.topic_name, flex)
+        codec_write_i32_vec(mut w, tp.partitions, flex)
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct ConsumerGroupDescribeMember {
+    pub member_id: str
+    pub instance_id: Option<str> = .None
+    pub rack_id: Option<str> = .None
+    pub member_epoch: i32
+    pub client_id: str
+    pub client_host: str
+    pub subscribed_topic_names: Vec<str>
+    pub subscribed_topic_regex: Option<str> = .None
+    pub assignment: ConsumerGroupDescribeAssignment
+    pub target_assignment: ConsumerGroupDescribeAssignment
+    pub member_type: i8 = -1
+}
+
+@derive(Eq, Show)
+pub struct ConsumerGroupDescribeGroup {
+    pub error_code: i16
+    pub error_message: Option<str> = .None
+    pub group_id: str
+    pub group_state: str
+    pub group_epoch: i32
+    pub assignment_epoch: i32
+    pub assignor_name: str
+    pub members: Vec<ConsumerGroupDescribeMember>
+    pub authorized_operations: i32 = -2147483648
+}
+
+@derive(Eq, Show)
+pub struct ConsumerGroupDescribeResponse {
+    pub throttle_time_ms: i32 = 0
+    pub groups: Vec<ConsumerGroupDescribeGroup> = []
+}
+
+pub fn ConsumerGroupDescribeResponse.decode(mut r: WireReader, version: i16) -> ConsumerGroupDescribeResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_CONSUMER_GROUP_DESCRIBE, version)
+    let throttle_time_ms: i32 = r.read_i32()?
+    let gn: u32 = codec_read_array_len(mut r, flex)?
+    let groups: Vec<ConsumerGroupDescribeGroup> = Vec.with_capacity(codec_vec_cap(gn))
+    let gi: u32 = 0
+    while gi < gn {
+        let error_code: i16 = r.read_i16()?
+        let error_message: Option<str> = codec_read_nullable_str(mut r, flex)?
+        let group_id: str = codec_read_str(mut r, flex)?
+        let group_state: str = codec_read_str(mut r, flex)?
+        let group_epoch: i32 = r.read_i32()?
+        let assignment_epoch: i32 = r.read_i32()?
+        let assignor_name: str = codec_read_str(mut r, flex)?
+        let mn: u32 = codec_read_array_len(mut r, flex)?
+        let members: Vec<ConsumerGroupDescribeMember> = Vec.with_capacity(codec_vec_cap(mn))
+        let mi: u32 = 0
+        while mi < mn {
+            let member_id: str = codec_read_str(mut r, flex)?
+            let instance_id: Option<str> = codec_read_nullable_str(mut r, flex)?
+            let rack_id: Option<str> = codec_read_nullable_str(mut r, flex)?
+            let member_epoch: i32 = r.read_i32()?
+            let client_id: str = codec_read_str(mut r, flex)?
+            let client_host: str = codec_read_str(mut r, flex)?
+            let subscribed_topic_names: Vec<str> = codec_read_str_vec(mut r, flex)?
+            let subscribed_topic_regex: Option<str> = codec_read_nullable_str(mut r, flex)?
+            let assignment: ConsumerGroupDescribeAssignment = ConsumerGroupDescribeAssignment.decode(mut r, flex)?
+            let target_assignment: ConsumerGroupDescribeAssignment = ConsumerGroupDescribeAssignment.decode(mut r, flex)?
+            let member_type: i8 = if version >= 1 { r.read_i8()? } else { -1 }
+            codec_skip_tags(mut r, flex)?
+            members.push(ConsumerGroupDescribeMember { member_id, instance_id, rack_id, member_epoch, client_id, client_host, subscribed_topic_names, subscribed_topic_regex, assignment, target_assignment, member_type })
+            mi += 1
+        }
+        let authorized_operations: i32 = r.read_i32()?
+        codec_skip_tags(mut r, flex)?
+        groups.push(ConsumerGroupDescribeGroup { error_code, error_message, group_id, group_state, group_epoch, assignment_epoch, assignor_name, members, authorized_operations })
+        gi += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    ConsumerGroupDescribeResponse { throttle_time_ms, groups }
+}
+
+pub fn ConsumerGroupDescribeResponse.encode(resp: ConsumerGroupDescribeResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_CONSUMER_GROUP_DESCRIBE, version)
+    w.write_i32(resp.throttle_time_ms)
+    codec_write_array_len(mut w, resp.groups.len(), flex)
+    for g in resp.groups {
+        w.write_i16(g.error_code)
+        codec_write_nullable_str(mut w, g.error_message, flex)
+        codec_write_str(mut w, g.group_id, flex)
+        codec_write_str(mut w, g.group_state, flex)
+        w.write_i32(g.group_epoch)
+        w.write_i32(g.assignment_epoch)
+        codec_write_str(mut w, g.assignor_name, flex)
+        codec_write_array_len(mut w, g.members.len(), flex)
+        for m in g.members {
+            codec_write_str(mut w, m.member_id, flex)
+            codec_write_nullable_str(mut w, m.instance_id, flex)
+            codec_write_nullable_str(mut w, m.rack_id, flex)
+            w.write_i32(m.member_epoch)
+            codec_write_str(mut w, m.client_id, flex)
+            codec_write_str(mut w, m.client_host, flex)
+            codec_write_str_vec(mut w, m.subscribed_topic_names, flex)
+            codec_write_nullable_str(mut w, m.subscribed_topic_regex, flex)
+            m.assignment.encode(mut w, flex)
+            m.target_assignment.encode(mut w, flex)
+            if version >= 1 { w.write_i8(m.member_type) }
+            codec_write_tags(mut w, flex)
+        }
+        w.write_i32(g.authorized_operations)
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Copy, Eq, Show)
+pub struct GetTelemetrySubscriptionsRequest {
+    pub client_instance_id: Uuid
+}
+
+pub fn GetTelemetrySubscriptionsRequest.decode(mut r: WireReader, version: i16) -> GetTelemetrySubscriptionsRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_GET_TELEMETRY_SUBSCRIPTIONS, version)
+    let client_instance_id: Uuid = r.read_uuid()?
+    codec_skip_tags(mut r, flex)?
+    GetTelemetrySubscriptionsRequest { client_instance_id }
+}
+
+pub fn GetTelemetrySubscriptionsRequest.encode(req: GetTelemetrySubscriptionsRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_GET_TELEMETRY_SUBSCRIPTIONS, version)
+    w.write_uuid(req.client_instance_id)
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct GetTelemetrySubscriptionsResponse {
+    pub throttle_time_ms: i32 = 0
+    pub error_code: i16 = 0
+    pub client_instance_id: Uuid
+    pub subscription_id: i32
+    pub accepted_compression_types: Vec<i8>
+    pub push_interval_ms: i32
+    pub telemetry_max_bytes: i32
+    pub delta_temporality: bool
+    pub requested_metrics: Vec<str>
+}
+
+pub fn GetTelemetrySubscriptionsResponse.decode(mut r: WireReader, version: i16) -> GetTelemetrySubscriptionsResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_GET_TELEMETRY_SUBSCRIPTIONS, version)
+    let throttle_time_ms: i32 = r.read_i32()?
+    let error_code: i16 = r.read_i16()?
+    let client_instance_id: Uuid = r.read_uuid()?
+    let subscription_id: i32 = r.read_i32()?
+    let accepted_compression_types: Vec<i8> = codec_read_i8_vec(mut r, flex)?
+    let push_interval_ms: i32 = r.read_i32()?
+    let telemetry_max_bytes: i32 = r.read_i32()?
+    let delta_temporality: bool = r.read_bool()?
+    let requested_metrics: Vec<str> = codec_read_str_vec(mut r, flex)?
+    codec_skip_tags(mut r, flex)?
+    GetTelemetrySubscriptionsResponse { throttle_time_ms, error_code, client_instance_id, subscription_id, accepted_compression_types, push_interval_ms, telemetry_max_bytes, delta_temporality, requested_metrics }
+}
+
+pub fn GetTelemetrySubscriptionsResponse.encode(resp: GetTelemetrySubscriptionsResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_GET_TELEMETRY_SUBSCRIPTIONS, version)
+    w.write_i32(resp.throttle_time_ms)
+    w.write_i16(resp.error_code)
+    w.write_uuid(resp.client_instance_id)
+    w.write_i32(resp.subscription_id)
+    codec_write_i8_vec(mut w, resp.accepted_compression_types, flex)
+    w.write_i32(resp.push_interval_ms)
+    w.write_i32(resp.telemetry_max_bytes)
+    w.write_bool(resp.delta_temporality)
+    codec_write_str_vec(mut w, resp.requested_metrics, flex)
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct PushTelemetryRequest {
+    pub client_instance_id: Uuid
+    pub subscription_id: i32
+    pub terminating: bool
+    pub compression_type: i8
+    pub metrics: Vec<u8>
+}
+
+pub fn PushTelemetryRequest.decode(mut r: WireReader, version: i16) -> PushTelemetryRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_PUSH_TELEMETRY, version)
+    let client_instance_id: Uuid = r.read_uuid()?
+    let subscription_id: i32 = r.read_i32()?
+    let terminating: bool = r.read_bool()?
+    let compression_type: i8 = r.read_i8()?
+    let metrics: Vec<u8> = codec_read_bytes(mut r, flex)?
+    codec_skip_tags(mut r, flex)?
+    PushTelemetryRequest { client_instance_id, subscription_id, terminating, compression_type, metrics }
+}
+
+pub fn PushTelemetryRequest.encode(req: PushTelemetryRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_PUSH_TELEMETRY, version)
+    w.write_uuid(req.client_instance_id)
+    w.write_i32(req.subscription_id)
+    w.write_bool(req.terminating)
+    w.write_i8(req.compression_type)
+    codec_write_bytes(mut w, req.metrics, flex)
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Copy, Eq, Show)
+pub struct PushTelemetryResponse {
+    pub throttle_time_ms: i32 = 0
+    pub error_code: i16 = 0
+}
+
+pub fn PushTelemetryResponse.decode(mut r: WireReader, version: i16) -> PushTelemetryResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_PUSH_TELEMETRY, version)
+    let throttle_time_ms: i32 = r.read_i32()?
+    let error_code: i16 = r.read_i16()?
+    codec_skip_tags(mut r, flex)?
+    PushTelemetryResponse { throttle_time_ms, error_code }
+}
+
+pub fn PushTelemetryResponse.encode(resp: PushTelemetryResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_PUSH_TELEMETRY, version)
+    w.write_i32(resp.throttle_time_ms)
+    w.write_i16(resp.error_code)
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct ShareGroupDescribeRequest {
+    pub group_ids: Vec<str>
+    pub include_authorized_operations: bool = false
+}
+
+pub fn ShareGroupDescribeRequest.decode(mut r: WireReader, version: i16) -> ShareGroupDescribeRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_SHARE_GROUP_DESCRIBE, version)
+    let group_ids: Vec<str> = codec_read_str_vec(mut r, flex)?
+    let include_authorized_operations: bool = r.read_bool()?
+    codec_skip_tags(mut r, flex)?
+    ShareGroupDescribeRequest { group_ids, include_authorized_operations }
+}
+
+pub fn ShareGroupDescribeRequest.encode(req: ShareGroupDescribeRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_SHARE_GROUP_DESCRIBE, version)
+    codec_write_str_vec(mut w, req.group_ids, flex)
+    w.write_bool(req.include_authorized_operations)
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct ShareGroupTopicPartitions {
+    pub topic_id: Uuid
+    pub topic_name: str
+    pub partitions: Vec<i32>
+}
+
+@derive(Eq, Show)
+pub struct ShareGroupAssignment {
+    pub topic_partitions: Vec<ShareGroupTopicPartitions>
+}
+
+pub fn ShareGroupAssignment.decode(mut r: WireReader, flex: bool) -> ShareGroupAssignment fails { ProtoError } {
+    let n: u32 = codec_read_array_len(mut r, flex)?
+    let topic_partitions: Vec<ShareGroupTopicPartitions> = Vec.with_capacity(codec_vec_cap(n))
+    let i: u32 = 0
+    while i < n {
+        let topic_id: Uuid = r.read_uuid()?
+        let topic_name: str = codec_read_str(mut r, flex)?
+        let partitions: Vec<i32> = codec_read_i32_vec(mut r, flex)?
+        codec_skip_tags(mut r, flex)?
+        topic_partitions.push(ShareGroupTopicPartitions { topic_id, topic_name, partitions })
+        i += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    ShareGroupAssignment { topic_partitions }
+}
+
+pub fn ShareGroupAssignment.encode(a: ShareGroupAssignment, mut w: WireWriter, flex: bool) {
+    codec_write_array_len(mut w, a.topic_partitions.len(), flex)
+    for tp in a.topic_partitions {
+        w.write_uuid(tp.topic_id)
+        codec_write_str(mut w, tp.topic_name, flex)
+        codec_write_i32_vec(mut w, tp.partitions, flex)
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct ShareGroupDescribeMember {
+    pub member_id: str
+    pub rack_id: Option<str> = .None
+    pub member_epoch: i32
+    pub client_id: str
+    pub client_host: str
+    pub subscribed_topic_names: Vec<str>
+    pub assignment: ShareGroupAssignment
+}
+
+@derive(Eq, Show)
+pub struct ShareGroupDescribeGroup {
+    pub error_code: i16
+    pub error_message: Option<str> = .None
+    pub group_id: str
+    pub group_state: str
+    pub group_epoch: i32
+    pub assignment_epoch: i32
+    pub assignor_name: str
+    pub members: Vec<ShareGroupDescribeMember>
+    pub authorized_operations: i32 = -2147483648
+}
+
+@derive(Eq, Show)
+pub struct ShareGroupDescribeResponse {
+    pub throttle_time_ms: i32 = 0
+    pub groups: Vec<ShareGroupDescribeGroup> = []
+}
+
+pub fn ShareGroupDescribeResponse.decode(mut r: WireReader, version: i16) -> ShareGroupDescribeResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_SHARE_GROUP_DESCRIBE, version)
+    let throttle_time_ms: i32 = r.read_i32()?
+    let gn: u32 = codec_read_array_len(mut r, flex)?
+    let groups: Vec<ShareGroupDescribeGroup> = Vec.with_capacity(codec_vec_cap(gn))
+    let gi: u32 = 0
+    while gi < gn {
+        let error_code: i16 = r.read_i16()?
+        let error_message: Option<str> = codec_read_nullable_str(mut r, flex)?
+        let group_id: str = codec_read_str(mut r, flex)?
+        let group_state: str = codec_read_str(mut r, flex)?
+        let group_epoch: i32 = r.read_i32()?
+        let assignment_epoch: i32 = r.read_i32()?
+        let assignor_name: str = codec_read_str(mut r, flex)?
+        let mn: u32 = codec_read_array_len(mut r, flex)?
+        let members: Vec<ShareGroupDescribeMember> = Vec.with_capacity(codec_vec_cap(mn))
+        let mi: u32 = 0
+        while mi < mn {
+            let member_id: str = codec_read_str(mut r, flex)?
+            let rack_id: Option<str> = codec_read_nullable_str(mut r, flex)?
+            let member_epoch: i32 = r.read_i32()?
+            let client_id: str = codec_read_str(mut r, flex)?
+            let client_host: str = codec_read_str(mut r, flex)?
+            let subscribed_topic_names: Vec<str> = codec_read_str_vec(mut r, flex)?
+            let assignment: ShareGroupAssignment = ShareGroupAssignment.decode(mut r, flex)?
+            codec_skip_tags(mut r, flex)?
+            members.push(ShareGroupDescribeMember { member_id, rack_id, member_epoch, client_id, client_host, subscribed_topic_names, assignment })
+            mi += 1
+        }
+        let authorized_operations: i32 = r.read_i32()?
+        codec_skip_tags(mut r, flex)?
+        groups.push(ShareGroupDescribeGroup { error_code, error_message, group_id, group_state, group_epoch, assignment_epoch, assignor_name, members, authorized_operations })
+        gi += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    ShareGroupDescribeResponse { throttle_time_ms, groups }
+}
+
+pub fn ShareGroupDescribeResponse.encode(resp: ShareGroupDescribeResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_SHARE_GROUP_DESCRIBE, version)
+    w.write_i32(resp.throttle_time_ms)
+    codec_write_array_len(mut w, resp.groups.len(), flex)
+    for g in resp.groups {
+        w.write_i16(g.error_code)
+        codec_write_nullable_str(mut w, g.error_message, flex)
+        codec_write_str(mut w, g.group_id, flex)
+        codec_write_str(mut w, g.group_state, flex)
+        w.write_i32(g.group_epoch)
+        w.write_i32(g.assignment_epoch)
+        codec_write_str(mut w, g.assignor_name, flex)
+        codec_write_array_len(mut w, g.members.len(), flex)
+        for m in g.members {
+            codec_write_str(mut w, m.member_id, flex)
+            codec_write_nullable_str(mut w, m.rack_id, flex)
+            w.write_i32(m.member_epoch)
+            codec_write_str(mut w, m.client_id, flex)
+            codec_write_str(mut w, m.client_host, flex)
+            codec_write_str_vec(mut w, m.subscribed_topic_names, flex)
+            m.assignment.encode(mut w, flex)
+            codec_write_tags(mut w, flex)
+        }
+        w.write_i32(g.authorized_operations)
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}

@@ -1,0 +1,13 @@
+Workspace {
+    members: [
+        "crates/tailbird_types",
+        "crates/tailbird_proto",
+        "crates/tailbird_wal",
+        "crates/tailbird_raft",
+        "crates/tailbird_storage",
+        "crates/tailbird_broker",
+        "crates/tailbird_features",
+        "crates/tailbird_sim",
+        "crates/tailbird_server",
+    ]
+}

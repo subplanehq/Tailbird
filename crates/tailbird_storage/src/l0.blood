@@ -1,0 +1,635 @@
+namespace tailbird_storage
+
+pub const L0_MAGIC: [u8; 4] = b"TBL0"
+pub const L0_FOOTER_MAGIC: [u8; 4] = b"END0"
+pub const L0_VERSION: u16 = 1
+pub const L0_HEADER_SIZE: u64 = 48
+pub const L0_FRAME_HEADER_SIZE: u64 = 64
+pub const L0_FOOTER_SIZE: u64 = 16
+
+@derive(Eq, Show)
+pub struct L0BatchEntry {
+    pub topic: str
+    pub partition: i32
+    pub log_group_id: u32
+    pub base_offset: i64
+    pub record_count: u32
+    pub producer_id: i64
+    pub producer_epoch: i16
+    pub base_sequence: i32
+    pub base_timestamp: i64
+    pub max_timestamp: i64
+    pub is_transactional: bool
+    pub is_control: bool
+    pub raw_bytes: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct L0Object {
+    pub edge_session: u64
+    pub upload_seq: u64
+    pub log_group_ids: Vec<u32>
+    pub batches: Vec<L0BatchEntry>
+}
+
+@derive(Eq, Show)
+pub struct L0Encoded {
+    pub bytes: Vec<u8>
+    pub refs: Vec<tailbird_types.BatchRef>
+}
+
+pub struct L0Buffer {
+    pub edge_session: u64
+    pub upload_seq: u64
+    pub max_bytes: u64
+    pub max_wait_ms: i64
+    pub entries: Vec<L0BatchEntry>
+    pub total_bytes: u64
+    pub open_ts_ms: Option<i64>
+}
+
+pub fn L0Buffer.new(edge_session: u64, max_bytes: u64, max_wait_ms: i64) -> L0Buffer {
+    L0Buffer.with_upload_seq(edge_session, 0, max_bytes, max_wait_ms)
+}
+
+pub fn L0Buffer.with_upload_seq(edge_session: u64, upload_seq: u64, max_bytes: u64, max_wait_ms: i64) -> L0Buffer {
+    L0Buffer {
+        edge_session: edge_session,
+        upload_seq: upload_seq,
+        max_bytes: max_bytes,
+        max_wait_ms: max_wait_ms,
+        entries: Vec.new(),
+        total_bytes: 0,
+        open_ts_ms: .None,
+    }
+}
+
+@inline
+pub fn L0Buffer.len(b: L0Buffer) -> u64 {
+    b.entries.len()
+}
+
+@inline
+pub fn L0Buffer.is_empty(b: L0Buffer) -> bool {
+    b.entries.is_empty()
+}
+
+pub fn L0Buffer.append(mut b: L0Buffer, move entry: L0BatchEntry, now_ms: i64) {
+    if b.entries.is_empty() {
+        b.open_ts_ms = .Some(now_ms)
+    }
+    let add = entry.raw_bytes.len()
+    if add > std.u64.MAX - b.total_bytes {
+        b.total_bytes = std.u64.MAX
+    } else {
+        b.total_bytes += add
+    }
+    b.entries.push(move entry)
+}
+
+pub fn L0Buffer.should_flush(b: L0Buffer, now_ms: i64) -> bool {
+    if b.entries.is_empty() {
+        return false
+    }
+    if b.total_bytes >= b.max_bytes {
+        return true
+    }
+    if b.open_ts_ms is .Some(opened) {
+        if b.max_wait_ms <= 0 {
+            return true
+        }
+        if now_ms < opened {
+            return false
+        }
+        return now_ms.to_u64().wrapping_sub(opened.to_u64()) >= b.max_wait_ms.to_u64()
+    }
+    false
+}
+
+pub fn L0Buffer.flush(mut b: L0Buffer, now_ms: i64) -> Option<L0Object> {
+    if b.entries.is_empty() {
+        return .None
+    }
+    let entries = std.mem.take(mut b.entries)
+    let groups = collect_log_group_ids(entries)
+    let obj = L0Object {
+        edge_session: b.edge_session,
+        upload_seq: b.upload_seq,
+        log_group_ids: groups,
+        batches: entries,
+    }
+    b.total_bytes = 0
+    b.open_ts_ms = .None
+    b.upload_seq = b.upload_seq.wrapping_add(1)
+    let _ = now_ms
+    .Some(obj)
+}
+
+priv fn collect_log_group_ids(entries: Vec<L0BatchEntry>) -> Vec<u32> {
+    let seen: Set<u32> = Set.new()
+    let groups = Vec.with_capacity<u32>(entries.len())
+    for e in entries {
+        if seen.insert(e.log_group_id) {
+            groups.push(e.log_group_id)
+        }
+    }
+    groups.sort()
+    groups
+}
+
+@inline
+priv fn l0_encoded_capacity(obj: L0Object) -> u64 {
+    let cap = L0_HEADER_SIZE + obj.log_group_ids.len() * 4 + L0_FOOTER_SIZE
+    for batch in obj.batches {
+        cap += L0_FRAME_HEADER_SIZE + batch.topic.len() + batch.raw_bytes.len()
+    }
+    cap
+}
+
+priv fn encode_l0_inner(obj: L0Object, object_key: str, want_refs: bool) -> L0Encoded {
+    assert obj.log_group_ids.len() <= std.u32.MAX.to_u64()
+    assert obj.batches.len() <= std.u32.MAX.to_u64()
+    let cap = l0_encoded_capacity(obj)
+    let refs = if want_refs {
+        let r = Vec.with_capacity<tailbird_types.BatchRef>(obj.batches.len())
+        let pos = L0_HEADER_SIZE + obj.log_group_ids.len() * 4
+        for batch in obj.batches {
+            assert batch.topic.len() <= std.u32.MAX.to_u64()
+            let byte_len = batch.raw_bytes.len()
+            assert byte_len <= std.u32.MAX.to_u64()
+            let payload_start = pos + L0_FRAME_HEADER_SIZE + batch.topic.len()
+            r.push(tailbird_types.BatchRef {
+                object_key: object_key.clone(),
+                byte_offset: payload_start,
+                byte_len: byte_len.to_u32(),
+                record_count: batch.record_count,
+                producer_id: batch.producer_id,
+                producer_epoch: batch.producer_epoch,
+                base_sequence: batch.base_sequence,
+                base_timestamp: batch.base_timestamp,
+                max_timestamp: batch.max_timestamp,
+                is_transactional: batch.is_transactional,
+                is_control: batch.is_control,
+            })
+            pos = payload_start + byte_len
+        }
+        r
+    } else {
+        Vec.new<tailbird_types.BatchRef>()
+    }
+    let frames_crc: u32 = 0
+    let frames_len: u64 = 0
+    let cache0_len: u64 = 0
+    let cache0_kl: u32 = 0
+    let cache0_kr: u32 = 0
+    let cache1_len: u64 = 0
+    let cache1_kl: u32 = 0
+    let cache1_kr: u32 = 0
+    let frames_start = L0_HEADER_SIZE + obj.log_group_ids.len() * 4
+    let out = Vec.with_capacity_u8(cap)
+    let hdr: [u8; 48] = [0u8; 48]
+    hdr[0] = L0_MAGIC[0]
+    hdr[1] = L0_MAGIC[1]
+    hdr[2] = L0_MAGIC[2]
+    hdr[3] = L0_MAGIC[3]
+    std.bytes.store_u16_le_slice(mut hdr, 4, L0_VERSION)
+    std.bytes.store_u16_le_slice(mut hdr, 6, 0)
+    std.bytes.store_u64_le_slice(mut hdr, 8, obj.edge_session)
+    std.bytes.store_u64_le_slice(mut hdr, 16, obj.upload_seq)
+    std.bytes.store_u32_le_slice(mut hdr, 24, obj.log_group_ids.len().to_u32())
+    std.bytes.store_u32_le_slice(mut hdr, 28, obj.batches.len().to_u32())
+    std.bytes.store_u64_le_slice(mut hdr, 32, cap - L0_HEADER_SIZE - L0_FOOTER_SIZE)
+    let hdr_crc: u32 = crc32c(hdr[0..40])
+    std.bytes.store_u32_le_slice(mut hdr, 40, hdr_crc)
+    std.bytes.store_u32_le_slice(mut hdr, 44, 0)
+    out.push_bytes(hdr)
+    let gb: [u8; 4] = [0u8; 4]
+    for g in obj.log_group_ids {
+        std.bytes.store_u32_le_slice(mut gb, 0, g)
+        out.push_bytes(gb)
+    }
+    let fh: [u8; 64] = [0u8; 64]
+    for batch in obj.batches {
+        assert batch.topic.len() <= std.u32.MAX.to_u64()
+        assert batch.raw_bytes.len() <= std.u32.MAX.to_u64()
+        let topic_bytes: [u8] = batch.topic
+        let payload = batch.raw_bytes.view_of()
+        let flags: u16 = (if batch.is_transactional { 1 } else { 0 }) | (if batch.is_control { 2 } else { 0 })
+        let payload_u32: u32 = payload.len().to_u32()
+        let frame_start = out.len()
+        let frame_len = L0_FRAME_HEADER_SIZE + topic_bytes.len() + payload.len()
+        let frame_end = frame_start + frame_len
+        std.bytes.store_u32_le_slice(mut fh, 0, payload_u32)
+        std.bytes.store_u32_le_slice(mut fh, 8, topic_bytes.len().to_u32())
+        std.bytes.store_u32_le_slice(mut fh, 12, batch.partition.to_u32())
+        std.bytes.store_u32_le_slice(mut fh, 16, batch.log_group_id)
+        std.bytes.store_u32_le_slice(mut fh, 20, batch.record_count)
+        std.bytes.store_u64_le_slice(mut fh, 24, batch.base_offset.to_u64())
+        std.bytes.store_u64_le_slice(mut fh, 32, batch.producer_id.to_u64())
+        std.bytes.store_u16_le_slice(mut fh, 40, batch.producer_epoch.to_u16())
+        std.bytes.store_u16_le_slice(mut fh, 42, flags)
+        std.bytes.store_u32_le_slice(mut fh, 44, batch.base_sequence.to_u32())
+        std.bytes.store_u64_le_slice(mut fh, 48, batch.base_timestamp.to_u64())
+        std.bytes.store_u64_le_slice(mut fh, 56, batch.max_timestamp.to_u64())
+        out.push_bytes(fh)
+        out.push_bytes(topic_bytes)
+        out.push_bytes(payload)
+        let c4: u32 = crc_step4_word_state(0xffffffffu32, payload_u32)
+        let body: [u8] = out.view_of()[frame_start + 8u64..frame_end]
+        let frame_crc: u32 = crc32c_update_state(c4, body) ^ 0xffffffffu32
+        out.put_u32_le(frame_start + 4u64, frame_crc)
+        let kl = cache0_kl
+        let kr = cache0_kr
+        if frame_len != cache0_len {
+            if frame_len == cache1_len {
+                kl = cache1_kl
+                kr = cache1_kr
+            } else {
+                kl = x8_factor(frame_len)
+                kr = gf_mul(kl, X8_INV64)
+                cache1_len = cache0_len
+                cache1_kl = cache0_kl
+                cache1_kr = cache0_kr
+                cache0_len = frame_len
+                cache0_kl = kl
+                cache0_kr = kr
+            }
+        }
+        let full_crc = frame_full_crc(c4, frame_crc, kr)
+        if frames_len == 0 {
+            frames_crc = full_crc
+        } else {
+            frames_crc = crc_combine_k(frames_crc, full_crc, kl)
+        }
+        frames_len += frame_len
+    }
+    let ft: [u8; 16] = [0u8; 16]
+    ft[4] = L0_FOOTER_MAGIC[0]
+    ft[5] = L0_FOOTER_MAGIC[1]
+    ft[6] = L0_FOOTER_MAGIC[2]
+    ft[7] = L0_FOOTER_MAGIC[3]
+    std.bytes.store_u64_le_slice(mut ft, 8, cap)
+    out.push_bytes(ft)
+    let footer_start = cap - L0_FOOTER_SIZE
+    let prefix_crc = crc32c(out.view_of()[0..frames_start])
+    let body_crc = if frames_len == 0 {
+        prefix_crc
+    } else {
+        crc_combine_k(prefix_crc, frames_crc, x8_factor(frames_len))
+    }
+    out.put_u32_le(footer_start, body_crc)
+    L0Encoded { bytes: out, refs: refs }
+}
+
+pub fn encode_l0_object(obj: L0Object) -> Vec<u8> {
+    encode_l0_inner(obj, "", false).bytes
+}
+
+pub fn encode_l0_object_with_refs(obj: L0Object, object_key: str) -> L0Encoded {
+    encode_l0_inner(obj, object_key, true)
+}
+
+@derive(Copy)
+priv struct L0HeaderInfo {
+    edge_session: u64,
+    upload_seq: u64,
+    group_count: u64,
+    batch_count: u64,
+    footer_start: u64,
+}
+
+priv fn decode_l0_header(d: [u8]) -> L0HeaderInfo fails { ObjectError } {
+    let footer_start = verify_envelope(d, L0_MAGIC, L0_FOOTER_MAGIC, L0_VERSION, L0_HEADER_SIZE, 40, "L0")?
+    let edge_session = std.bytes.load_u64_le(d, 8)
+    let upload_seq = std.bytes.load_u64_le(d, 16)
+    let group_count = std.bytes.load_u32_le(d, 24).to_u64()
+    let batch_count = std.bytes.load_u32_le(d, 28).to_u64()
+    let body_len = std.bytes.load_u64_le(d, 32)
+    if body_len != footer_start - L0_HEADER_SIZE {
+        fail .Corrupt { at: 32, reason: "L0 body length mismatch" }
+    }
+    if std.bytes.load_u32_le(d, 44) != 0 {
+        fail .Corrupt { at: 44, reason: "L0 reserved header bytes nonzero" }
+    }
+    if group_count > body_len / 4 {
+        fail .Corrupt { at: 24, reason: "L0 log group count too large" }
+    }
+    let group_bytes = group_count * 4
+    if batch_count > body_len / L0_FRAME_HEADER_SIZE {
+        fail .Corrupt { at: 28, reason: "L0 batch count too large" }
+    }
+    let min_frames = batch_count * L0_FRAME_HEADER_SIZE
+    if group_bytes > body_len - min_frames {
+        fail .Corrupt { at: 24, reason: "L0 group and batch counts exceed body" }
+    }
+    L0HeaderInfo {
+        edge_session: edge_session,
+        upload_seq: upload_seq,
+        group_count: group_count,
+        batch_count: batch_count,
+        footer_start: footer_start,
+    }
+}
+
+priv fn check_l0_groups(d: [u8], count: u64) fails { ObjectError } {
+    let prev: u64 = 0
+    for i in 0..count {
+        let at = L0_HEADER_SIZE + i * 4
+        let g = std.bytes.load_u32_le(d, at).to_u64()
+        if i > 0 && g <= prev {
+            fail .Corrupt { at: at, reason: "L0 log group ids not strictly increasing" }
+        }
+        prev = g
+    }
+}
+
+priv fn read_l0_groups(d: [u8], count: u64) -> Vec<u32> fails { ObjectError } {
+    let groups = Vec.with_capacity<u32>(count)
+    let prev: u64 = 0
+    for i in 0..count {
+        let at = L0_HEADER_SIZE + i * 4
+        let g = std.bytes.load_u32_le(d, at)
+        if i > 0 && g.to_u64() <= prev {
+            fail .Corrupt { at: at, reason: "L0 log group ids not strictly increasing" }
+        }
+        groups.push(g)
+        prev = g.to_u64()
+    }
+    groups
+}
+
+priv fn validate_l0_frame_body(d: [u8], pos: u64, footer_start: u64) -> (u64, u64, u64, u32, u32) fails { ObjectError } {
+    if pos > footer_start || L0_FRAME_HEADER_SIZE > footer_start - pos {
+        fail .Corrupt { at: pos, reason: "truncated L0 frame header" }
+    }
+    let payload_u32 = std.bytes.load_u32_le(d, pos)
+    let payload_len = payload_u32.to_u64()
+    let frame_crc = std.bytes.load_u32_le(d, pos + 4)
+    let topic_len = std.bytes.load_u32_le(d, pos + 8).to_u64()
+    if topic_len > footer_start - pos - L0_FRAME_HEADER_SIZE {
+        fail .Corrupt { at: pos + 8, reason: "L0 frame topic length out of range" }
+    }
+    let topic_at = pos + L0_FRAME_HEADER_SIZE
+    let payload_at = topic_at + topic_len
+    if payload_len > footer_start - payload_at {
+        fail .Corrupt { at: pos, reason: "L0 frame payload length out of range" }
+    }
+    let frame_end = payload_at + payload_len
+    let c4: u32 = crc_step4_word_state(0xffffffffu32, payload_u32)
+    let computed_crc: u32 = crc32c_update_state(c4, d[pos + 8u64..frame_end]) ^ 0xffffffffu32
+    if frame_crc != computed_crc {
+        fail .Corrupt { at: pos + 4, reason: "L0 frame crc mismatch" }
+    }
+    if (std.bytes.load_u16_le(d, pos + 42) & 0xfffc) != 0 {
+        fail .Corrupt { at: pos + 42, reason: "L0 frame flags unknown" }
+    }
+    (topic_len, payload_at, frame_end, frame_crc, c4)
+}
+
+@inline(never)
+priv fn validate_l0_frame(d: [u8], pos: u64, footer_start: u64) -> (u64, u64, u64, u32, u32) fails { ObjectError } {
+    let (topic_len, payload_at, frame_end, frame_crc, c4) = validate_l0_frame_body(d, pos, footer_start)?
+    let topic_at = pos + L0_FRAME_HEADER_SIZE
+    try {
+        std.bytes.validate_utf8(d[topic_at..payload_at])?
+    } catch {
+        std.Malformed { .. } => fail .Corrupt { at: topic_at, reason: "invalid utf8 topic" }
+    }
+    (topic_len, payload_at, frame_end, frame_crc, c4)
+}
+
+@inline(never)
+priv fn validate_l0_bytes(d: [u8]) -> () fails { ObjectError } {
+    let hdr = decode_l0_header(d)?
+    check_l0_groups(d, hdr.group_count)?
+    let pos = L0_HEADER_SIZE + hdr.group_count * 4
+    let footer_crc = crc32c(d[0..pos])
+    let cache0_len: u64 = 0
+    let cache0_kl: u32 = 0
+    let cache0_kr: u32 = 0
+    let cache1_len: u64 = 0
+    let cache1_kl: u32 = 0
+    let cache1_kr: u32 = 0
+    for _ in 0..hdr.batch_count {
+        let frame_start = pos
+        let (_, _, frame_end, frame_crc, c4) = validate_l0_frame(d, pos, hdr.footer_start)?
+        let frame_len = frame_end - frame_start
+        let kl = cache0_kl
+        let kr = cache0_kr
+        if frame_len != cache0_len {
+            if frame_len == cache1_len {
+                kl = cache1_kl
+                kr = cache1_kr
+            } else {
+                kl = x8_factor(frame_len)
+                kr = gf_mul(kl, X8_INV64)
+                cache1_len = cache0_len
+                cache1_kl = cache0_kl
+                cache1_kr = cache0_kr
+                cache0_len = frame_len
+                cache0_kl = kl
+                cache0_kr = kr
+            }
+        }
+        let full_crc = frame_full_crc(c4, frame_crc, kr)
+        footer_crc = crc_combine_k(footer_crc, full_crc, kl)
+        pos = frame_end
+    }
+    if pos != hdr.footer_start {
+        fail .Corrupt { at: pos, reason: "trailing bytes in L0 body" }
+    }
+    if std.bytes.load_u32_le(d, hdr.footer_start) != footer_crc {
+        fail .Corrupt { at: hdr.footer_start, reason: "L0 footer crc mismatch" }
+    }
+}
+
+pub fn decode_l0_object(d: [u8]) -> L0Object fails { ObjectError } {
+    let hdr = decode_l0_header(d)?
+    let groups = read_l0_groups(d, hdr.group_count)?
+
+    let pos = L0_HEADER_SIZE + hdr.group_count * 4
+    let footer_crc = crc32c(d[0..pos])
+    let batches = Vec.with_capacity<L0BatchEntry>(hdr.batch_count)
+    let cache0_len: u64 = 0
+    let cache0_kl: u32 = 0
+    let cache0_kr: u32 = 0
+    let cache1_len: u64 = 0
+    let cache1_kl: u32 = 0
+    let cache1_kr: u32 = 0
+    let t1: str = ""
+    let t2: str = ""
+    let have_t1 = false
+    let have_t2 = false
+    for _ in 0..hdr.batch_count {
+        let frame_start = pos
+        let (topic_len, payload_at, frame_end, frame_crc, c4) = validate_l0_frame_body(d, pos, hdr.footer_start)?
+        let frame_len = frame_end - frame_start
+        let kl = cache0_kl
+        let kr = cache0_kr
+        if frame_len != cache0_len {
+            if frame_len == cache1_len {
+                kl = cache1_kl
+                kr = cache1_kr
+            } else {
+                kl = x8_factor(frame_len)
+                kr = gf_mul(kl, X8_INV64)
+                cache1_len = cache0_len
+                cache1_kl = cache0_kl
+                cache1_kr = cache0_kr
+                cache0_len = frame_len
+                cache0_kl = kl
+                cache0_kr = kr
+            }
+        }
+        let full_crc = frame_full_crc(c4, frame_crc, kr)
+        footer_crc = crc_combine_k(footer_crc, full_crc, kl)
+        let topic_at = pos + L0_FRAME_HEADER_SIZE
+        let topic_bytes: [u8] = d[topic_at..payload_at]
+        let topic: str = if topic_len <= 23u64 && have_t1 && std.bytes.eq(topic_bytes, t1) {
+            t1.clone()
+        } else if topic_len <= 23u64 && have_t2 && std.bytes.eq(topic_bytes, t2) {
+            t2.clone()
+        } else {
+            let t = read_str(d, topic_at, topic_len)?
+            if topic_len <= 23u64 {
+                if !have_t1 {
+                    t1 = t.clone()
+                    have_t1 = true
+                } else if !have_t2 {
+                    t2 = t.clone()
+                    have_t2 = true
+                }
+            }
+            t
+        }
+        let partition = std.bytes.load_u32_le(d, pos + 12).to_i32()
+        let log_group_id = std.bytes.load_u32_le(d, pos + 16)
+        let record_count = std.bytes.load_u32_le(d, pos + 20)
+        let base_offset = std.bytes.load_u64_le(d, pos + 24).to_i64()
+        let producer_id = std.bytes.load_u64_le(d, pos + 32).to_i64()
+        let producer_epoch = std.bytes.load_u16_le(d, pos + 40).to_i16()
+        let flags_word = std.bytes.load_u16_le(d, pos + 42)
+        let base_sequence = std.bytes.load_u32_le(d, pos + 44).to_i32()
+        let base_timestamp = std.bytes.load_u64_le(d, pos + 48).to_i64()
+        let max_timestamp = std.bytes.load_u64_le(d, pos + 56).to_i64()
+        batches.push(L0BatchEntry {
+            topic: topic,
+            partition: partition,
+            log_group_id: log_group_id,
+            base_offset: base_offset,
+            record_count: record_count,
+            producer_id: producer_id,
+            producer_epoch: producer_epoch,
+            base_sequence: base_sequence,
+            base_timestamp: base_timestamp,
+            max_timestamp: max_timestamp,
+            is_transactional: (flags_word & 1) != 0,
+            is_control: (flags_word & 2) != 0,
+            raw_bytes: d[payload_at..frame_end].to_vec(),
+        })
+        pos = frame_end
+    }
+    if pos != hdr.footer_start {
+        fail .Corrupt { at: pos, reason: "trailing bytes in L0 body" }
+    }
+    if std.bytes.load_u32_le(d, hdr.footer_start) != footer_crc {
+        fail .Corrupt { at: hdr.footer_start, reason: "L0 footer crc mismatch" }
+    }
+
+    L0Object {
+        edge_session: hdr.edge_session,
+        upload_seq: hdr.upload_seq,
+        log_group_ids: groups,
+        batches: batches,
+    }
+}
+
+pub fn extract_l0_batch_range(encoded_bytes: [u8], byte_offset: u64, byte_len: u64) -> Vec<u8> fails { ObjectError } {
+    let hdr = decode_l0_header(encoded_bytes)?
+    check_footer_crc(encoded_bytes, hdr.footer_start, "L0 footer crc mismatch")?
+    check_l0_groups(encoded_bytes, hdr.group_count)?
+    let pos = L0_HEADER_SIZE + hdr.group_count * 4
+    let found = false
+    let found_at: u64 = 0
+    let found_end: u64 = 0
+    for _ in 0..hdr.batch_count {
+        let (_, payload_at, frame_end, _, _) = validate_l0_frame(encoded_bytes, pos, hdr.footer_start)?
+        if !found && payload_at == byte_offset && frame_end - payload_at == byte_len {
+            found = true
+            found_at = payload_at
+            found_end = frame_end
+        }
+        pos = frame_end
+    }
+    if pos != hdr.footer_start {
+        fail .Corrupt { at: pos, reason: "trailing bytes in L0 body" }
+    }
+    if !found {
+        fail .Corrupt { at: byte_offset, reason: "L0 batch range not found" }
+    }
+    encoded_bytes[found_at..found_end].to_vec()
+}
+
+pub fn decode_l0_batch_refs(encoded_bytes: [u8], object_key: str) -> Vec<tailbird_types.BatchRef> fails { ObjectError } {
+    let hdr = decode_l0_header(encoded_bytes)?
+    check_footer_crc(encoded_bytes, hdr.footer_start, "L0 footer crc mismatch")?
+    check_l0_groups(encoded_bytes, hdr.group_count)?
+    let pos = L0_HEADER_SIZE + hdr.group_count * 4
+    let refs = Vec.with_capacity<tailbird_types.BatchRef>(hdr.batch_count)
+    for _ in 0..hdr.batch_count {
+        let (_, payload_at, frame_end, _, _) = validate_l0_frame(encoded_bytes, pos, hdr.footer_start)?
+        let record_count = std.bytes.load_u32_le(encoded_bytes, pos + 20)
+        let producer_id = std.bytes.load_u64_le(encoded_bytes, pos + 32).to_i64()
+        let producer_epoch = std.bytes.load_u16_le(encoded_bytes, pos + 40).to_i16()
+        let flags_word = std.bytes.load_u16_le(encoded_bytes, pos + 42)
+        let base_sequence = std.bytes.load_u32_le(encoded_bytes, pos + 44).to_i32()
+        let base_timestamp = std.bytes.load_u64_le(encoded_bytes, pos + 48).to_i64()
+        let max_timestamp = std.bytes.load_u64_le(encoded_bytes, pos + 56).to_i64()
+        refs.push(tailbird_types.BatchRef {
+            object_key: object_key.clone(),
+            byte_offset: payload_at,
+            byte_len: (frame_end - payload_at).to_u32(),
+            record_count: record_count,
+            producer_id: producer_id,
+            producer_epoch: producer_epoch,
+            base_sequence: base_sequence,
+            base_timestamp: base_timestamp,
+            max_timestamp: max_timestamp,
+            is_transactional: (flags_word & 1) != 0,
+            is_control: (flags_word & 2) != 0,
+        })
+        pos = frame_end
+    }
+    if pos != hdr.footer_start {
+        fail .Corrupt { at: pos, reason: "trailing bytes in L0 body" }
+    }
+    refs
+}
+
+pub fn encode_l0_object_refs(obj: L0Object, object_key: str) -> Vec<tailbird_types.BatchRef> {
+    assert obj.log_group_ids.len() <= std.u32.MAX.to_u64()
+    assert obj.batches.len() <= std.u32.MAX.to_u64()
+    let refs = Vec.with_capacity<tailbird_types.BatchRef>(obj.batches.len())
+    let pos = L0_HEADER_SIZE + obj.log_group_ids.len() * 4
+    for batch in obj.batches {
+        assert batch.topic.len() <= std.u32.MAX.to_u64()
+        let byte_len = batch.raw_bytes.len()
+        assert byte_len <= std.u32.MAX.to_u64()
+        let payload_start = pos + L0_FRAME_HEADER_SIZE + batch.topic.len()
+        refs.push(tailbird_types.BatchRef {
+            object_key: object_key.clone(),
+            byte_offset: payload_start,
+            byte_len: byte_len.to_u32(),
+            record_count: batch.record_count,
+            producer_id: batch.producer_id,
+            producer_epoch: batch.producer_epoch,
+            base_sequence: batch.base_sequence,
+            base_timestamp: batch.base_timestamp,
+            max_timestamp: batch.max_timestamp,
+            is_transactional: batch.is_transactional,
+            is_control: batch.is_control,
+        })
+        pos = payload_start + byte_len
+    }
+    refs
+}

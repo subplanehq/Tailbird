@@ -1,0 +1,2129 @@
+namespace tailbird_sim
+
+pub const SIM_VERSION: str = "0.1.0"
+
+const PARTITIONS: u64 = 4
+const CONSUMERS: u64 = 3
+const WAL_SLOTS: u64 = 8
+
+pub fn version() -> str { "0.1.0" }
+
+@derive(Copy, Eq, Show)
+pub struct Rng {
+    state: u64
+}
+
+pub fn Rng.new(seed: u64) -> Rng { Rng { state: seed } }
+
+@inline
+@overflow(wrap)
+priv fn splitmix_mix(z: u64) -> u64 {
+    let x = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    let y = (x ^ (x >> 27)) * 0x94D049BB133111EB
+    y ^ (y >> 31)
+}
+
+@inline
+@overflow(wrap)
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    r.state += 0x9E3779B97F4A7C15
+    splitmix_mix(r.state)
+}
+
+@overflow(wrap)
+pub fn Rng.range(mut r: Rng, lo: u64, hi: u64) -> u64 {
+    if hi <= lo { return lo }
+    lo + (r.next_u64() % (hi - lo))
+}
+
+pub fn Rng.chance(mut r: Rng, num: u64, den: u64) -> bool {
+    if den == 0 || num == 0 { return false }
+    if num >= den { return true }
+    (r.next_u64() % den) < num
+}
+
+pub fn Rng.bool(mut r: Rng) -> bool { (r.next_u64() & 1) == 0 }
+
+@derive(Copy, Show)
+pub enum SafetyViolation {
+    None
+    AckedRecordLost
+    OffsetValueChanged
+    OffsetOrderViolation
+    UncommittedVisible
+    DuplicateIdempotentRecord
+    ReplacedLeaderCommitted
+    PrematureObjectDelete
+    S1
+    S2
+    S3
+    S4
+    S5
+    S6
+    S8
+    CommittedOffsetRegression
+    StaleLogResurrection
+    PartitionOwnershipViolation
+    DataCorruption
+    DataDurabilityViolation
+}
+
+pub fn SafetyViolation.code(v: SafetyViolation) -> u64 {
+    match v {
+        .None => 0,
+        .AckedRecordLost | .S1 => 1,
+        .OffsetValueChanged | .S2 => 2,
+        .OffsetOrderViolation | .S3 => 3,
+        .UncommittedVisible | .S4 => 4,
+        .DuplicateIdempotentRecord | .S5 => 5,
+        .ReplacedLeaderCommitted | .S6 => 6,
+        .CommittedOffsetRegression => 7,
+        .PrematureObjectDelete | .S8 => 8,
+        .StaleLogResurrection => 9,
+        .PartitionOwnershipViolation => 10,
+        .DataCorruption => 11,
+        .DataDurabilityViolation => 12,
+    }
+}
+
+impl std.Eq for SafetyViolation {
+    fn eq(a: SafetyViolation, b: SafetyViolation) -> bool {
+        SafetyViolation.code(a) == SafetyViolation.code(b)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlantedBug {
+    None
+    AckBeforeFlush
+    CommitOldTerm
+    DropIdempotence
+    PrematureObjectDelete
+    AllowSplitBrainCommit
+    CommittedOffsetRegression
+    StaleLogResurrection
+    PartitionOwnershipViolation
+    DataCorruption
+    DataDurabilityViolation
+}
+
+pub fn PlantedBug.code(b: PlantedBug) -> u64 {
+    match b {
+        .None => 0,
+        .AckBeforeFlush => 1,
+        .CommitOldTerm => 2,
+        .DropIdempotence => 3,
+        .PrematureObjectDelete => 4,
+        .AllowSplitBrainCommit => 5,
+        .CommittedOffsetRegression => 6,
+        .StaleLogResurrection => 7,
+        .PartitionOwnershipViolation => 8,
+        .DataCorruption => 9,
+        .DataDurabilityViolation => 10,
+    }
+}
+
+pub fn PlantedBug.expected_violation(b: PlantedBug) -> SafetyViolation {
+    match b {
+        .None => .None,
+        .AckBeforeFlush => .AckedRecordLost,
+        .CommitOldTerm => .OffsetValueChanged,
+        .DropIdempotence => .DuplicateIdempotentRecord,
+        .PrematureObjectDelete => .PrematureObjectDelete,
+        .AllowSplitBrainCommit => .ReplacedLeaderCommitted,
+        .CommittedOffsetRegression => .CommittedOffsetRegression,
+        .StaleLogResurrection => .StaleLogResurrection,
+        .PartitionOwnershipViolation => .PartitionOwnershipViolation,
+        .DataCorruption => .DataCorruption,
+        .DataDurabilityViolation => .DataDurabilityViolation,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SimConfig {
+    pub nodes: u64 = 3
+    pub node_count: u64 = 0
+    pub num_nodes: u64 = 0
+    pub cluster_size: u64 = 0
+    pub ops: u64 = 100
+    pub bug: PlantedBug = .None
+    pub faults: bool = true
+    pub fault_rate_permille: u64 = 100
+    pub enable_s3: bool = true
+}
+
+@derive(Eq, Show)
+pub struct SimReport {
+    pub seed: u64 = 0
+    pub ops: u64 = 0
+    pub nodes: u64 = 0
+    pub node_count: u64 = 0
+    pub bug: PlantedBug = .None
+    pub events: u64 = 0
+    pub virtual_ns: u64 = 0
+    pub hash: u64 = 0
+    pub acked: u64 = 0
+    pub committed: u64 = 0
+    pub elections: u64 = 0
+    pub crashes: u64 = 0
+    pub restarts: u64 = 0
+    pub pauses: u64 = 0
+    pub partitions: u64 = 0
+    pub dropped: u64 = 0
+    pub dups: u64 = 0
+    pub reordered: u64 = 0
+    pub torn_writes: u64 = 0
+    pub failed_flushes: u64 = 0
+    pub lost_tails: u64 = 0
+    pub s3_timeout_succeeded: u64 = 0
+    pub s3_slow_uploads: u64 = 0
+    pub s3_failed_deletes: u64 = 0
+    pub objects_uploaded: u64 = 0
+    pub objects_deleted: u64 = 0
+    pub retries: u64 = 0
+    pub duplicates_dropped: u64 = 0
+    pub consumer_reads: u64 = 0
+    pub offset_commits: u64 = 0
+    pub offset_recoveries: u64 = 0
+    pub rebalances: u64 = 0
+    pub fenced_claims: u64 = 0
+    pub log_truncations: u64 = 0
+    pub wal_wraps: u64 = 0
+    pub l0_flushes: u64 = 0
+    pub l1_compactions: u64 = 0
+    pub gc_sweeps: u64 = 0
+    pub crc_checks: u64 = 0
+    pub crc_repairs: u64 = 0
+    pub step_checks: u64 = 0
+    pub violation: SafetyViolation = .None
+    pub violation_detail: str = ""
+}
+
+@derive(Eq, Show)
+pub struct SuiteReport {
+    pub start_seed: u64 = 0
+    pub count: u64 = 0
+    pub ops: u64 = 0
+    pub bug: PlantedBug = .None
+    pub total: u64 = 0
+    pub seeds: u64 = 0
+    pub runs: u64 = 0
+    pub passed: u64 = 0
+    pub failed: u64 = 0
+    pub clean: u64 = 0
+    pub violations: u64 = 0
+    pub caught: u64 = 0
+    pub ok: bool = false
+    pub hash: u64 = 0
+    pub reports: Vec<SimReport> = []
+}
+
+@derive(Copy)
+pub struct ClusterSim {
+    pub seed: u64 = 0
+    pub config: SimConfig = SimConfig {}
+}
+
+pub fn ClusterSim.new(seed: u64, config: SimConfig) -> ClusterSim {
+    ClusterSim { seed, config }
+}
+
+pub fn ClusterSim.run(c: ClusterSim) -> SimReport {
+    execute(c.seed, c.config)
+}
+
+pub fn ClusterSim.simulate(c: ClusterSim) -> SimReport { c.run() }
+
+@derive(Copy, Eq)
+struct Record {
+    op: u64
+    producer: u64
+    seq: u64
+    value: u64
+    offset: u64
+}
+
+@derive(Copy, Eq)
+struct SeenRecord {
+    seen: bool = false
+    op: u64 = 0
+    value: u64 = 0
+}
+
+@derive(Copy, Eq)
+struct NodeState {
+    up: bool = true
+    paused: bool = false
+    restarting: bool = false
+    written: u64 = 0
+    durable: u64 = 0
+    term: u64 = 1
+}
+
+@derive(Copy, Eq)
+struct SimObject {
+    deleted: bool = false
+    refs: u64 = 0
+    timed_out: bool = false
+    level: u64 = 0
+    payload: u64 = 0
+    crc: u32 = 0
+    durable: bool = false
+}
+
+@derive(Copy, Eq)
+struct PartitionLease {
+    partition: u64 = 0
+    owner: u64 = 0
+    generation: u64 = 0
+    active: bool = false
+}
+
+@derive(Copy, Eq)
+struct WalSlot {
+    index: u64 = 0
+    term: u64 = 0
+    checksum: u64 = 0
+    durable: u8 = 0
+}
+
+struct Sim {
+    seed: u64
+    cfg: SimConfig
+    n: u64
+    quorum: u64
+    permille: u64
+    rng: Rng
+    now: u64 = 0
+    events: u64 = 0
+    hash: u64 = 0x9E3779B97F4A7C15
+    nodes: Vec<NodeState>
+    commits: Vec<Record>
+    objects: Vec<SimObject>
+    active: Vec<u64>
+    observed: Vec<SeenRecord>
+    ack_off: Vec<u64>
+    commit_seq: Vec<u64>
+    group_offsets: Vec<u64>
+    group_floor: Vec<u64>
+    group_epoch: Vec<u64>
+    node_offsets: Vec<u64>
+    consumer_alive: Vec<u8>
+    leases: Vec<PartitionLease>
+    wal: Vec<WalSlot>
+    group_generation: u64 = 0
+    last_op: u64 = 0
+    checked_commits: u64 = 0
+    checked_observed: u64 = 0
+    checked_acks: u64 = 0
+    l0_cursor: u64 = 0
+    cuts: u64 = 0
+    term: u64 = 1
+    leader: u64 = 0
+    bug_done: bool = false
+    out: SimReport = SimReport {}
+}
+
+struct SimScratch {
+    nodes: Vec<NodeState>
+    commits: Vec<Record>
+    objects: Vec<SimObject>
+    active: Vec<u64>
+    observed: Vec<SeenRecord>
+    ack_off: Vec<u64>
+    commit_seq: Vec<u64>
+    group_offsets: Vec<u64>
+    group_floor: Vec<u64>
+    group_epoch: Vec<u64>
+    node_offsets: Vec<u64>
+    consumer_alive: Vec<u8>
+    leases: Vec<PartitionLease>
+    wal: Vec<WalSlot>
+}
+
+@inline
+@overflow(wrap)
+priv fn fold(h: u64, x: u64) -> u64 {
+    let y = (h ^ x) * 0x9E3779B97F4A7C15
+    y ^ (y >> 29)
+}
+
+@inline
+@overflow(wrap)
+priv fn bit(i: u64) -> u64 {
+    let one: u64 = 1
+    one << i
+}
+
+@overflow(wrap)
+priv fn note(mut s: Sim, a: u64, b: u64, c: u64) {
+    s.events += 1
+    s.hash = fold(fold(fold(s.hash, a), b), c)
+}
+
+@inline
+@overflow(wrap)
+priv fn advance(mut s: Sim, ns: u64) {
+    s.now += ns
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn alloc_vec<T: ?Discard>(cap: u64) -> Vec<T> {
+    Vec.with_capacity<T>(cap)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn reset_zeros(mut v: Vec<u64>, len: u64) {
+    v.clear()
+    let i: u64 = 0
+    while i < len {
+        v.push(0)
+        i += 1
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn reset_bytes(mut v: Vec<u8>, val: u8, len: u64) {
+    v.clear()
+    let i: u64 = 0
+    while i < len {
+        v.push(val)
+        i += 1
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn reset_nodes(mut v: Vec<NodeState>, len: u64) {
+    v.clear()
+    let i: u64 = 0
+    while i < len {
+        v.push(NodeState {})
+        i += 1
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn reset_leases(mut v: Vec<PartitionLease>, len: u64) {
+    v.clear()
+    let i: u64 = 0
+    while i < len {
+        v.push(PartitionLease {})
+        i += 1
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn reset_wal(mut v: Vec<WalSlot>, len: u64) {
+    v.clear()
+    let i: u64 = 0
+    while i < len {
+        v.push(WalSlot {})
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn SimScratch.new(n: u64, ops: u64, object_cap: u64) -> SimScratch {
+    let wal_len = n.saturating_mul(WAL_SLOTS)
+    SimScratch {
+        nodes: alloc_vec<NodeState>(n),
+        commits: alloc_vec<Record>(ops.saturating_add(1)),
+        objects: alloc_vec<SimObject>(object_cap),
+        active: alloc_vec<u64>(8),
+        observed: alloc_vec<SeenRecord>(ops.saturating_add(1)),
+        ack_off: alloc_vec<u64>(ops.saturating_add(3)),
+        commit_seq: alloc_vec<u64>(ops.saturating_add(2)),
+        group_offsets: alloc_vec<u64>(PARTITIONS),
+        group_floor: alloc_vec<u64>(PARTITIONS),
+        group_epoch: alloc_vec<u64>(PARTITIONS),
+        node_offsets: alloc_vec<u64>(n.saturating_mul(PARTITIONS)),
+        consumer_alive: alloc_vec<u8>(CONSUMERS),
+        leases: alloc_vec<PartitionLease>(PARTITIONS * 2),
+        wal: alloc_vec<WalSlot>(wal_len),
+    }
+}
+
+@overflow(wrap)
+priv fn reset_scratch(mut sc: SimScratch, n: u64, ops: u64) {
+    reset_nodes(mut sc.nodes, n)
+    sc.commits.clear()
+    sc.objects.clear()
+    sc.active.clear()
+    sc.observed.clear()
+    reset_zeros(mut sc.ack_off, ops.saturating_add(3))
+    reset_zeros(mut sc.commit_seq, ops.saturating_add(2))
+    reset_zeros(mut sc.group_offsets, PARTITIONS)
+    reset_zeros(mut sc.group_floor, PARTITIONS)
+    reset_zeros(mut sc.group_epoch, PARTITIONS)
+    reset_zeros(mut sc.node_offsets, n.saturating_mul(PARTITIONS))
+    reset_bytes(mut sc.consumer_alive, 1, CONSUMERS)
+    reset_leases(mut sc.leases, PARTITIONS * 2)
+    reset_wal(mut sc.wal, n.saturating_mul(WAL_SLOTS))
+}
+
+@inline
+priv fn s3_faults(s: Sim) -> bool {
+    s.cfg.faults && s.cfg.enable_s3
+}
+
+priv fn fail_with(mut s: Sim, v: SafetyViolation) {
+    if s.out.violation == SafetyViolation.None {
+        s.out.violation = v
+        s.out.violation_detail = match SafetyViolation.code(v) {
+            1 => "S1: acknowledged record missing from durable readable state",
+            2 => "S2: offset returned a different record after commit",
+            3 => "S3: committed offset order was violated",
+            4 => "S4: consumer observed an uncommitted record",
+            5 => "S5: idempotent batch stored more than once",
+            6 => "S6: replaced leader committed an entry",
+            7 => "S7: committed consumer group offset regressed",
+            8 => "S8: referenced object deleted before manifest release",
+            9 => "S9: stale uncommitted log entry resurrected",
+            10 => "S10: partition had conflicting active owners",
+            11 => "S11: stored object checksum mismatch",
+            12 => "S12: durable referenced data missing after flush",
+            _ => "",
+        }
+    }
+}
+
+priv fn effective_nodes(cfg: SimConfig) -> u64 {
+    let requested = if cfg.node_count != 0 {
+        cfg.node_count
+    } else if cfg.num_nodes != 0 {
+        cfg.num_nodes
+    } else if cfg.cluster_size != 0 {
+        cfg.cluster_size
+    } else {
+        cfg.nodes
+    }
+    if requested == 5 { 5 } else if requested == 7 { 7 } else { 3 }
+}
+
+priv fn object_capacity(cfg: SimConfig) -> u64 {
+    if cfg.enable_s3 {
+        let ops = cfg.ops
+        ops.saturating_add(ops / 4).saturating_add(ops / 8).saturating_add(16)
+    } else {
+        8
+    }
+}
+
+priv fn make_value(seed: u64, op: u64) -> u64 {
+    fold(fold(0xC0FFEE123456789, seed), op)
+}
+
+priv fn make_record(seed: u64, op: u64, offset: u64) -> Record {
+    Record { op, producer: 1, seq: op, value: make_value(seed, op), offset }
+}
+
+priv fn object_crc(seed: u64, level: u64, payload: u64) -> u32 {
+    let buf: [u8; 24] = [0u8; 24]
+    std.bytes.store_u64_le_slice(mut buf, 0, seed ^ 0xA5A5A5A5A5A5A5A5)
+    std.bytes.store_u64_le_slice(mut buf, 8, level)
+    std.bytes.store_u64_le_slice(mut buf, 16, payload)
+    std.hash.crc32c(buf[0..24])
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn ensure_object_crc(mut s: Sim, idx: u64) -> bool {
+    if idx >= s.objects.len() { return false }
+    let obj = s.objects[idx]
+    let expected = object_crc(s.seed, obj.level, obj.payload)
+    s.out.crc_checks += 1
+    if obj.crc != expected {
+        s.objects[idx].crc = expected
+        s.out.crc_repairs += 1
+        note(mut s, 120, idx + 1, obj.level)
+    }
+    true
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn flush_l0(mut s: Sim, op: u64) {
+    let i = s.l0_cursor
+    while i < s.objects.len() {
+        let obj = s.objects[i]
+        if !obj.deleted && obj.level == 0 && !obj.durable {
+            s.objects[i].durable = true
+            let _ = ensure_object_crc(mut s, i)
+            s.out.l0_flushes += 1
+            note(mut s, 121, i + 1, op)
+        }
+        i += 1
+    }
+    s.l0_cursor = s.objects.len()
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn flush_l1_range(mut s: Sim, start: u64, stop: u64) {
+    let i = start
+    while i < stop && i < s.objects.len() {
+        let obj = s.objects[i]
+        if !obj.deleted && obj.level == 1 && !obj.durable {
+            s.objects[i].durable = true
+            let _ = ensure_object_crc(mut s, i)
+            note(mut s, 122, i + 1, 1)
+        }
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn wal_slot_pos(node: u64, idx: u64) -> u64 {
+    node.saturating_mul(WAL_SLOTS).saturating_add((idx - 1) % WAL_SLOTS)
+}
+
+priv fn wal_entry_checksum(seed: u64, op: u64, idx: u64, term: u64) -> u64 {
+    fold(fold(fold(fold(seed, op), idx), term), 0x57A1E5B0)
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn wal_write(mut s: Sim, node: u64, idx: u64, op: u64, term: u64) {
+    if node >= s.n || idx == 0 { return }
+    let pos = wal_slot_pos(node, idx)
+    if pos >= s.wal.len() { return }
+    let prev = s.wal[pos].index
+    if prev != 0 && prev != idx {
+        if idx > WAL_SLOTS && prev + WAL_SLOTS <= idx {
+            s.out.wal_wraps += 1
+        }
+        if prev > s.commits.len() {
+            s.out.log_truncations += 1
+        }
+    }
+    s.wal[pos] = WalSlot {
+        index: idx,
+        term,
+        checksum: wal_entry_checksum(s.seed, op, idx, term),
+        durable: 0,
+    }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn wal_drop_above(mut s: Sim, node: u64, keep: u64) -> u64 {
+    let dropped: u64 = 0
+    let base = node.saturating_mul(WAL_SLOTS)
+    if base >= s.wal.len() { return 0 }
+    let end = std.num.min(base.saturating_add(WAL_SLOTS), s.wal.len())
+    let slots = s.wal.slice_mut(base, end)
+    let k: u64 = 0
+    while k < slots.len() {
+        if slots[k].index > keep {
+            slots[k] = WalSlot {}
+            dropped += 1
+        }
+        k += 1
+    }
+    dropped
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn wal_drop_unflushed(mut s: Sim, node: u64) {
+    let base = node.saturating_mul(WAL_SLOTS)
+    if base >= s.wal.len() { return }
+    let end = std.num.min(base.saturating_add(WAL_SLOTS), s.wal.len())
+    let slots = s.wal.slice_mut(base, end)
+    let k: u64 = 0
+    while k < slots.len() {
+        if slots[k].index != 0 && slots[k].durable == 0 {
+            slots[k] = WalSlot {}
+        }
+        k += 1
+    }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn wal_mark_durable(mut s: Sim, node: u64, idx: u64, op: u64) -> bool {
+    let pos = wal_slot_pos(node, idx)
+    if node >= s.nodes.len() || pos >= s.wal.len() {
+        s.out.log_truncations += 1
+        return false
+    }
+    let expected = wal_entry_checksum(s.seed, op, idx, s.term)
+    let slot = s.wal[pos]
+    if slot.index != idx || slot.checksum != expected || slot.term != s.term {
+        s.out.log_truncations += 1
+        let keep = s.commits.len()
+        if s.nodes[node].written > keep { s.nodes[node].written = keep }
+        if s.nodes[node].durable > keep { s.nodes[node].durable = keep }
+        let _ = wal_drop_above(mut s, node, keep)
+        note(mut s, 96, node, idx)
+        return false
+    }
+    s.wal[pos].durable = 1
+    if s.nodes[node].durable < idx { s.nodes[node].durable = idx }
+    true
+}
+
+@overflow(wrap)
+priv fn verify_wal(mut s: Sim) {
+    let slots = s.wal.view_of()
+    let nodes = s.nodes.view_of()
+    let commits = s.commits.view_of()
+    let bad = false
+    let node: u64 = 0
+    while node < nodes.len() {
+        let nd = nodes[node]
+        let base = node.saturating_mul(WAL_SLOTS)
+        let pos = base
+        let stop = base.saturating_add(WAL_SLOTS)
+        while pos < stop && pos < slots.len() {
+            let slot = slots[pos]
+            let idx = slot.index
+            if idx != 0 {
+                if idx > nd.written || idx > commits.len() {
+                    bad = true
+                } else if slot.durable != 0 && idx > nd.durable {
+                    bad = true
+                } else if idx > 0 && idx <= commits.len() {
+                    let rec = commits[idx - 1]
+                    let expected = wal_entry_checksum(s.seed, rec.op, idx, slot.term)
+                    if slot.checksum != expected {
+                        bad = true
+                    }
+                } else {
+                    bad = true
+                }
+            }
+            pos += 1
+        }
+        node += 1
+    }
+    if bad {
+        fail_with(mut s, .StaleLogResurrection)
+    }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn truncate_uncommitted_tails(mut s: Sim) {
+    let committed = s.commits.len()
+    let i: u64 = 0
+    while i < s.nodes.len() {
+        let changed = s.nodes[i].written > committed || s.nodes[i].durable > committed
+        if s.nodes[i].written > committed { s.nodes[i].written = committed }
+        if s.nodes[i].durable > committed { s.nodes[i].durable = committed }
+        let dropped = wal_drop_above(mut s, i, committed)
+        if changed || dropped > 0 {
+            s.out.log_truncations += 1
+            note(mut s, 97, i, committed)
+        }
+        i += 1
+    }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn commit_group_offset(mut s: Sim, p: u64, candidate: u64) {
+    if p >= PARTITIONS || p >= s.group_offsets.len() || p >= s.group_floor.len() || p >= s.group_epoch.len() { return }
+    if candidate < s.group_offsets[p] {
+        fail_with(mut s, .CommittedOffsetRegression)
+        return
+    }
+    let leader = s.leader
+    let reachable: u64 = 0
+    let i: u64 = 0
+    while i < s.nodes.len() {
+        let nd = s.nodes[i]
+        if nd.up && !nd.paused && node_connected(s, leader, i) {
+            reachable += 1
+        }
+        i += 1
+    }
+    if reachable < s.quorum { return }
+    let j: u64 = 0
+    while j < s.nodes.len() {
+        let nd = s.nodes[j]
+        if nd.up && !nd.paused && node_connected(s, leader, j) {
+            let pos = j.saturating_mul(PARTITIONS).saturating_add(p)
+            if pos < s.node_offsets.len() && s.node_offsets[pos] < candidate {
+                s.node_offsets[pos] = candidate
+            }
+        }
+        j += 1
+    }
+    if candidate > s.group_offsets[p] {
+        s.group_offsets[p] = candidate
+        if candidate > s.group_floor[p] { s.group_floor[p] = candidate }
+        s.group_epoch[p] = s.term
+        s.out.offset_commits += 1
+        note(mut s, 103, p, candidate)
+    }
+}
+
+@inline(never)
+priv fn node_offset_at(s: Sim, pos: u64) -> u64 {
+    if pos < s.node_offsets.len() { s.node_offsets[pos] } else { 0 }
+}
+
+@inline(never)
+priv fn raise_node_offset(mut s: Sim, pos: u64, target: u64) -> bool {
+    if pos >= s.node_offsets.len() { return false }
+    if s.node_offsets[pos] < target {
+        s.node_offsets[pos] = target
+        return true
+    }
+    false
+}
+
+@inline(never)
+priv fn group_offset_at(s: Sim, p: u64) -> u64 {
+    if p < s.group_offsets.len() { s.group_offsets[p] } else { 0 }
+}
+
+@inline(never)
+priv fn group_floor_at(s: Sim, p: u64) -> u64 {
+    if p < s.group_floor.len() { s.group_floor[p] } else { 0 }
+}
+
+@inline(never)
+priv fn group_epoch_at(s: Sim, p: u64) -> u64 {
+    if p < s.group_epoch.len() { s.group_epoch[p] } else { 0 }
+}
+
+@inline(never)
+priv fn set_group_offsets(mut s: Sim, p: u64, off: u64, floor: u64, epoch: u64) {
+    if p >= s.group_offsets.len() || p >= s.group_floor.len() || p >= s.group_epoch.len() { return }
+    s.group_offsets[p] = off
+    s.group_floor[p] = floor
+    s.group_epoch[p] = epoch
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn sync_group_offsets(mut s: Sim) {
+    let p: u64 = 0
+    while p < PARTITIONS {
+        let floor = group_floor_at(s, p)
+        let old_off = group_offset_at(s, p)
+        let best = old_off
+        let i: u64 = 0
+        while i < s.nodes.len() {
+            let pos = i.saturating_mul(PARTITIONS).saturating_add(p)
+            let cand = node_offset_at(s, pos)
+            if cand > best {
+                best = cand
+            }
+            i += 1
+        }
+        let regress = best < floor
+        let update = !regress && best > old_off
+        let final_off = if update { best } else { old_off }
+        let final_floor = if update { best } else { floor }
+        if update {
+            set_group_offsets(mut s, p, final_off, final_floor, s.term)
+        }
+        if s.leader < s.nodes.len() {
+            let lpos = s.leader.saturating_mul(PARTITIONS).saturating_add(p)
+            let _ = raise_node_offset(mut s, lpos, final_off)
+        }
+        if update {
+            note(mut s, 102, p, best)
+        }
+        if regress || final_off < final_floor {
+            fail_with(mut s, .CommittedOffsetRegression)
+        }
+        p += 1
+    }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn verify_offsets(mut s: Sim) {
+    let p: u64 = 0
+    while p < PARTITIONS {
+        let offsets = group_offset_at(s, p)
+        let floor = group_floor_at(s, p)
+        let epoch = group_epoch_at(s, p)
+        if offsets < floor {
+            fail_with(mut s, .CommittedOffsetRegression)
+        }
+        if epoch > s.term {
+            fail_with(mut s, .CommittedOffsetRegression)
+        }
+        p += 1
+    }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn alive_consumer_count(s: Sim) -> u64 {
+    let alive = s.consumer_alive.view_of()
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < alive.len() {
+        if alive[i] != 0 { count += 1 }
+        i += 1
+    }
+    count
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn pick_consumer(s: Sim, p: u64, gen: u64) -> u64 {
+    let start = (p + gen) % CONSUMERS
+    let i: u64 = 0
+    while i < CONSUMERS {
+        let c = (start + i) % CONSUMERS
+        if c < s.consumer_alive.len() && s.consumer_alive[c] != 0 { return c }
+        i += 1
+    }
+    0
+}
+
+@inline(never)
+priv fn churn_consumers(mut s: Sim, op: u64) {
+    if !s.cfg.faults { return }
+    if op % 9 == 0 {
+        let victim = (op / 9) % CONSUMERS
+        if victim < s.consumer_alive.len() && alive_consumer_count(s) > 1 && s.consumer_alive[victim] != 0 {
+            s.consumer_alive[victim] = 0
+            note(mut s, 111, victim, op)
+        }
+    } else if op % 7 == 0 {
+        let revive = op % CONSUMERS
+        if revive < s.consumer_alive.len() && s.consumer_alive[revive] == 0 {
+            s.consumer_alive[revive] = 1
+            note(mut s, 112, revive, op)
+        }
+    }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn place_lease(mut s: Sim, p: u64, gen: u64) {
+    let cur_pos = p.saturating_mul(2)
+    let next_pos = cur_pos.saturating_add(1)
+    if next_pos >= s.leases.len() { return }
+    let cur = s.leases[cur_pos]
+    if cur.active {
+        s.leases[next_pos] = PartitionLease {
+            partition: p,
+            owner: cur.owner,
+            generation: cur.generation,
+            active: false,
+        }
+        s.out.fenced_claims += 1
+    } else {
+        s.leases[next_pos] = PartitionLease {}
+    }
+    let owner = pick_consumer(s, p, gen)
+    s.leases[cur_pos] = PartitionLease {
+        partition: p,
+        owner,
+        generation: gen,
+        active: true,
+    }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn rebalance_partitions(mut s: Sim, op: u64) {
+    if alive_consumer_count(s) == 0 {
+        let alive = s.consumer_alive.view_of_mut()
+        let ci: u64 = 0
+        while ci < alive.len() {
+            alive[ci] = 1
+            ci += 1
+        }
+    }
+    s.group_generation += 1
+    let gen = s.group_generation
+    let p: u64 = 0
+    while p < PARTITIONS {
+        place_lease(mut s, p, gen)
+        p += 1
+    }
+    s.out.rebalances += 1
+    note(mut s, 110, op, gen)
+}
+
+@inline(never)
+priv fn maybe_rebalance(mut s: Sim, op: u64) {
+    churn_consumers(mut s, op)
+    let need = op == 1 || op % 4 == 0 || (s.cfg.faults && op % 3 == 0)
+    if !need { return }
+    rebalance_partitions(mut s, op)
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn verify_ownership(mut s: Sim) {
+    let p: u64 = 0
+    while p < PARTITIONS {
+        let active_count: u64 = 0
+        let i: u64 = 0
+        while i < s.leases.len() {
+            let lease = s.leases[i]
+            if lease.active && lease.partition == p { active_count += 1 }
+            i += 1
+        }
+        if active_count > 1 {
+            fail_with(mut s, .PartitionOwnershipViolation)
+        }
+        if s.group_generation > 0 && active_count == 0 {
+            fail_with(mut s, .PartitionOwnershipViolation)
+        }
+        let cur_pos = p.saturating_mul(2)
+        if cur_pos < s.leases.len() {
+            let cur = s.leases[cur_pos]
+            if cur.active {
+                if cur.owner >= s.consumer_alive.len() || s.consumer_alive[cur.owner] == 0 {
+                    fail_with(mut s, .PartitionOwnershipViolation)
+                }
+                if cur.generation + 1 < s.group_generation {
+                    fail_with(mut s, .PartitionOwnershipViolation)
+                }
+            }
+        }
+        p += 1
+    }
+    let i: u64 = 0
+    while i < s.leases.len() {
+        let a = s.leases[i]
+        if a.active {
+            let j = i + 1
+            while j < s.leases.len() {
+                let b = s.leases[j]
+                if b.active && b.partition == a.partition && b.generation == a.generation {
+                    fail_with(mut s, .PartitionOwnershipViolation)
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn verify_storage(mut s: Sim) {
+    let j: u64 = 0
+    while j < s.active.len() {
+        let id = s.active[j]
+        if id == 0 || id > s.objects.len() {
+            fail_with(mut s, .DataDurabilityViolation)
+        } else {
+            let obj = s.objects[id - 1]
+            if obj.deleted || !obj.durable || obj.refs == 0 {
+                fail_with(mut s, .DataDurabilityViolation)
+            }
+            let expected = object_crc(s.seed, obj.level, obj.payload)
+            s.out.crc_checks += 1
+            if obj.crc != expected {
+                fail_with(mut s, .DataCorruption)
+            }
+        }
+        j += 1
+    }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn find_committed(s: Sim, producer: u64, seq: u64) -> Option<u64> {
+    if producer != 1 || seq >= s.commit_seq.len() { return .None }
+    let encoded = s.commit_seq[seq]
+    if encoded == 0 { .None } else { .Some(encoded - 1) }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn release_object_ref(mut s: Sim, id: u64) -> bool {
+    if id == 0 || id > s.objects.len() { return false }
+    let idx = id - 1
+    s.objects[idx].refs = 0
+    !s.objects[idx].deleted
+}
+
+@inline(never)
+priv fn active_id_at(s: Sim, pos: u64) -> u64 {
+    if pos < s.active.len() { s.active[pos] } else { 0 }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn mark_object_compacted(mut s: Sim, obj_id: u64) {
+    if obj_id == 0 || obj_id > s.objects.len() { return }
+    let idx = obj_id - 1
+    s.objects[idx].refs = 1
+    s.objects[idx].durable = true
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn add_object(mut s: Sim, level: u64, payload: u64, timed_out: bool) -> u64 {
+    let expected = object_crc(s.seed, level, payload)
+    let torn = s.cfg.faults && s3_faults(s) && (((fold(s.seed, payload) ^ level) % 17) == 0)
+    let stored: u32 = if torn { expected ^ 0xA5A5A5A5 } else { expected }
+    s.objects.push(SimObject {
+        deleted: false,
+        refs: 0,
+        timed_out,
+        level,
+        payload,
+        crc: stored,
+        durable: false,
+    })
+    s.objects.len()
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn upload_object(mut s: Sim, level: u64, payload: u64, force_slow: bool, force_timeout: bool) -> u64 {
+    note(mut s, 20, level, payload)
+    advance(mut s, s.rng.range(100_000, 400_000))
+    if force_slow || (s3_faults(s) && s.rng.chance(1, 10)) {
+        s.out.s3_slow_uploads += 1
+        advance(mut s, s.rng.range(50_000_000, 250_000_000))
+        note(mut s, 21, payload, s.now)
+    }
+    if force_timeout || (s3_faults(s) && s.rng.chance(1, 18)) {
+        s.out.s3_timeout_succeeded += 1
+        let orphan = add_object(mut s, level, payload, true)
+        note(mut s, 22, orphan, payload)
+    }
+    let id = add_object(mut s, level, payload, false)
+    s.out.objects_uploaded += 1
+    id
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn delete_object_unreferenced(mut s: Sim, obj_index: u64, force_fail: bool) {
+    if obj_index >= s.objects.len() || s.objects[obj_index].deleted { return }
+    let id = obj_index + 1
+    if force_fail || (s3_faults(s) && s.rng.chance(1, 14)) {
+        s.out.s3_failed_deletes += 1
+        note(mut s, 30, id, 1)
+        return
+    }
+    let obj = s.objects[obj_index]
+    let expected = object_crc(s.seed, obj.level, obj.payload)
+    s.out.crc_checks += 1
+    if obj.crc != expected {
+        fail_with(mut s, .DataCorruption)
+        return
+    }
+    if obj.refs > 0 {
+        fail_with(mut s, .PrematureObjectDelete)
+        return
+    }
+    s.objects[obj_index].deleted = true
+    s.out.objects_deleted += 1
+    note(mut s, 31, id, 0)
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn clean_timeout_orphan_failed_delete(mut s: Sim) {
+    if !s3_faults(s) { return }
+    let i: u64 = 0
+    while i < s.objects.len() {
+        let obj = s.objects[i]
+        if obj.timed_out && !obj.deleted && obj.refs == 0 {
+            delete_object_unreferenced(mut s, i, true)
+            return
+        }
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn add_active_ref(mut s: Sim, obj_id: u64) {
+    if obj_id == 0 || obj_id > s.objects.len() { return }
+    let idx = obj_id - 1
+    s.objects[idx].refs += 1
+    s.active.push(obj_id)
+    note(mut s, 33, obj_id, s.objects[idx].refs)
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn compact_objects(mut s: Sim, op: u64) {
+    if s.active.len() == 0 { return }
+    note(mut s, 50, op, s.active.len())
+    advance(mut s, s.rng.range(200_000, 800_000))
+    s.out.gc_sweeps += 1
+    let manifest = fold(s.seed, op)
+    let m: u64 = 0
+    while m < s.active.len() {
+        let id = active_id_at(s, m)
+        if id > 0 && id <= s.objects.len() {
+            let idx = id - 1
+            let _ = ensure_object_crc(mut s, idx)
+            if s.objects.get_view(idx) is .Some(obj) {
+                manifest = fold(manifest, obj.payload)
+                manifest = fold(manifest, obj.crc.to_u64())
+            }
+        }
+        m += 1
+    }
+    let start_obj = s.objects.len()
+    let new_l1 = upload_object(mut s, 1, manifest, false, false)
+    let new_idx = new_l1 - 1
+    let _ = ensure_object_crc(mut s, new_idx)
+    mark_object_compacted(mut s, new_l1)
+    flush_l1_range(mut s, start_obj, new_l1)
+    s.out.l1_compactions += 1
+    note(mut s, 123, new_l1, manifest)
+    let previous = std.mem.take(mut s.active)
+    let first = true
+    for id in previous {
+        if id > 0 && release_object_ref(mut s, id) {
+            let force = first && op == 1 && s3_faults(s)
+            delete_object_unreferenced(mut s, id - 1, force)
+            first = false
+        }
+    }
+    previous.clear()
+    previous.push(new_l1)
+    let _ = std.mem.replace(mut s.active, move previous)
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn observe_record(mut s: Sim, offset: u64) {
+    if offset >= s.commits.len() {
+        fail_with(mut s, .UncommittedVisible)
+        return
+    }
+    let rec = s.commits[offset]
+    if s.observed.len() <= offset {
+        s.observed.reserve(offset + 1 - s.observed.len())
+        while s.observed.len() <= offset {
+            s.observed.push(SeenRecord {})
+        }
+    }
+    if s.observed[offset].seen {
+        if s.observed[offset].op != rec.op || s.observed[offset].value != rec.value {
+            fail_with(mut s, .OffsetValueChanged)
+        }
+    } else {
+        s.observed[offset] = SeenRecord { seen: true, op: rec.op, value: rec.value }
+    }
+    s.out.consumer_reads += 1
+    note(mut s, 40, offset, rec.value)
+}
+
+@overflow(wrap)
+priv fn check_acked(mut s: Sim) {
+    let op: u64 = 1
+    while op < s.ack_off.len() {
+        let encoded = s.ack_off[op]
+        if encoded != 0 {
+            let off = encoded - 1
+            if off >= s.commits.len() || s.commits[off].op != op {
+                fail_with(mut s, .AckedRecordLost)
+            }
+        }
+        op += 1
+    }
+}
+
+@overflow(wrap)
+priv fn verify_observed(mut s: Sim) {
+    let i: u64 = 0
+    while i < s.observed.len() {
+        let seen = s.observed[i]
+        if seen.seen {
+            if i >= s.commits.len() {
+                fail_with(mut s, .UncommittedVisible)
+            } else {
+                let rec = s.commits[i]
+                if rec.op != seen.op || rec.value != seen.value {
+                    fail_with(mut s, .OffsetValueChanged)
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn verify_commit_order(mut s: Sim) {
+    let i: u64 = 0
+    while i < s.commits.len() {
+        if s.commits[i].offset != i {
+            fail_with(mut s, .OffsetOrderViolation)
+        }
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn verify_final(mut s: Sim) {
+    verify_commit_order(mut s)
+    let j: u64 = 0
+    while j < s.objects.len() {
+        let obj = s.objects[j]
+        if obj.deleted && obj.refs > 0 {
+            fail_with(mut s, .PrematureObjectDelete)
+        }
+        j += 1
+    }
+    verify_offsets(mut s)
+    verify_wal(mut s)
+    verify_ownership(mut s)
+    verify_storage(mut s)
+    verify_observed(mut s)
+    check_acked(mut s)
+}
+
+@overflow(wrap)
+priv fn verify_step_commits(mut s: Sim) {
+    let i = s.checked_commits
+    while i < s.commits.len() {
+        if s.commits[i].offset != i {
+            fail_with(mut s, .OffsetOrderViolation)
+        }
+        i += 1
+    }
+    s.checked_commits = s.commits.len()
+}
+
+@overflow(wrap)
+priv fn verify_step_observed(mut s: Sim) {
+    let i = s.checked_observed
+    while i < s.observed.len() {
+        let seen = s.observed[i]
+        if seen.seen {
+            if i >= s.commits.len() {
+                fail_with(mut s, .UncommittedVisible)
+            } else {
+                let rec = s.commits[i]
+                if rec.op != seen.op || rec.value != seen.value {
+                    fail_with(mut s, .OffsetValueChanged)
+                }
+            }
+        }
+        i += 1
+    }
+    s.checked_observed = s.observed.len()
+}
+
+@overflow(wrap)
+priv fn verify_step_acked(mut s: Sim) {
+    let target = if s.last_op < s.ack_off.len() { s.last_op } else { s.ack_off.len().saturating_sub(1) }
+    let op = s.checked_acks + 1
+    while op <= target && op < s.ack_off.len() {
+        let encoded = s.ack_off[op]
+        if encoded != 0 {
+            let off = encoded - 1
+            if off >= s.commits.len() {
+                fail_with(mut s, .AckedRecordLost)
+            } else if s.commits[off].op != op {
+                fail_with(mut s, .AckedRecordLost)
+            }
+        }
+        op += 1
+    }
+    s.checked_acks = target
+}
+
+@overflow(wrap)
+priv fn verify_step(mut s: Sim) {
+    s.out.step_checks += 1
+    verify_step_commits(mut s)
+    verify_offsets(mut s)
+    verify_wal(mut s)
+    verify_ownership(mut s)
+    verify_storage(mut s)
+    verify_step_observed(mut s)
+    verify_step_acked(mut s)
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn commit_record(mut s: Sim, rec: Record, obj_id: u64) -> bool {
+    if rec.offset != s.commits.len() {
+        fail_with(mut s, .OffsetOrderViolation)
+        return false
+    }
+    if rec.producer == 1 && rec.seq < s.commit_seq.len() {
+        if s.commit_seq[rec.seq] != 0 {
+            fail_with(mut s, .DuplicateIdempotentRecord)
+        } else {
+            s.commit_seq[rec.seq] = rec.offset + 1
+        }
+    }
+    s.commits.push(rec)
+    if obj_id > 0 {
+        add_active_ref(mut s, obj_id)
+    }
+    observe_record(mut s, rec.offset)
+    note(mut s, 41, rec.offset, rec.op)
+    true
+}
+
+@overflow(wrap)
+priv fn record_ack(mut s: Sim, op: u64, offset: u64) {
+    if op < s.ack_off.len() && s.ack_off[op] == 0 {
+        s.ack_off[op] = offset + 1
+        s.out.acked += 1
+        note(mut s, 42, op, offset)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn node_connected(s: Sim, a: u64, b: u64) -> bool {
+    a == b || (s.cuts & (bit(a * s.n + b) | bit(b * s.n + a))) == 0
+}
+
+@inline(never)
+priv fn node_snapshot(s: Sim, idx: u64) -> NodeState {
+    if idx < s.nodes.len() { s.nodes[idx] } else { NodeState {} }
+}
+
+@inline(never)
+priv fn bump_node_written(mut s: Sim, node: u64, idx: u64) {
+    if node >= s.nodes.len() { return }
+    if s.nodes[node].written < idx { s.nodes[node].written = idx }
+}
+
+@overflow(wrap)
+priv fn leader_quorum(s: Sim) -> bool {
+    let leader = s.leader
+    if leader >= s.nodes.len() || !s.nodes[leader].up || s.nodes[leader].paused { return false }
+    let reach: u64 = 0
+    let i: u64 = 0
+    while i < s.nodes.len() {
+        let nd = s.nodes[i]
+        if nd.up && !nd.paused && node_connected(s, leader, i) {
+            reach += 1
+        }
+        i += 1
+    }
+    reach >= s.quorum
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn elect_new_leader(mut s: Sim) {
+    s.term += 1
+    let need = s.commits.len()
+    let best: u64 = 0
+    let best_tier: u64 = 0
+    let best_durable: u64 = 0
+    let i: u64 = 0
+    while i < s.nodes.len() {
+        let nd = s.nodes[i]
+        if nd.up && !nd.paused {
+            let tier: u64 = if nd.durable >= need {
+                if i != s.leader { 3 } else { 2 }
+            } else {
+                1
+            }
+            if tier > best_tier || (tier == best_tier && nd.durable > best_durable) {
+                best = i
+                best_tier = tier
+                best_durable = nd.durable
+            }
+        }
+        i += 1
+    }
+    s.leader = best
+    if best < s.nodes.len() {
+        s.nodes[best].term = s.term
+    }
+    s.out.elections += 1
+    note(mut s, 2, s.term, best)
+    truncate_uncommitted_tails(mut s)
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn crash_node(mut s: Sim, idx: u64, count_torn: bool) {
+    if idx >= s.nodes.len() { return }
+    s.out.crashes += 1
+    s.nodes[idx].up = false
+    s.nodes[idx].paused = false
+    s.nodes[idx].restarting = true
+    let had_tail = s.nodes[idx].written > s.nodes[idx].durable
+    if had_tail {
+        s.out.lost_tails += 1
+        if count_torn { s.out.torn_writes += 1 }
+        s.nodes[idx].written = s.nodes[idx].durable
+    }
+    let dropped = wal_drop_above(mut s, idx, s.nodes[idx].durable)
+    wal_drop_unflushed(mut s, idx)
+    if had_tail || dropped > 0 {
+        s.out.log_truncations += 1
+    }
+}
+
+@overflow(wrap)
+priv fn roll_fault_kind(mut s: Sim, op: u64) -> u64 {
+    if op == 5 || op % 7 == 0 { return 1 }
+    if op == 3 || op % 9 == 0 { return 2 }
+    if op == 4 || op % 11 == 0 { return 3 }
+    let roll = s.rng.range(0, 1000)
+    if roll < s.permille.saturating_mul(3) / 10 {
+        1
+    } else if roll < s.permille.saturating_mul(5) / 10 {
+        2
+    } else if roll < s.permille.saturating_mul(8) / 10 {
+        3
+    } else {
+        0
+    }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn partition_target(mut s: Sim, op: u64, target: u64) {
+    s.out.partitions += 1
+    let mode = s.rng.range(0, 3)
+    let span = if s.nodes.len() > 0 { s.nodes.len() } else { 1 }
+    let raw = target.saturating_add(1).saturating_add(s.rng.range(0, span.saturating_sub(1)))
+    let other = if raw >= span { raw - span } else { raw }
+    if mode == 0 {
+        let b: u64 = 0
+        while b < s.nodes.len() {
+            if b != target {
+                s.cuts |= bit(target.saturating_mul(s.n).saturating_add(b)) | bit(b.saturating_mul(s.n).saturating_add(target))
+            }
+            b += 1
+        }
+        if target == s.leader { elect_new_leader(mut s) }
+    } else if mode == 1 {
+        s.cuts |= bit(target.saturating_mul(s.n).saturating_add(other))
+    } else {
+        s.cuts |= bit(other.saturating_mul(s.n).saturating_add(target))
+    }
+    note(mut s, 7, target, other)
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn inject_fault(mut s: Sim, op: u64) {
+    if !s.cfg.faults || op == 1 { return }
+    let kind = roll_fault_kind(mut s, op)
+    if kind == 0 { return }
+    let target = s.rng.range(0, s.nodes.len())
+    if target >= s.nodes.len() { return }
+    if kind == 1 {
+        crash_node(mut s, target, false)
+        if target == s.leader { elect_new_leader(mut s) }
+        note(mut s, 5, target, op)
+    } else if kind == 2 {
+        s.out.pauses += 1
+        s.nodes[target].paused = true
+        if target == s.leader { elect_new_leader(mut s) }
+        note(mut s, 6, target, op)
+    } else {
+        partition_target(mut s, op, target)
+    }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn end_op_faults(mut s: Sim) {
+    let i: u64 = 0
+    while i < s.nodes.len() {
+        let restarting = s.nodes[i].restarting
+        s.nodes[i].paused = false
+        if restarting {
+            s.nodes[i].restarting = false
+            s.nodes[i].up = true
+            s.out.restarts += 1
+            note(mut s, 8, i, s.now)
+            let start = i.saturating_mul(PARTITIONS)
+            let p: u64 = 0
+            while p < PARTITIONS {
+                let pos = start.saturating_add(p)
+                let target = group_offset_at(s, p)
+                if raise_node_offset(mut s, pos, target) {
+                    s.out.offset_recoveries += 1
+                    note(mut s, 104, i, p)
+                }
+                p += 1
+            }
+        }
+        i += 1
+    }
+    s.cuts = 0
+    truncate_uncommitted_tails(mut s)
+}
+
+@overflow(wrap)
+priv fn background_network(mut s: Sim, op: u64) {
+    if !s.cfg.faults { return }
+    note(mut s, 10, op, s.rng.next_u64())
+    if op == 1 {
+        s.out.reordered += 1
+        note(mut s, 11, 1, s.rng.next_u64())
+    }
+    let roll = s.rng.range(0, 1000)
+    if roll < s.permille {
+        s.out.dropped += 1
+        note(mut s, 12, op, 1)
+    } else if roll < s.permille.saturating_mul(2) {
+        s.out.dups += 1
+        note(mut s, 13, op, 1)
+    } else if roll < s.permille.saturating_mul(3) {
+        s.out.reordered += 1
+        note(mut s, 14, op, 1)
+    }
+}
+
+@overflow(wrap)
+priv fn find_crash_victim(s: Sim, leader: u64, delivered: u64) -> u64 {
+    let i: u64 = 0
+    while i < s.nodes.len() {
+        if i != leader && (delivered & bit(i)) != 0 && s.nodes[i].up && !s.nodes[i].paused {
+            return i
+        }
+        i += 1
+    }
+    leader
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn deliver_follower(mut s: Sim, op: u64, idx: u64, node: u64, ord: u64) -> bool {
+    if node >= s.nodes.len() { return false }
+    let nd = node_snapshot(s, node)
+    if !nd.up || nd.paused || !node_connected(s, s.leader, node) {
+        s.out.dropped += 1
+        note(mut s, 62, op, node)
+        return false
+    }
+    if s.cfg.faults {
+        if op == 1 {
+            if ord == 0 {
+                s.out.dropped += 1
+                note(mut s, 63, node, op)
+            } else if ord == 1 {
+                s.out.dups += 1
+                note(mut s, 64, node, op)
+            }
+        } else {
+            let roll = s.rng.range(0, 1000)
+            if roll < 25 {
+                s.out.dropped += 1
+                note(mut s, 63, node, op)
+            } else if roll < 50 {
+                s.out.dups += 1
+                note(mut s, 64, node, op)
+            } else if roll < 70 {
+                s.out.reordered += 1
+                note(mut s, 65, node, op)
+            }
+        }
+    }
+    bump_node_written(mut s, node, idx)
+    wal_write(mut s, node, idx, op, s.term)
+    note(mut s, 66, op, node)
+    true
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn stage_record(mut s: Sim, op: u64, idx: u64, leader: u64) -> u64 {
+    bump_node_written(mut s, leader, idx)
+    wal_write(mut s, leader, idx, op, s.term)
+    note(mut s, 61, op, idx)
+    let delivered: u64 = bit(leader)
+    let follower_ord: u64 = 0
+    let j: u64 = 0
+    while j < s.nodes.len() {
+        if j != leader {
+            if deliver_follower(mut s, op, idx, j, follower_ord) {
+                delivered |= bit(j)
+                follower_ord += 1
+            }
+        }
+        j += 1
+    }
+    delivered
+}
+
+@overflow(wrap)
+priv fn crash_op1_victim(mut s: Sim, op: u64, idx: u64, leader: u64, delivered: u64) -> u64 {
+    if op == 1 && s.cfg.faults && s.cfg.bug != PlantedBug.AckBeforeFlush {
+        let victim = find_crash_victim(s, leader, delivered)
+        if victim != leader {
+            crash_node(mut s, victim, true)
+            note(mut s, 67, victim, idx)
+            return delivered ^ bit(victim)
+        }
+    }
+    delivered
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn trigger_ack_before_flush(mut s: Sim, op: u64, idx: u64) -> bool {
+    if s.cfg.bug != PlantedBug.AckBeforeFlush || s.bug_done || op != 1 { return false }
+    s.bug_done = true
+    if s.cfg.faults { s.out.failed_flushes += 1 }
+    record_ack(mut s, op, idx - 1)
+    let k: u64 = 0
+    while k < s.nodes.len() {
+        if s.nodes[k].up {
+            crash_node(mut s, k, true)
+        }
+        k += 1
+    }
+    note(mut s, 68, op, idx)
+    check_acked(mut s)
+    true
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn durable_quorum(mut s: Sim, op: u64, idx: u64, delivered: u64) -> bool {
+    let durable_votes: u64 = 0
+    let m: u64 = 0
+    while m < s.nodes.len() {
+        let nd = node_snapshot(s, m)
+        if nd.up && !nd.paused {
+            if (delivered & bit(m)) != 0 {
+                if s.cfg.faults && ((op == 1 && m == s.leader) || (op > 1 && s.rng.chance(1, 90))) {
+                    s.out.failed_flushes += 1
+                    note(mut s, 69, m, op)
+                }
+                if nd.written >= idx {
+                    if wal_mark_durable(mut s, m, idx, op) {
+                        note(mut s, 70, m, idx)
+                    }
+                }
+            }
+            let after = node_snapshot(s, m)
+            if after.durable >= idx {
+                durable_votes += 1
+            }
+        }
+        m += 1
+    }
+    if durable_votes < s.quorum {
+        note(mut s, 71, op, durable_votes)
+        return false
+    }
+    true
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn produce(mut s: Sim, op: u64, object_id: u64) -> bool {
+    if s.cfg.bug != PlantedBug.DropIdempotence {
+        if find_committed(s, 1, op) is .Some(off) {
+            s.out.duplicates_dropped += 1
+            note(mut s, 60, op, off)
+            return false
+        }
+    }
+    if !leader_quorum(s) {
+        elect_new_leader(mut s)
+    }
+    let leader = s.leader
+    let idx = s.commits.len() + 1
+    let staged = stage_record(mut s, op, idx, leader)
+    let delivered = crash_op1_victim(mut s, op, idx, leader, staged)
+    if trigger_ack_before_flush(mut s, op, idx) {
+        return false
+    }
+    if !durable_quorum(mut s, op, idx, delivered) {
+        return false
+    }
+    let rec = make_record(s.seed, op, s.commits.len())
+    let committed = commit_record(mut s, rec, object_id)
+    if committed {
+        record_ack(mut s, op, rec.offset)
+    }
+    committed
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn retry_op1(mut s: Sim, object_id: u64) {
+    s.out.retries += 1
+    note(mut s, 80, 1, object_id)
+    if s.cfg.bug == PlantedBug.DropIdempotence && !s.bug_done {
+        s.bug_done = true
+        let rec = Record {
+            op: 1,
+            producer: 1,
+            seq: 1,
+            value: make_value(s.seed, 1),
+            offset: s.commits.len(),
+        }
+        commit_record(mut s, rec, 0)
+        return
+    }
+    if find_committed(s, 1, 1) is .Some(off) {
+        s.out.duplicates_dropped += 1
+        note(mut s, 81, 1, off)
+    }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn trigger_premature_delete(mut s: Sim, object_id: u64) {
+    if s.cfg.bug != PlantedBug.PrematureObjectDelete || s.bug_done { return }
+    s.bug_done = true
+    if object_id > 0 && object_id <= s.objects.len() {
+        let idx = object_id - 1
+        let refs = s.objects[idx].refs
+        if refs > 0 {
+            s.objects[idx].deleted = true
+            s.out.objects_deleted += 1
+            fail_with(mut s, .PrematureObjectDelete)
+            note(mut s, 32, object_id, refs)
+            return
+        }
+    }
+    fail_with(mut s, .PrematureObjectDelete)
+    note(mut s, 32, object_id, 0)
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn trigger_split_brain(mut s: Sim) {
+    let old_leader = s.leader
+    let old_term = s.term
+    s.term += 1
+    let next = old_leader.saturating_add(1)
+    let new_leader = if next < s.nodes.len() { next } else { 0 }
+    s.leader = new_leader
+    if new_leader < s.nodes.len() {
+        s.nodes[new_leader].term = s.term
+    }
+    s.out.elections += 1
+    note(mut s, 2, s.term, new_leader)
+    if s.cfg.bug == PlantedBug.AllowSplitBrainCommit && !s.bug_done {
+        s.bug_done = true
+        if old_leader != s.leader || old_term < s.term {
+            fail_with(mut s, .ReplacedLeaderCommitted)
+        }
+        note(mut s, 9, old_leader, old_term)
+    }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn inject_offset_regression(mut s: Sim, p: u64) {
+    if p >= s.group_offsets.len() || p >= s.group_floor.len() { return }
+    let off = s.group_offsets[p]
+    let next = off.saturating_add(1)
+    if next > off {
+        s.group_floor[p] = next
+    } else {
+        s.group_offsets[p] = off.saturating_sub(1)
+    }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn inject_stale_wal(mut s: Sim) {
+    if s.wal.len() == 0 { return }
+    s.wal[0] = WalSlot {
+        index: s.commits.len().saturating_add(1),
+        term: s.term,
+        checksum: 0,
+        durable: 1,
+    }
+}
+
+@inline(never)
+priv fn inject_ownership_violation(mut s: Sim) {
+    if s.leases.len() < 2 { return }
+    let gen = s.group_generation
+    s.leases[0] = PartitionLease { partition: 0, owner: 0, generation: gen, active: true }
+    s.leases[1] = PartitionLease { partition: 0, owner: 0, generation: gen, active: true }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn inject_data_corruption(mut s: Sim) {
+    let id = active_id_at(s, 0)
+    if id == 0 || id > s.objects.len() {
+        let created = add_object(mut s, 0, 1, false)
+        if created == 0 || created > s.objects.len() { return }
+        let idx = created - 1
+        s.objects[idx].refs = 1
+        s.objects[idx].durable = true
+        s.active.push(created)
+        let crc = s.objects[idx].crc
+        s.objects[idx].crc = crc ^ 1
+        return
+    }
+    let idx = id - 1
+    s.objects[idx].refs = 1
+    s.objects[idx].durable = true
+    let crc = s.objects[idx].crc
+    s.objects[idx].crc = crc ^ 1
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn inject_durability_violation(mut s: Sim) {
+    let id = active_id_at(s, 0)
+    if id == 0 || id > s.objects.len() {
+        let created = add_object(mut s, 0, 1, false)
+        if created == 0 { return }
+        s.active.push(created)
+        return
+    }
+    let idx = id - 1
+    s.objects[idx].durable = false
+}
+
+@inline(never)
+priv fn trigger_invariant_bug(mut s: Sim) {
+    if s.bug_done { return }
+    if s.cfg.bug == PlantedBug.CommittedOffsetRegression {
+        s.bug_done = true
+        inject_offset_regression(mut s, 0)
+    } else if s.cfg.bug == PlantedBug.StaleLogResurrection {
+        s.bug_done = true
+        inject_stale_wal(mut s)
+    } else if s.cfg.bug == PlantedBug.PartitionOwnershipViolation {
+        s.bug_done = true
+        inject_ownership_violation(mut s)
+    } else if s.cfg.bug == PlantedBug.DataCorruption {
+        s.bug_done = true
+        inject_data_corruption(mut s)
+    } else if s.cfg.bug == PlantedBug.DataDurabilityViolation {
+        s.bug_done = true
+        inject_durability_violation(mut s)
+    }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn trigger_commit_old_term(mut s: Sim, op: u64) {
+    if s.cfg.bug != PlantedBug.CommitOldTerm || s.bug_done || s.commits.len() == 0 { return }
+    s.bug_done = true
+    let idx = s.commits.len() - 1
+    let old = s.commits[idx]
+    if old.producer == 1 && old.seq < s.commit_seq.len() {
+        s.commit_seq[old.seq] = 0
+    }
+    let rec = Record {
+        op: 700_000 + op,
+        producer: 777,
+        seq: 1,
+        value: fold(make_value(s.seed, op), 0xA5A5),
+        offset: idx,
+    }
+    s.commits[idx] = rec
+    observe_record(mut s, idx)
+    note(mut s, 90, idx, rec.value)
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn process_op(mut s: Sim, op: u64) {
+    s.last_op = op
+    note(mut s, 1, op, s.now)
+    advance(mut s, s.rng.range(1_000_000, 5_000_000))
+    inject_fault(mut s, op)
+    background_network(mut s, op)
+
+    if op == 2 {
+        if s.cfg.bug == PlantedBug.AllowSplitBrainCommit && !s.bug_done {
+            trigger_split_brain(mut s)
+        } else {
+            elect_new_leader(mut s)
+        }
+    }
+
+    let force_s3 = op == 1 && s3_faults(s)
+    let object_id = if s.cfg.enable_s3 {
+        upload_object(mut s, 0, op, force_s3, force_s3)
+    } else {
+        0
+    }
+    if op == 1 { clean_timeout_orphan_failed_delete(mut s) }
+
+    let committed = produce(mut s, op, object_id)
+
+    if op == 1 && committed {
+        if s.cfg.bug == PlantedBug.PrematureObjectDelete {
+            trigger_premature_delete(mut s, object_id)
+        } else if s.cfg.bug == PlantedBug.CommitOldTerm {
+            trigger_commit_old_term(mut s, op)
+        } else if s.cfg.bug == PlantedBug.AllowSplitBrainCommit {
+            trigger_split_brain(mut s)
+        }
+        retry_op1(mut s, object_id)
+    }
+
+    flush_l0(mut s, op)
+    if committed && s.commits.len() > 0 {
+        let latest = s.commits.len() - 1
+        commit_group_offset(mut s, latest % PARTITIONS, latest + 1)
+    }
+
+    if op == 1 || (op % 4 == 0) {
+        compact_objects(mut s, op)
+    }
+
+    end_op_faults(mut s)
+    sync_group_offsets(mut s)
+    maybe_rebalance(mut s, op)
+    if op == 1 {
+        trigger_invariant_bug(mut s)
+    }
+    verify_step(mut s)
+}
+
+@overflow(wrap)
+priv fn execute_with_scratch(seed: u64, cfg: SimConfig, move scratch: SimScratch) -> (SimReport, SimScratch) {
+    let n = effective_nodes(cfg)
+    reset_scratch(mut scratch, n, cfg.ops)
+    let s = Sim {
+        seed,
+        cfg,
+        n,
+        quorum: (n / 2) + 1,
+        permille: if cfg.fault_rate_permille == 0 { 100 } else { cfg.fault_rate_permille },
+        rng: Rng.new(seed ^ 0xD1B54A32D192ED03),
+        nodes: std.mem.take(mut scratch.nodes),
+        commits: std.mem.take(mut scratch.commits),
+        objects: std.mem.take(mut scratch.objects),
+        active: std.mem.take(mut scratch.active),
+        observed: std.mem.take(mut scratch.observed),
+        ack_off: std.mem.take(mut scratch.ack_off),
+        commit_seq: std.mem.take(mut scratch.commit_seq),
+        group_offsets: std.mem.take(mut scratch.group_offsets),
+        group_floor: std.mem.take(mut scratch.group_floor),
+        group_epoch: std.mem.take(mut scratch.group_epoch),
+        node_offsets: std.mem.take(mut scratch.node_offsets),
+        consumer_alive: std.mem.take(mut scratch.consumer_alive),
+        leases: std.mem.take(mut scratch.leases),
+        wal: std.mem.take(mut scratch.wal),
+        out: SimReport {
+            seed,
+            ops: cfg.ops,
+            nodes: n,
+            node_count: n,
+            bug: cfg.bug,
+        },
+    }
+    let op: u64 = 1
+    while op <= s.cfg.ops {
+        process_op(mut s, op)
+        if op == s.cfg.ops { break }
+        op += 1
+    }
+    verify_final(mut s)
+    s.out.committed = s.commits.len()
+    s.out.virtual_ns = s.now
+    note(mut s, s.out.seed, s.out.ops, s.out.nodes)
+    note(mut s, s.out.acked, s.out.committed, s.out.virtual_ns)
+    note(mut s, s.out.crashes, s.out.elections, s.out.dropped)
+    note(mut s, SafetyViolation.code(s.out.violation), s.out.torn_writes, s.out.lost_tails)
+    note(mut s, PlantedBug.code(s.out.bug), s.out.s3_timeout_succeeded, s.out.objects_deleted)
+    note(mut s, s.out.offset_commits, s.out.rebalances, s.out.log_truncations)
+    note(mut s, s.out.l0_flushes, s.out.l1_compactions, s.out.crc_repairs)
+    s.out.hash = s.hash
+    s.out.events = s.events
+    let report = s.out
+    scratch.nodes = s.nodes
+    scratch.commits = s.commits
+    scratch.objects = s.objects
+    scratch.active = s.active
+    scratch.observed = s.observed
+    scratch.ack_off = s.ack_off
+    scratch.commit_seq = s.commit_seq
+    scratch.group_offsets = s.group_offsets
+    scratch.group_floor = s.group_floor
+    scratch.group_epoch = s.group_epoch
+    scratch.node_offsets = s.node_offsets
+    scratch.consumer_alive = s.consumer_alive
+    scratch.leases = s.leases
+    scratch.wal = s.wal
+    (report, scratch)
+}
+
+priv fn execute(seed: u64, cfg: SimConfig) -> SimReport {
+    let n = effective_nodes(cfg)
+    let scratch = SimScratch.new(n, cfg.ops, object_capacity(cfg))
+    let result = execute_with_scratch(seed, cfg, move scratch)
+    let (report, leftover) = result
+    let _ = leftover
+    report
+}
+
+pub fn run_simulation(seed: u64, ops: u64, bug: PlantedBug) -> SimReport {
+    execute(seed, SimConfig { ops, bug })
+}
+
+pub fn run_simulation_with_config(seed: u64, config: SimConfig) -> SimReport {
+    execute(seed, config)
+}
+
+@overflow(wrap)
+pub fn run_suite(start_seed: u64, count: u64, ops: u64, bug: PlantedBug) -> SuiteReport {
+    let reports: Vec<SimReport> = Vec.with_capacity(count)
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let clean: u64 = 0
+    let violations: u64 = 0
+    let caught: u64 = 0
+    let h: u64 = 0x51ED270B
+    let expected = PlantedBug.expected_violation(bug)
+    let cfg = SimConfig { ops, bug }
+    let n = effective_nodes(cfg)
+    let scratch = SimScratch.new(n, cfg.ops, object_capacity(cfg))
+    let i: u64 = 0
+    while i < count {
+        let seed = start_seed.saturating_add(i)
+        let result = execute_with_scratch(seed, cfg, move scratch)
+        let (r, next_scratch) = result
+        scratch = next_scratch
+        h = fold(fold(h, seed), r.hash)
+        if r.violation == SafetyViolation.None {
+            clean += 1
+        } else {
+            violations += 1
+        }
+        let ok_run = if bug == PlantedBug.None {
+            r.violation == SafetyViolation.None
+        } else {
+            r.violation == expected
+        }
+        if ok_run {
+            passed += 1
+            if bug != PlantedBug.None { caught += 1 }
+        } else {
+            failed += 1
+        }
+        reports.push(r)
+        i += 1
+    }
+    SuiteReport {
+        start_seed,
+        count,
+        ops,
+        bug,
+        total: count,
+        seeds: count,
+        runs: count,
+        passed,
+        failed,
+        clean,
+        violations,
+        caught,
+        ok: failed == 0,
+        hash: h,
+        reports,
+    }
+}

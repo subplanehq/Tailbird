@@ -1,0 +1,329 @@
+namespace tailbird_features
+
+pub fn console_html() -> str {
+    r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>tailbird Console</title>
+<style>
+:root{--bg:#090d15;--panel:#101724;--panel-2:#151f30;--line:#233149;--text:#e7eefb;--muted:#8d9db7;--accent:#6b9bff;--accent-2:#35d6a8;--warn:#ffc86b;--danger:#ff7185;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--sans:Inter,ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%;background:radial-gradient(1100px 560px at 8% -12%,#1b2c4e 0,transparent 55%),var(--bg);color:var(--text);font-family:var(--sans);line-height:1.5}
+body{font-size:14px}
+.shell{display:grid;grid-template-columns:236px minmax(0,1fr);min-height:100vh}
+.sidebar{border-right:1px solid var(--line);background:rgba(12,18,29,.78);backdrop-filter:blur(12px);padding:22px 16px;display:flex;flex-direction:column;gap:24px;position:sticky;top:0;height:100vh}
+.brand{display:flex;align-items:center;gap:10px;font-weight:650;letter-spacing:.01em}
+.logo{display:inline-grid;place-items:center;width:34px;height:34px;border-radius:9px;background:linear-gradient(135deg,var(--accent),var(--accent-2));color:#061018;font-family:var(--mono);font-size:15px;font-weight:800}
+.brand small{display:block;color:var(--muted);font-weight:400;font-size:11px;letter-spacing:.08em;text-transform:uppercase}
+nav{display:flex;flex-direction:column;gap:4px}
+nav a{color:var(--muted);text-decoration:none;padding:8px 10px;border-radius:8px;font-size:13px;transition:background .15s,color .15s}
+nav a:hover{background:var(--panel-2);color:var(--text)}
+.side-foot{margin-top:auto;border-top:1px solid var(--line);padding-top:16px;color:var(--muted);font-size:12px;display:flex;flex-direction:column;gap:8px}
+.status{display:flex;align-items:center;gap:8px}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--warn);box-shadow:0 0 0 3px rgba(255,200,107,.14)}
+.dot.ok{background:var(--accent-2);box-shadow:0 0 0 3px rgba(53,214,168,.14)}
+.dot.bad{background:var(--danger);box-shadow:0 0 0 3px rgba(255,113,133,.14)}
+main{padding:26px 30px 42px;min-width:0}
+header{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:22px}
+header h1{margin:0;font-size:24px;letter-spacing:-.02em}
+header p{margin:4px 0 0;color:var(--muted);font-size:13px}
+.actions{display:flex;align-items:center;gap:10px}
+button{font:inherit;color:var(--text);background:var(--panel-2);border:1px solid var(--line);border-radius:8px;padding:8px 13px;cursor:pointer;transition:border-color .15s,background .15s}
+button:hover{border-color:#3a5076;background:#1a263b}
+button.primary{background:linear-gradient(135deg,var(--accent),#4f7ae8);border-color:transparent;color:#071120;font-weight:650}
+.badge{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:999px;padding:3px 9px;font-size:11px;color:var(--muted);font-family:var(--mono)}
+.badge.good{color:var(--accent-2);border-color:rgba(53,214,168,.32);background:rgba(53,214,168,.07)}
+.cards{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;margin-bottom:18px}
+.card{background:linear-gradient(180deg,rgba(21,31,48,.92),rgba(16,23,36,.92));border:1px solid var(--line);border-radius:12px;padding:14px 15px;min-width:0}
+.card .label{color:var(--muted);font-size:11px;letter-spacing:.07em;text-transform:uppercase}
+.card .value{font-family:var(--mono);font-size:23px;margin-top:5px;letter-spacing:-.03em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.card .hint{color:var(--muted);font-size:11px;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden;min-width:0}
+.panel-head{display:flex;align-items:center;justify-content:space-between;padding:13px 16px;border-bottom:1px solid var(--line)}
+.panel-head h2{margin:0;font-size:14px;font-weight:620}
+.panel-body{padding:12px 16px;max-height:320px;overflow:auto}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th{text-align:left;color:var(--muted);font-weight:500;font-size:11px;letter-spacing:.06em;text-transform:uppercase;padding:6px 8px;border-bottom:1px solid var(--line)}
+td{padding:8px;border-bottom:1px solid rgba(35,49,73,.55);vertical-align:top}
+tr:last-child td{border-bottom:0}
+.mono{font-family:var(--mono)}
+.muted{color:var(--muted)}
+.empty{color:var(--muted);text-align:center;padding:22px 8px;font-size:12.5px}
+.pill{display:inline-block;padding:2px 7px;border-radius:999px;background:var(--panel-2);border:1px solid var(--line);font-family:var(--mono);font-size:11px}
+pre{margin:0;font-family:var(--mono);font-size:11.5px;line-height:1.55;color:#b9c8e0;white-space:pre-wrap;word-break:break-word}
+.topics-list{display:flex;flex-direction:column;gap:8px}
+.msg{border:1px solid var(--line);border-radius:9px;padding:9px 10px;background:rgba(21,31,48,.55)}
+.msg .meta{display:flex;justify-content:space-between;gap:8px;color:var(--muted);font-family:var(--mono);font-size:11px;margin-bottom:4px}
+.msg .val{font-family:var(--mono);font-size:12px;word-break:break-word}
+@media(max-width:1050px){.cards{grid-template-columns:repeat(3,minmax(0,1fr))}.grid{grid-template-columns:1fr}}
+@media(max-width:760px){.shell{grid-template-columns:1fr}.sidebar{position:relative;height:auto;border-right:0;border-bottom:1px solid var(--line);flex-direction:row;align-items:center;flex-wrap:wrap}.side-foot{margin:0;border:0;padding:0}nav{flex-direction:row;flex-wrap:wrap}main{padding:18px 16px 32px}.cards{grid-template-columns:repeat(2,minmax(0,1fr))}}
+</style>
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand"><span class="logo">tailbird</span><span>stream console<small>Kafka-compatible runtime</small></span></div>
+    <nav>
+      <a href="/">Overview</a>
+      <a href="/api/v1/cluster">Cluster API</a>
+      <a href="/api/v1/topics">Topics API</a>
+      <a href="/api/v1/groups">Groups API</a>
+      <a href="/subjects">Schema Registry</a>
+      <a href="/metrics">Prometheus Metrics</a>
+    </nav>
+    <div class="side-foot">
+      <div class="status"><span id="status-dot" class="dot"></span><span id="status-text">connecting</span></div>
+      <div class="mono">$<span id="version-text">0.1.0</span></div>
+    </div>
+  </aside>
+  <main>
+    <header>
+      <div>
+        <h1>Cluster Overview</h1>
+        <p>Live state for topics, messages, consumer groups, schemas, transforms and replication.</p>
+      </div>
+      <div class="actions">
+        <span id="ready-badge" class="badge">checking readiness</span>
+        <button class="primary" onclick="refreshAll()">Refresh</button>
+      </div>
+    </header>
+
+    <section class="cards">
+      <div class="card"><div class="label">Cluster</div><div class="value" id="c-cluster">-</div><div class="hint" id="c-cluster-hint">status</div></div>
+      <div class="card"><div class="label">Topics</div><div class="value" id="c-topics">0</div><div class="hint" id="c-topics-hint">0 partitions</div></div>
+      <div class="card"><div class="label">Messages</div><div class="value" id="c-messages">0</div><div class="hint">recent records</div></div>
+      <div class="card"><div class="label">Schemas</div><div class="value" id="c-schemas">0</div><div class="hint" id="c-schemas-hint">subjects</div></div>
+      <div class="card"><div class="label">Connections</div><div class="value" id="c-conns">0</div><div class="hint">active clients</div></div>
+      <div class="card"><div class="label">Consumer Lag</div><div class="value" id="c-lag">0</div><div class="hint">messages</div></div>
+    </section>
+
+    <div class="grid">
+      <section class="panel">
+        <div class="panel-head"><h2>Topics</h2><span class="badge" id="topics-badge">0</span></div>
+        <div class="panel-body" id="topics-body"><div class="empty">Loading topics...</div></div>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><h2>Recent Messages</h2><span class="badge" id="messages-badge">0</span></div>
+        <div class="panel-body" id="messages-body"><div class="empty">No messages recorded.</div></div>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><h2>Consumer Groups</h2><span class="badge" id="groups-badge">0</span></div>
+        <div class="panel-body" id="groups-body"><div class="empty">No consumer groups.</div></div>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><h2>Schemas</h2><span class="badge" id="schemas-badge">0</span></div>
+        <div class="panel-body" id="schemas-body"><div class="empty">No schema subjects registered.</div></div>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><h2>Transforms &amp; Dead Letters</h2><span class="badge" id="transforms-badge">0</span></div>
+        <div class="panel-body" id="transforms-body"><div class="empty">No transform pipelines.</div></div>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><h2>Iceberg Tables</h2><span class="badge" id="tables-badge">0</span></div>
+        <div class="panel-body" id="tables-body"><div class="empty">No mapped tables.</div></div>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><h2>Region Links</h2><span class="badge" id="links-badge">0</span></div>
+        <div class="panel-body" id="links-body"><div class="empty">No replication links.</div></div>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><h2>Prometheus Metrics</h2><span class="badge">text/plain</span></div>
+        <div class="panel-body"><pre id="metrics-body"># loading metrics...</pre></div>
+      </section>
+    </div>
+  </main>
+</div>
+<script>
+function escHtml(value) {
+  return String(value === null || value === undefined ? '' : value)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+async function request(path, options) {
+  const res = await fetch(path, options || {});
+  const text = await res.text();
+  let data = text;
+  try { data = JSON.parse(text); } catch (e) { data = text; }
+  return { ok: res.ok, status: res.status, data: data };
+}
+function setText(id, value) {
+  const el = document.getElementById(id);
+  if (el) { el.textContent = String(value); }
+}
+function renderTable(id, badgeId, list, emptyMsg, headers, rowFn) {
+  setText(badgeId, list.length);
+  const body = document.getElementById(id);
+  if (!list.length) { body.innerHTML = '<div class="empty">' + escHtml(emptyMsg) + '</div>'; return; }
+  let html = '<table><thead><tr>' + headers.map(function (h) { return '<th>' + escHtml(h) + '</th>'; }).join('') + '</tr></thead><tbody>';
+  for (const item of list) { html += '<tr>' + rowFn(item && typeof item === 'object' ? item : {}) + '</tr>'; }
+  body.innerHTML = html + '</tbody></table>';
+}
+function renderTopics(topics) {
+  const list = Array.isArray(topics) ? topics : [];
+  setText('c-topics', list.length);
+  let parts = 0;
+  for (const t of list) { parts += Number(t.partitions || 0); }
+  setText('c-topics-hint', parts + ' partitions');
+  renderTable('topics-body', 'topics-badge', list, 'No topics yet. POST /api/v1/topics to create one.',
+    ['Name', 'Partitions', 'Replication', 'Cleanup', 'Kind'],
+    function (t) {
+      return '<td class="mono">' + escHtml(t.name) + '</td><td>' + escHtml(t.partitions) + '</td><td>' + escHtml(t.replication_factor) + '</td><td>' + escHtml(t.cleanup_policy) + '</td><td><span class="pill">' + escHtml(t.kind) + '</span></td>';
+    });
+}
+function renderMessages(messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  setText('c-messages', list.length);
+  setText('messages-badge', list.length);
+  const body = document.getElementById('messages-body');
+  if (!list.length) { body.innerHTML = '<div class="empty">No messages recorded.</div>'; return; }
+  let html = '';
+  const start = list.length > 30 ? list.length - 30 : 0;
+  for (let i = list.length - 1; i >= start; i -= 1) {
+    const m = list[i] && typeof list[i] === 'object' ? list[i] : {};
+    html += '<div class="msg"><div class="meta"><span>' + escHtml(m.topic) + ' / ' + escHtml(m.offset) + '</span><span>key=' + escHtml(m.key) + '</span></div><div class="val">' + escHtml(m.value) + '</div></div>';
+  }
+  body.innerHTML = html;
+}
+function renderGroups(groups) {
+  const list = Array.isArray(groups) ? groups : [];
+  renderTable('groups-body', 'groups-badge', list, 'No consumer groups.',
+    ['Group', 'State', 'Members', 'Lag'],
+    function (g) {
+      return '<td class="mono">' + escHtml(g.group_id) + '</td><td><span class="pill">' + escHtml(g.state) + '</span></td><td>' + escHtml(g.members) + '</td><td class="mono">' + escHtml(g.lag) + '</td>';
+    });
+}
+function renderSchemas(subjects, cluster) {
+  const list = Array.isArray(subjects) ? subjects : [];
+  setText('c-schemas', list.length);
+  setText('c-schemas-hint', (cluster && cluster.schema_count ? cluster.schema_count : list.length) + ' schemas');
+  setText('schemas-badge', list.length);
+  const body = document.getElementById('schemas-body');
+  if (!list.length) { body.innerHTML = '<div class="empty">No schema subjects registered.</div>'; return; }
+  let html = '<div class="topics-list">';
+  for (const s of list) { html += '<div class="msg"><div class="meta"><span>' + escHtml(s) + '</span><span class="mono">subject</span></div></div>'; }
+  body.innerHTML = html + '</div>';
+}
+function renderTransforms(payload) {
+  const data = payload && payload.pipelines ? payload.pipelines : payload;
+  const list = Array.isArray(data) ? data : [];
+  renderTable('transforms-body', 'transforms-badge', list, 'No transform pipelines.',
+    ['Pipeline', 'Route', 'Rules'],
+    function (p) {
+      const rules = Array.isArray(p.rules) ? p.rules.map(function (r) { return r && typeof r === 'object' ? (r.type || '') : r; }).join(', ') : '';
+      return '<td class="mono">' + escHtml(p.name) + '</td><td class="mono">' + escHtml(p.source_topic) + ' &rarr; ' + escHtml(p.target_topic) + '</td><td>' + escHtml(rules) + '</td>';
+    });
+}
+function renderTables(tables) {
+  const list = Array.isArray(tables) ? tables : [];
+  renderTable('tables-body', 'tables-badge', list, 'No mapped tables.',
+    ['Topic', 'Table', 'Seq', 'Records'],
+    function (t) {
+      return '<td class="mono">' + escHtml(t.topic) + '</td><td class="mono">' + escHtml(t.table) + '</td><td>' + escHtml(t.last_sequence_number) + '</td><td>' + escHtml(t.records_committed) + '</td>';
+    });
+}
+function renderLinks(links) {
+  const list = Array.isArray(links) ? links : [];
+  renderTable('links-body', 'links-badge', list, 'No replication links.',
+    ['Link', 'State', 'Last Offset', 'Lag', 'Writable'],
+    function (l) {
+      return '<td class="mono">' + escHtml(l.name) + '</td><td><span class="pill">' + escHtml(l.state) + '</span></td><td>' + escHtml(l.last_replicated_offset) + '</td><td>' + escHtml(l.lag) + '</td><td>' + escHtml(l.writable ? 'yes' : 'no') + '</td>';
+    });
+}
+async function refreshAll() {
+  try {
+    const [health, ready, cluster, topics, groups, messages, schemas, transforms, tables, links, metrics] = await Promise.all([
+      request('/health'),
+      request('/ready'),
+      request('/api/v1/cluster'),
+      request('/api/v1/topics'),
+      request('/api/v1/groups'),
+      request('/api/v1/messages'),
+      request('/subjects'),
+      request('/api/v1/transforms'),
+      request('/api/v1/tables'),
+      request('/api/v1/links'),
+      request('/metrics')
+    ]);
+
+    const dot = document.getElementById('status-dot');
+    const badge = document.getElementById('ready-badge');
+    if (health.ok && ready.ok) {
+      dot.className = 'dot ok';
+      setText('status-text', 'cluster healthy');
+      badge.className = 'badge good';
+      badge.textContent = 'ready';
+    } else if (health.ok) {
+      dot.className = 'dot';
+      setText('status-text', 'not ready');
+      badge.className = 'badge';
+      badge.textContent = 'not ready';
+    } else {
+      dot.className = 'dot bad';
+      setText('status-text', 'unreachable');
+      badge.className = 'badge';
+      badge.textContent = 'unavailable';
+    }
+    const c = cluster.ok && cluster.data && typeof cluster.data === 'object' ? cluster.data : {};
+    setText('c-cluster', c.cluster_id || '-');
+    setText('c-cluster-hint', (c.status || 'unknown') + ' / node ' + (c.node_id || '-'));
+    setText('version-text', c.version || '0.1.0');
+    renderTopics(topics.ok ? topics.data : []);
+    renderMessages(messages.ok ? messages.data : []);
+    renderGroups(groups.ok ? groups.data : []);
+    renderSchemas(schemas.ok ? schemas.data : [], c);
+    renderTransforms(transforms.ok ? transforms.data : []);
+    renderTables(tables.ok ? tables.data : []);
+    renderLinks(links.ok ? links.data : []);
+    document.getElementById('metrics-body').textContent = metrics.ok ? String(metrics.data) : 'metrics unavailable';
+    setText('c-conns', c.active_connections !== undefined ? c.active_connections : '0');
+    setText('c-lag', c.consumer_lag !== undefined ? c.consumer_lag : '0');
+  } catch (err) {
+    document.getElementById('status-dot').className = 'dot bad';
+    setText('status-text', 'connection error');
+    const badge = document.getElementById('ready-badge');
+    if (badge) { badge.className = 'badge'; badge.textContent = 'unavailable'; }
+    document.getElementById('metrics-body').textContent = String(err);
+  }
+}
+refreshAll();
+setInterval(refreshAll, 5000);
+</script>
+</body>
+</html>"#
+}
+
+test "console html escapes all dynamic fields and stays structurally valid" {
+    let html = console_html()
+    assert html.starts_with("<!DOCTYPE html>")
+    assert html.ends_with("</html>")
+    assert html.contains("<script>") && html.contains("</script>")
+    assert html.contains("function escHtml(value)")
+    assert !html.contains("function esc(")
+    assert html.contains("escHtml(emptyMsg)")
+    assert html.contains("escHtml(h)")
+    assert html.contains("escHtml(t.name)")
+    assert html.contains("escHtml(t.kind)")
+    assert html.contains("escHtml(m.topic)")
+    assert html.contains("escHtml(m.key)")
+    assert html.contains("escHtml(m.value)")
+    assert html.contains("escHtml(g.group_id)")
+    assert html.contains("escHtml(g.state)")
+    assert html.contains("escHtml(s)")
+    assert html.contains("escHtml(p.name)")
+    assert html.contains("escHtml(p.source_topic)")
+    assert html.contains("escHtml(rules)")
+    assert html.contains("escHtml(t.table)")
+    assert html.contains("escHtml(l.name)")
+    assert html.contains("escHtml(l.state)")
+    assert !html.contains("+ emptyMsg +")
+    assert !html.contains("+ h +")
+    assert !html.contains("+ t.name +")
+    assert !html.contains("+ g.group_id +")
+    assert !html.contains("+ m.value +")
+    assert !html.contains("+ p.name +")
+    assert !html.contains("+ l.name +")
+    assert html.contains(".textContent =")
+}

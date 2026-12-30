@@ -1,0 +1,638 @@
+namespace tailbird_proto
+
+priv fn two_strs(a: str, b: str) -> Vec<str> {
+    let v: Vec<str> = []
+    v.push(a.clone())
+    v.push(b.clone())
+    v
+}
+
+test "create topics v0 v5 v7 roundtrip" {
+    let configs: Vec<CreateTopicsConfig> = []
+    configs.push(CreateTopicsConfig { name: "retention.ms", value: .Some("86400000") })
+    configs.push(CreateTopicsConfig { name: "cleanup.policy", value: .None })
+    let topics: Vec<CreateTopicsTopic> = []
+    topics.push(CreateTopicsTopic {
+        name: "orders"
+        num_partitions: 3
+        replication_factor: 1
+        assignments: []
+        configs: configs.clone()
+    })
+    let req0 = CreateTopicsRequest { topics: topics.clone(), timeout_ms: 60000, validate_only: false }
+    assert req_ok(API_CREATE_TOPICS, 0, .CreateTopics(req0))?
+
+    let results0: Vec<CreateTopicsTopicResult> = []
+    results0.push(CreateTopicsTopicResult {
+        name: "orders"
+        topic_id: Uuid.zero()
+        error_code: 0
+        error_message: .None
+        num_partitions: -1
+        replication_factor: -1
+        configs: .None
+    })
+    let resp0 = CreateTopicsResponse { throttle_time_ms: 0, topics: results0.clone() }
+    assert resp_ok(API_CREATE_TOPICS, 0, .CreateTopics(resp0))?
+
+    let assigns: Vec<CreateTopicsAssignment> = []
+    assigns.push(CreateTopicsAssignment { partition_index: 0, broker_ids: i32s2(1, 2) })
+    let topics5: Vec<CreateTopicsTopic> = []
+    topics5.push(CreateTopicsTopic {
+        name: "orders"
+        num_partitions: 3
+        replication_factor: 1
+        assignments: assigns.clone()
+        configs: configs.clone()
+    })
+    let req5 = CreateTopicsRequest { topics: topics5, timeout_ms: 30000, validate_only: true }
+    assert req_ok(API_CREATE_TOPICS, 5, .CreateTopics(req5.clone()))?
+    assert req_ok(API_CREATE_TOPICS, 7, .CreateTopics(req5))?
+
+    let cfgs: Vec<CreateTopicsConfigResult> = []
+    cfgs.push(CreateTopicsConfigResult {
+        name: "retention.ms"
+        value: .Some("86400000")
+        read_only: false
+        config_source: 5
+        is_sensitive: false
+    })
+    let results5: Vec<CreateTopicsTopicResult> = []
+    results5.push(CreateTopicsTopicResult {
+        name: "orders"
+        topic_id: Uuid.zero()
+        error_code: 0
+        error_message: .Some("ok")
+        num_partitions: 3
+        replication_factor: 1
+        configs: .Some(cfgs)
+    })
+    let resp5 = CreateTopicsResponse { throttle_time_ms: 22, topics: results5 }
+    assert resp_ok(API_CREATE_TOPICS, 5, .CreateTopics(resp5))?
+
+    let results7: Vec<CreateTopicsTopicResult> = []
+    results7.push(CreateTopicsTopicResult {
+        name: "orders"
+        topic_id: sample_uuid()
+        error_code: 36
+        error_message: .Some("exists")
+        num_partitions: 1
+        replication_factor: 1
+        configs: .None
+    })
+    let resp7 = CreateTopicsResponse { throttle_time_ms: 23, topics: results7 }
+    assert resp_ok(API_CREATE_TOPICS, 7, .CreateTopics(resp7))?
+}
+
+test "delete topics v0 v4 v6 roundtrip" {
+    let names = two_strs("orders", "events")
+    let req0 = DeleteTopicsRequest { topic_names: names, timeout_ms: 5000 }
+    assert req_ok(API_DELETE_TOPICS, 0, .DeleteTopics(req0.clone()))?
+    assert req_ok(API_DELETE_TOPICS, 4, .DeleteTopics(req0.clone()))?
+
+    let resp0: DeleteTopicsResponse = DeleteTopicsResponse {
+        throttle_time_ms: 0
+        responses: []
+    }
+    assert resp_ok(API_DELETE_TOPICS, 0, .DeleteTopics(resp0))?
+
+    let r0: Vec<DeleteTopicsTopicResult> = []
+    r0.push(DeleteTopicsTopicResult { name: .Some("orders"), topic_id: Uuid.zero(), error_code: 0, error_message: .None })
+    let resp4 = DeleteTopicsResponse { throttle_time_ms: 10, responses: r0.clone() }
+    assert resp_ok(API_DELETE_TOPICS, 4, .DeleteTopics(resp4))?
+
+    let states: Vec<DeleteTopicState> = []
+    states.push(DeleteTopicState { name: .Some("orders"), topic_id: Uuid.zero() })
+    states.push(DeleteTopicState { name: .None, topic_id: sample_uuid() })
+    let req6 = DeleteTopicsRequest { topics: states, timeout_ms: 6000 }
+    assert req_ok(API_DELETE_TOPICS, 6, .DeleteTopics(req6))?
+
+    let r6: Vec<DeleteTopicsTopicResult> = []
+    r6.push(DeleteTopicsTopicResult { name: .Some("orders"), topic_id: sample_uuid(), error_code: 0, error_message: .Some("deleted") })
+    r6.push(DeleteTopicsTopicResult { name: .None, topic_id: uuid2(), error_code: 3, error_message: .None })
+    let resp6 = DeleteTopicsResponse { throttle_time_ms: 11, responses: r6 }
+    assert resp_ok(API_DELETE_TOPICS, 6, .DeleteTopics(resp6))?
+}
+
+test "delete records v0 and v2 roundtrip" {
+    let parts: Vec<DeleteRecordsPartition> = []
+    parts.push(DeleteRecordsPartition { partition_index: 0, offset: 10 })
+    parts.push(DeleteRecordsPartition { partition_index: 1, offset: 20 })
+    let topics: Vec<DeleteRecordsTopic> = []
+    topics.push(DeleteRecordsTopic { name: "orders", partitions: parts })
+    let req = DeleteRecordsRequest { topics, timeout_ms: 3000 }
+    assert req_ok(API_DELETE_RECORDS, 0, .DeleteRecords(req.clone()))?
+    assert req_ok(API_DELETE_RECORDS, 2, .DeleteRecords(req))?
+
+    let rparts: Vec<DeleteRecordsPartitionResult> = []
+    rparts.push(DeleteRecordsPartitionResult { partition_index: 0, low_watermark: 10, error_code: 0 })
+    let rtopics: Vec<DeleteRecordsTopicResult> = []
+    rtopics.push(DeleteRecordsTopicResult { name: "orders", partitions: rparts })
+    let resp = DeleteRecordsResponse { throttle_time_ms: 9, topics: rtopics }
+    assert resp_ok(API_DELETE_RECORDS, 0, .DeleteRecords(resp.clone()))?
+    assert resp_ok(API_DELETE_RECORDS, 2, .DeleteRecords(resp))?
+}
+
+test "init producer id v0 v2 v5 roundtrip" {
+    let req0 = InitProducerIdRequest { transactional_id: .Some("txn-1"), transaction_timeout_ms: 60000 }
+    assert req_ok(API_INIT_PRODUCER_ID, 0, .InitProducerId(req0.clone()))?
+    assert req_ok(API_INIT_PRODUCER_ID, 2, .InitProducerId(req0.clone()))?
+
+    let resp0 = InitProducerIdResponse { throttle_time_ms: 0, error_code: 0, producer_id: 1001, producer_epoch: 0 }
+    assert resp_ok(API_INIT_PRODUCER_ID, 0, .InitProducerId(resp0))?
+
+    let resp2 = InitProducerIdResponse { throttle_time_ms: 15, error_code: 0, producer_id: 1002, producer_epoch: 1 }
+    assert resp_ok(API_INIT_PRODUCER_ID, 2, .InitProducerId(resp2))?
+
+    let req5 = InitProducerIdRequest { transactional_id: .None, transaction_timeout_ms: 5000, producer_id: 55, producer_epoch: 2 }
+    assert req_ok(API_INIT_PRODUCER_ID, 5, .InitProducerId(req5))?
+
+    let resp5 = InitProducerIdResponse { throttle_time_ms: 16, error_code: 47, producer_id: 1003, producer_epoch: 3 }
+    assert resp_ok(API_INIT_PRODUCER_ID, 5, .InitProducerId(resp5))?
+}
+
+test "add partitions to txn v0 v3 v4 v5 roundtrip" {
+    let parts: Vec<i32> = i32s2(0, 1)
+    let topics: Vec<AddPartitionsToTxnTopic> = []
+    topics.push(AddPartitionsToTxnTopic { name: "orders", partitions: parts })
+
+    let req_old = AddPartitionsToTxnRequest {
+        transactional_id: "txn-1"
+        producer_id: 42
+        producer_epoch: 1
+        topics: topics.clone()
+    }
+    assert req_ok(API_ADD_PARTITIONS_TO_TXN, 0, .AddPartitionsToTxn(req_old.clone()))?
+    assert req_ok(API_ADD_PARTITIONS_TO_TXN, 3, .AddPartitionsToTxn(req_old))?
+
+    let prs: Vec<AddPartitionsToTxnPartitionResult> = []
+    prs.push(AddPartitionsToTxnPartitionResult { partition_index: 0, error_code: 0 })
+    prs.push(AddPartitionsToTxnPartitionResult { partition_index: 1, error_code: 3 })
+    let trs: Vec<AddPartitionsToTxnTopicResult> = []
+    trs.push(AddPartitionsToTxnTopicResult { name: "orders", results: prs.clone() })
+    let resp_old = AddPartitionsToTxnResponse { throttle_time_ms: 5, results_by_topic: trs.clone() }
+    assert resp_ok(API_ADD_PARTITIONS_TO_TXN, 0, .AddPartitionsToTxn(resp_old.clone()))?
+    assert resp_ok(API_ADD_PARTITIONS_TO_TXN, 3, .AddPartitionsToTxn(resp_old))?
+
+    let txns: Vec<AddPartitionsToTxnTransaction> = []
+    txns.push(AddPartitionsToTxnTransaction { transactional_id: "txn-1", producer_id: 42, producer_epoch: 1, verify_only: true, topics: topics.clone() })
+    txns.push(AddPartitionsToTxnTransaction { transactional_id: "txn-2", producer_id: 43, producer_epoch: 0, topics: topics.clone() })
+    let req4 = AddPartitionsToTxnRequest { transactions: txns }
+    assert req_ok(API_ADD_PARTITIONS_TO_TXN, 4, .AddPartitionsToTxn(req4.clone()))?
+    assert req_ok(API_ADD_PARTITIONS_TO_TXN, 5, .AddPartitionsToTxn(req4))?
+
+    let rtx: Vec<AddPartitionsToTxnResult> = []
+    rtx.push(AddPartitionsToTxnResult { transactional_id: "txn-1", topic_results: trs })
+    let resp4 = AddPartitionsToTxnResponse { throttle_time_ms: 6, error_code: 0, results_by_transaction: rtx.clone() }
+    assert resp_ok(API_ADD_PARTITIONS_TO_TXN, 4, .AddPartitionsToTxn(resp4))?
+    let resp5 = AddPartitionsToTxnResponse { throttle_time_ms: 7, error_code: 42, results_by_transaction: rtx }
+    assert resp_ok(API_ADD_PARTITIONS_TO_TXN, 5, .AddPartitionsToTxn(resp5))?
+}
+
+test "add offsets to txn and end txn roundtrip" {
+    let aot = AddOffsetsToTxnRequest { transactional_id: "txn", producer_id: 42, producer_epoch: 1, group_id: "g1" }
+    assert req_ok(API_ADD_OFFSETS_TO_TXN, 0, .AddOffsetsToTxn(aot.clone()))?
+    assert req_ok(API_ADD_OFFSETS_TO_TXN, 3, .AddOffsetsToTxn(aot.clone()))?
+    assert req_ok(API_ADD_OFFSETS_TO_TXN, 4, .AddOffsetsToTxn(aot))?
+
+    let aotr0 = AddOffsetsToTxnResponse { throttle_time_ms: 1, error_code: 0 }
+    assert resp_ok(API_ADD_OFFSETS_TO_TXN, 0, .AddOffsetsToTxn(aotr0))?
+
+    let aotr = AddOffsetsToTxnResponse { throttle_time_ms: 2, error_code: 3 }
+    assert resp_ok(API_ADD_OFFSETS_TO_TXN, 3, .AddOffsetsToTxn(aotr))?
+    assert resp_ok(API_ADD_OFFSETS_TO_TXN, 4, .AddOffsetsToTxn(aotr))?
+
+    let et0 = EndTxnRequest { transactional_id: "txn", producer_id: 42, producer_epoch: 1, committed: true }
+    assert req_ok(API_END_TXN, 0, .EndTxn(et0.clone()))?
+    assert req_ok(API_END_TXN, 3, .EndTxn(et0.clone()))?
+    assert req_ok(API_END_TXN, 4, .EndTxn(EndTxnRequest { transactional_id: "txn", producer_id: 42, producer_epoch: 1, committed: false }))?
+
+    let etr0 = EndTxnResponse { throttle_time_ms: 1, error_code: 0 }
+    assert resp_ok(API_END_TXN, 0, .EndTxn(etr0))?
+
+    let etr = EndTxnResponse { throttle_time_ms: 2, error_code: 48 }
+    assert resp_ok(API_END_TXN, 3, .EndTxn(etr))?
+    assert resp_ok(API_END_TXN, 4, .EndTxn(etr))?
+}
+
+test "txn offset commit v0 v3 v4 roundtrip" {
+    let parts0: Vec<TxnOffsetCommitRequestPartition> = []
+    parts0.push(TxnOffsetCommitRequestPartition {
+        partition_index: 0
+        committed_offset: 10
+        committed_metadata: .Some("m0")
+    })
+    parts0.push(TxnOffsetCommitRequestPartition {
+        partition_index: 1
+        committed_offset: 20
+        committed_metadata: .None
+    })
+    let topics0: Vec<TxnOffsetCommitRequestTopic> = []
+    topics0.push(TxnOffsetCommitRequestTopic { name: "orders", partitions: parts0 })
+    let req0 = TxnOffsetCommitRequest {
+        transactional_id: "txn"
+        group_id: "g1"
+        producer_id: 42
+        producer_epoch: 1
+        topics: topics0
+    }
+    assert req_ok(API_TXN_OFFSET_COMMIT, 0, .TxnOffsetCommit(req0))?
+
+    let rparts: Vec<TxnOffsetCommitResponsePartition> = []
+    rparts.push(TxnOffsetCommitResponsePartition { partition_index: 0, error_code: 0 })
+    let rtopics: Vec<TxnOffsetCommitResponseTopic> = []
+    rtopics.push(TxnOffsetCommitResponseTopic { name: "orders", partitions: rparts })
+    let resp0 = TxnOffsetCommitResponse { throttle_time_ms: 4, topics: rtopics.clone() }
+    assert resp_ok(API_TXN_OFFSET_COMMIT, 0, .TxnOffsetCommit(resp0))?
+
+    let parts3: Vec<TxnOffsetCommitRequestPartition> = []
+    parts3.push(TxnOffsetCommitRequestPartition {
+        partition_index: 0
+        committed_offset: 30
+        committed_leader_epoch: 3
+        committed_metadata: .Some("m3")
+    })
+    let topics3: Vec<TxnOffsetCommitRequestTopic> = []
+    topics3.push(TxnOffsetCommitRequestTopic { name: "orders", partitions: parts3 })
+    let req3 = TxnOffsetCommitRequest {
+        transactional_id: "txn"
+        group_id: "g1"
+        producer_id: 42
+        producer_epoch: 2
+        generation_id: 7
+        member_id: "m1"
+        group_instance_id: .Some("inst")
+        topics: topics3
+    }
+    assert req_ok(API_TXN_OFFSET_COMMIT, 3, .TxnOffsetCommit(req3.clone()))?
+    assert req_ok(API_TXN_OFFSET_COMMIT, 4, .TxnOffsetCommit(req3))?
+
+    let resp3 = TxnOffsetCommitResponse { throttle_time_ms: 5, topics: rtopics }
+    assert resp_ok(API_TXN_OFFSET_COMMIT, 3, .TxnOffsetCommit(resp3.clone()))?
+    assert resp_ok(API_TXN_OFFSET_COMMIT, 4, .TxnOffsetCommit(resp3))?
+}
+
+test "describe configs v0 v3 v4 roundtrip" {
+    let keys1: Vec<str> = []
+    keys1.push("retention.ms")
+    keys1.push("cleanup.policy")
+    let resources: Vec<DescribeConfigsResource> = []
+    resources.push(DescribeConfigsResource { resource_type: 2, resource_name: "orders", configuration_keys: .Some(keys1.clone()) })
+    resources.push(DescribeConfigsResource { resource_type: 4, resource_name: "broker1", configuration_keys: .None })
+    let req0 = DescribeConfigsRequest { resources: resources.clone() }
+    assert req_ok(API_DESCRIBE_CONFIGS, 0, .DescribeConfigs(req0))?
+
+    let cfgs0: Vec<DescribeConfigsConfig> = []
+    cfgs0.push(DescribeConfigsConfig {
+        name: "retention.ms"
+        value: .Some("86400000")
+        read_only: false
+        config_source: -1
+        is_sensitive: false
+        synonyms: []
+        config_type: 0
+        documentation: .None
+    })
+    let res0: Vec<DescribeConfigsResult> = []
+    res0.push(DescribeConfigsResult { error_code: 0, error_message: .None, resource_type: 2, resource_name: "orders", configs: cfgs0 })
+    let resp0 = DescribeConfigsResponse { throttle_time_ms: 0, results: res0 }
+    assert resp_ok(API_DESCRIBE_CONFIGS, 0, .DescribeConfigs(resp0))?
+
+    let req3 = DescribeConfigsRequest { resources: resources.clone(), include_synonyms: true, include_documentation: true }
+    assert req_ok(API_DESCRIBE_CONFIGS, 3, .DescribeConfigs(req3.clone()))?
+    assert req_ok(API_DESCRIBE_CONFIGS, 4, .DescribeConfigs(req3))?
+
+    let syns: Vec<DescribeConfigsSynonym> = []
+    syns.push(DescribeConfigsSynonym { name: "log.retention.ms", value: .Some("86400000"), source: 1 })
+    syns.push(DescribeConfigsSynonym { name: "alias", value: .None, source: 2 })
+    let cfgs4: Vec<DescribeConfigsConfig> = []
+    cfgs4.push(DescribeConfigsConfig {
+        name: "retention.ms"
+        value: .Some("86400000")
+        read_only: true
+        config_source: 1
+        is_sensitive: false
+        synonyms: syns.clone()
+        config_type: 2
+        documentation: .Some("doc")
+    })
+    cfgs4.push(DescribeConfigsConfig {
+        name: "secret"
+        value: .None
+        read_only: false
+        config_source: 4
+        is_sensitive: true
+        synonyms: []
+        config_type: 0
+        documentation: .None
+    })
+    let res3: Vec<DescribeConfigsResult> = []
+    res3.push(DescribeConfigsResult { error_code: 0, error_message: .Some("ok"), resource_type: 2, resource_name: "orders", configs: cfgs4.clone() })
+    let resp3 = DescribeConfigsResponse { throttle_time_ms: 14, results: res3.clone() }
+    assert resp_ok(API_DESCRIBE_CONFIGS, 3, .DescribeConfigs(resp3.clone()))?
+    assert resp_ok(API_DESCRIBE_CONFIGS, 4, .DescribeConfigs(resp3))?
+}
+
+test "alter configs v0 and v2 roundtrip" {
+    let cfgs: Vec<AlterableConfig> = []
+    cfgs.push(AlterableConfig { name: "retention.ms", value: .Some("1000") })
+    cfgs.push(AlterableConfig { name: "cleanup.policy", value: .None })
+    let resources: Vec<AlterConfigsResource> = []
+    resources.push(AlterConfigsResource { resource_type: 2, resource_name: "orders", configs: cfgs })
+    let req = AlterConfigsRequest { resources, validate_only: true }
+    assert req_ok(API_ALTER_CONFIGS, 0, .AlterConfigs(req.clone()))?
+    assert req_ok(API_ALTER_CONFIGS, 2, .AlterConfigs(req))?
+
+    let resps: Vec<AlterConfigsResourceResponse> = []
+    resps.push(AlterConfigsResourceResponse {
+        error_code: 0
+        error_message: .Some("ok")
+        resource_type: 2
+        resource_name: "orders"
+    })
+    let resp = AlterConfigsResponse { throttle_time_ms: 2, responses: resps }
+    assert resp_ok(API_ALTER_CONFIGS, 0, .AlterConfigs(resp.clone()))?
+    assert resp_ok(API_ALTER_CONFIGS, 2, .AlterConfigs(resp))?
+}
+
+test "sasl handshake v0 v1 wire encoding and roundtrip" {
+    let req0 = SaslHandshakeRequest { mechanism: "PLAIN" }
+    assert req_ok(API_SASL_HANDSHAKE, 0, .SaslHandshake(req0.clone()))?
+    assert req_ok(API_SASL_HANDSHAKE, 1, .SaslHandshake(req0.clone()))?
+
+    let w = WireWriter.new()
+    req0.encode(mut w, 1)
+    let body: Vec<u8> = w.into_vec()
+    let expb: Vec<u8> = b"\x00\x05PLAIN"
+    assert body == expb
+
+    let mechs: Vec<str> = []
+    mechs.push("PLAIN")
+    mechs.push("SCRAM-SHA-256")
+    let resp = SaslHandshakeResponse { error_code: 0, mechanisms: mechs }
+    assert resp_ok(API_SASL_HANDSHAKE, 0, .SaslHandshake(resp.clone()))?
+    assert resp_ok(API_SASL_HANDSHAKE, 1, .SaslHandshake(resp.clone()))?
+    let rw = WireWriter.new()
+    resp.encode(mut rw, 0)
+    let rbody: Vec<u8> = rw.into_vec()
+    let exp_resp: Vec<u8> = b"\x00\x00\x00\x00\x00\x02\x00\x05PLAIN\x00\x0dSCRAM-SHA-256"
+    assert rbody == exp_resp
+}
+
+test "sasl authenticate v0 and v2 roundtrip" {
+    let req0 = SaslAuthenticateRequest { auth_bytes: b"\x00user\x00pass" }
+    assert req_ok(API_SASL_AUTHENTICATE, 0, .SaslAuthenticate(req0.clone()))?
+    assert req_ok(API_SASL_AUTHENTICATE, 2, .SaslAuthenticate(req0))?
+
+    let resp0 = SaslAuthenticateResponse { error_code: 0, error_message: .None, auth_bytes: b"ok", session_lifetime_ms: 0 }
+    assert resp_ok(API_SASL_AUTHENTICATE, 0, .SaslAuthenticate(resp0))?
+
+    let resp2 = SaslAuthenticateResponse {
+        error_code: 58
+        error_message: .Some("auth failed")
+        auth_bytes: b"err"
+        session_lifetime_ms: 123456
+    }
+    assert resp_ok(API_SASL_AUTHENTICATE, 2, .SaslAuthenticate(resp2))?
+}
+
+test "share group heartbeat v0 roundtrip" {
+    let tps: Vec<TopicPartitions> = []
+    tps.push(TopicPartitions { topic_id: sample_uuid(), partitions: i32s2(0, 1) })
+    let names = two_strs("t1", "t2")
+    let req = ShareGroupHeartbeatRequest {
+        group_id: "g1"
+        member_id: "m1"
+        member_epoch: 0
+        rack_id: .Some("rack-a")
+        subscribed_topic_names: .Some(names)
+    }
+    assert req_ok(API_SHARE_GROUP_HEARTBEAT, 0, .ShareGroupHeartbeat(req))?
+
+    let req_none = ShareGroupHeartbeatRequest {
+        group_id: "g1"
+        member_id: "m1"
+        member_epoch: 1
+    }
+    assert req_ok(API_SHARE_GROUP_HEARTBEAT, 0, .ShareGroupHeartbeat(req_none))?
+
+    let resp = ShareGroupHeartbeatResponse {
+        throttle_time_ms: 0
+        error_code: 0
+        error_message: .None
+        member_id: .Some("m1")
+        member_epoch: 1
+        heartbeat_interval_ms: 5000
+        assignment: .Some(Assignment { topic_partitions: tps })
+    }
+    assert resp_ok(API_SHARE_GROUP_HEARTBEAT, 0, .ShareGroupHeartbeat(resp))?
+
+    let resp_none = ShareGroupHeartbeatResponse {
+        throttle_time_ms: 3
+        error_code: 0
+        error_message: .Some("warn")
+        member_id: .None
+        member_epoch: 2
+        heartbeat_interval_ms: 4000
+        assignment: .None
+    }
+    assert resp_ok(API_SHARE_GROUP_HEARTBEAT, 0, .ShareGroupHeartbeat(resp_none))?
+}
+
+test "share group heartbeat response treats negative assignment byte as null" {
+    let w = WireWriter.new()
+    w.write_i32(3)
+    w.write_i16(0)
+    w.write_compact_nullable_string(.None)
+    w.write_compact_nullable_string(.Some("m1"))
+    w.write_i32(4)
+    w.write_i32(5000)
+    w.write_i8(-1)
+    w.write_u8(0)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let resp = ShareGroupHeartbeatResponse.decode(mut r, 0)?
+    assert resp.assignment == .None
+    assert resp.member_id == .Some("m1")
+    assert r.remaining() == 0
+}
+
+test "share fetch v0 roundtrip" {
+    let types: Vec<i8> = []
+    types.push(1)
+    types.push(2)
+    let batches: Vec<ShareAcknowledgementBatch> = []
+    batches.push(ShareAcknowledgementBatch { first_offset: 10, last_offset: 15, acknowledge_types: types })
+    let partitions: Vec<ShareFetchPartition> = []
+    partitions.push(ShareFetchPartition { partition_index: 0, partition_max_bytes: 1048576, acknowledgement_batches: batches.clone() })
+    let topics: Vec<ShareFetchTopic> = []
+    topics.push(ShareFetchTopic { topic_id: sample_uuid(), partitions })
+    let forgotten: Vec<ShareFetchForgottenTopic> = []
+    forgotten.push(ShareFetchForgottenTopic { topic_id: uuid2(), partitions: i32s2(0, 1) })
+    let req = ShareFetchRequest {
+        group_id: .Some("g1")
+        member_id: .Some("m1")
+        share_session_epoch: 5
+        max_wait_ms: 500
+        min_bytes: 1
+        max_bytes: 1048576
+        topics
+        forgotten_topics_data: forgotten
+    }
+    assert req_ok(API_SHARE_FETCH, 0, .ShareFetch(req))?
+
+    let req_none = ShareFetchRequest {
+        group_id: .None
+        member_id: .None
+        share_session_epoch: 0
+        max_wait_ms: 100
+        min_bytes: 0
+        topics: []
+        forgotten_topics_data: []
+    }
+    assert req_ok(API_SHARE_FETCH, 0, .ShareFetch(req_none))?
+
+    let acquired: Vec<ShareAcquiredRecords> = []
+    acquired.push(ShareAcquiredRecords { first_offset: 10, last_offset: 15, delivery_count: 1 })
+    let rpartitions: Vec<ShareFetchPartitionResponse> = []
+    rpartitions.push(ShareFetchPartitionResponse {
+        partition_index: 0
+        error_code: 0
+        error_message: .None
+        acknowledge_error_code: 0
+        acknowledge_error_message: .None
+        current_leader: LeaderIdAndEpoch { leader_id: 1, leader_epoch: 2 }
+        records: .Some(b"batches")
+        acquired_records: acquired
+    })
+    let rtopics: Vec<ShareFetchTopicResponse> = []
+    rtopics.push(ShareFetchTopicResponse { topic_id: sample_uuid(), partitions: rpartitions })
+    let endpoints: Vec<NodeEndpoint> = []
+    endpoints.push(NodeEndpoint { node_id: 1, host: "h1", port: 9092, rack: .Some("r1") })
+    let resp = ShareFetchResponse {
+        throttle_time_ms: 0
+        error_code: 0
+        error_message: .None
+        responses: rtopics
+        node_endpoints: endpoints
+    }
+    assert resp_ok(API_SHARE_FETCH, 0, .ShareFetch(resp))?
+
+    let resp_err = ShareFetchResponse {
+        throttle_time_ms: 1
+        error_code: 3
+        error_message: .Some("unknown topic")
+        responses: []
+        node_endpoints: []
+    }
+    assert resp_ok(API_SHARE_FETCH, 0, .ShareFetch(resp_err))?
+}
+
+test "describe configs v0 includes is_default byte" {
+    let w = WireWriter.new()
+    w.write_i32(0)
+    w.write_i32(1)
+    w.write_i16(0)
+    w.write_nullable_string(.None)
+    w.write_i8(2)
+    w.write_string("t")
+    w.write_i32(1)
+    w.write_string("a")
+    w.write_nullable_string(.Some("v"))
+    w.write_bool(true)
+    w.write_bool(true)
+    w.write_bool(false)
+    let wire: Vec<u8> = w.into_vec()
+    let r = WireReader.new(wire)
+    let resp = DescribeConfigsResponse.decode(mut r, 0)?
+    assert r.remaining() == 0
+    assert resp.throttle_time_ms == 0
+    assert resp.results.len() == 1
+    assert resp.results[0].error_code == 0
+    assert resp.results[0].error_message == .None
+    assert resp.results[0].resource_type == 2
+    assert resp.results[0].resource_name == "t"
+    assert resp.results[0].configs.len() == 1
+    assert resp.results[0].configs[0].name == "a"
+    assert resp.results[0].configs[0].value == .Some("v")
+    assert resp.results[0].configs[0].read_only
+    assert resp.results[0].configs[0].is_default
+    assert !resp.results[0].configs[0].is_sensitive
+    assert resp.results[0].configs[0].config_source == -1
+    assert resp.results[0].configs[0].config_type == 0
+    assert resp.results[0].configs[0].documentation == .None
+    let ew = WireWriter.new()
+    resp.encode(mut ew, 0)
+    assert ew.into_vec() == wire
+}
+
+test "end txn v5 response carries producer identity" {
+    let resp = EndTxnResponse {
+        throttle_time_ms: 4
+        error_code: 0
+        producer_id: 99
+        producer_epoch: 3
+    }
+    let w = WireWriter.with_capacity(32)
+    resp.encode(mut w, 5)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec = EndTxnResponse.decode(mut r, 5)?
+    assert dec == resp
+    assert r.remaining() == 0
+}
+
+test "share acknowledge v0 roundtrip" {
+    let types: Vec<i8> = []
+    types.push(0)
+    let batches: Vec<ShareAcknowledgementBatch> = []
+    batches.push(ShareAcknowledgementBatch { first_offset: 20, last_offset: 25, acknowledge_types: types })
+    let partitions: Vec<ShareAcknowledgePartition> = []
+    partitions.push(ShareAcknowledgePartition { partition_index: 0, acknowledgement_batches: batches })
+    let topics: Vec<ShareAcknowledgeTopic> = []
+    topics.push(ShareAcknowledgeTopic { topic_id: sample_uuid(), partitions })
+    let req = ShareAcknowledgeRequest {
+        group_id: .Some("g1")
+        member_id: .Some("m1")
+        share_session_epoch: 7
+        topics
+    }
+    assert req_ok(API_SHARE_ACKNOWLEDGE, 0, .ShareAcknowledge(req))?
+
+    let req_none = ShareAcknowledgeRequest {
+        group_id: .None
+        member_id: .None
+        share_session_epoch: 0
+        topics: []
+    }
+    assert req_ok(API_SHARE_ACKNOWLEDGE, 0, .ShareAcknowledge(req_none))?
+
+    let rparts: Vec<ShareAcknowledgePartitionResponse> = []
+    rparts.push(ShareAcknowledgePartitionResponse {
+        partition_index: 0
+        error_code: 0
+        error_message: .Some("ok")
+        current_leader: LeaderIdAndEpoch { leader_id: 1, leader_epoch: 3 }
+    })
+    let rtopics: Vec<ShareAcknowledgeTopicResponse> = []
+    rtopics.push(ShareAcknowledgeTopicResponse { topic_id: sample_uuid(), partitions: rparts })
+    let endpoints: Vec<NodeEndpoint> = []
+    endpoints.push(NodeEndpoint { node_id: 1, host: "h1", port: 9092, rack: .None })
+    let resp = ShareAcknowledgeResponse {
+        throttle_time_ms: 1
+        error_code: 0
+        error_message: .Some("warn")
+        responses: rtopics
+        node_endpoints: endpoints
+    }
+    assert resp_ok(API_SHARE_ACKNOWLEDGE, 0, .ShareAcknowledge(resp))?
+
+    let resp_err = ShareAcknowledgeResponse {
+        throttle_time_ms: 2
+        error_code: 3
+        error_message: .Some("err")
+        responses: []
+        node_endpoints: []
+    }
+    assert resp_ok(API_SHARE_ACKNOWLEDGE, 0, .ShareAcknowledge(resp_err))?
+}

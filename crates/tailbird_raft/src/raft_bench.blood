@@ -1,0 +1,234 @@
+namespace tailbird_raft
+
+priv struct BenchCluster {
+    pub n1: RaftNode
+    pub n2: RaftNode
+    pub n3: RaftNode
+}
+
+priv struct BenchQueues {
+    pub q1: Vec<RaftAction>
+    pub q2: Vec<RaftAction>
+    pub q3: Vec<RaftAction>
+}
+
+@inline(always)
+priv fn bench_step3_q(mut c: BenchCluster, mut qs: BenchQueues, id: u32, move ev: RaftEvent) {
+    if id == 1u32 {
+        c.n1.step_into(move ev, mut qs.q1)
+    } else if id == 2u32 {
+        c.n2.step_into(move ev, mut qs.q2)
+    } else {
+        c.n3.step_into(move ev, mut qs.q3)
+    }
+}
+
+@inline
+priv fn bench_recycle3(mut c: BenchCluster, id: u32, move entries: Vec<RaftLogEntry>) {
+    if id == 1u32 {
+        c.n1.recycle_entries(move entries)
+    } else if id == 2u32 {
+        c.n2.recycle_entries(move entries)
+    } else {
+        c.n3.recycle_entries(move entries)
+    }
+}
+
+@inline(always)
+priv fn bench_handle3(mut c: BenchCluster, mut qs: BenchQueues, src: u32, move action: RaftAction) -> u64 {
+    match move action {
+        .Send { to, msg } => {
+            bench_step3_q(mut c, mut qs, to, .Message { from: src, msg })
+            1u64
+        },
+        .Persist { term, entries, .. } => {
+            let li = if src == 1u32 {
+                c.n1.last_index()
+            } else if src == 2u32 {
+                c.n2.last_index()
+            } else {
+                c.n3.last_index()
+            }
+            bench_step3_q(mut c, mut qs, src, .Flushed { term, last_index: li })
+            bench_recycle3(mut c, 1u32, move entries)
+            1u64
+        },
+        .Commit { entries } => {
+            let n = entries.len()
+            bench_recycle3(mut c, src, move entries)
+            n
+        },
+        .ReadReady { .. } => 1u64,
+        .InstallSnapshot { .. } => 1u64,
+    }
+}
+
+priv fn bench_pump3(mut c: BenchCluster, mut qs: BenchQueues) -> u64 {
+    let handled: u64 = 0
+    loop {
+        if qs.q1.len() > 0u64 {
+            let .Some(action) = qs.q1.try_pop() else { continue }
+            handled += bench_handle3(mut c, mut qs, 1u32, move action)
+        } else if qs.q2.len() > 0u64 {
+            let .Some(action) = qs.q2.try_pop() else { continue }
+            handled += bench_handle3(mut c, mut qs, 2u32, move action)
+        } else if qs.q3.len() > 0u64 {
+            let .Some(action) = qs.q3.try_pop() else { continue }
+            handled += bench_handle3(mut c, mut qs, 3u32, move action)
+        } else {
+            break
+        }
+    }
+    handled
+}
+
+priv fn bench_recycle_node(mut node: RaftNode, mut actions: Vec<RaftAction>) {
+    loop {
+        let .Some(a) = actions.try_pop() else { break }
+        match move a {
+            .Persist { entries, .. } => node.recycle_entries(move entries),
+            .Commit { entries } => node.recycle_entries(move entries),
+            _ => {},
+        }
+    }
+}
+
+pub fn bench_raft_single_propose_commit(mut b: std.perf.Bencher) -> u64 {
+    let node = RaftNode.new(RaftConfig { node_id: 1, peers: [1] })
+    let ticks: u64 = 0
+    while ticks < 10 {
+        let _ = node.step(.Tick)
+        ticks += 1
+    }
+    let _ = node.step(.Flushed { term: node.current_term, last_index: 0 })
+    let payload = Vec.with_capacity<u8>(128)
+    let i: u64 = 0
+    while i < 128 {
+        payload.push(((i * 29 + 11) % 251).to_u8())
+        i += 1
+    }
+    let snap_data = Vec.with_capacity<u8>(64)
+    let j: u64 = 0
+    while j < 64 {
+        snap_data.push(((j * 17 + 3) % 251).to_u8())
+        j += 1
+    }
+    let scratch = Vec.with_capacity<RaftAction>(4)
+    let acc: u64 = 0
+    let iter: u64 = 0
+    while b.step() {
+        iter += 1
+        let p = node.payload_pool.try_pop() ?? payload.clone()
+        node.step_into(.Propose { payload: p }, mut scratch)
+        let proposed = scratch.len()
+        bench_recycle_node(mut node, mut scratch)
+        let li = node.last_index()
+        node.step_into(.Flushed { term: node.current_term, last_index: li }, mut scratch)
+        let flushed = scratch.len()
+        bench_recycle_node(mut node, mut scratch)
+        acc = acc.wrapping_add(proposed)
+            .wrapping_add(flushed)
+            .wrapping_add(node.commit_index)
+            .wrapping_add(node.durable_index)
+        if iter % 64 == 0 {
+            let idx = node.commit_index
+            if idx > node.snapshot_index {
+                let _ = node.create_snapshot(idx, snap_data)
+            }
+        }
+    }
+    acc
+}
+
+pub fn bench_multiraft_commit_single_local(mut b: std.perf.Bencher) -> u64 {
+    let mr = MultiRaft.new(1)
+    mr.create_group(0, RaftConfig { peers: [1] })
+    let ticks: u64 = 0
+    while ticks < 10 {
+        let gas = mr.tick()
+        for ga in move gas {
+            match move ga.action {
+                .Persist { term, .. } => {
+                    let li = mr.last_index_of(ga.group_id) ?? 0
+                    let _ = mr.step(ga.group_id, .Flushed { term, last_index: li })
+                },
+                _ => {},
+            }
+        }
+        ticks += 1
+    }
+    let payload = Vec.with_capacity<u8>(128)
+    let i: u64 = 0
+    while i < 128 {
+        payload.push(((i * 29 + 11) % 251).to_u8())
+        i += 1
+    }
+    let acc: u64 = 0
+    while b.step() {
+        let li = mr.commit_single_local(0, payload, 64)
+        acc = acc.wrapping_add(li)
+            .wrapping_add(mr.last_index_of(0) ?? 0)
+            .wrapping_add(mr.current_term_of(0) ?? 0)
+    }
+    acc
+}
+
+pub fn bench_raft_3node_replicate(mut b: std.perf.Bencher) -> u64 {
+    let peers: Vec<u32> = [1u32, 2u32, 3u32]
+    let c = BenchCluster {
+        n1: RaftNode.new(RaftConfig { node_id: 1, peers: peers.clone() }),
+        n2: RaftNode.new(RaftConfig { node_id: 2, peers: peers.clone() }),
+        n3: RaftNode.new(RaftConfig { node_id: 3, peers: peers.clone() }),
+    }
+    let qs = BenchQueues {
+        q1: Vec.with_capacity<RaftAction>(32),
+        q2: Vec.with_capacity<RaftAction>(32),
+        q3: Vec.with_capacity<RaftAction>(32),
+    }
+    let ticks: u64 = 0
+    while ticks < 10 {
+        bench_step3_q(mut c, mut qs, 1u32, .Tick)
+        let _ = bench_pump3(mut c, mut qs)
+        ticks += 1
+    }
+    let payload = Vec.with_capacity<u8>(128)
+    let i: u64 = 0
+    while i < 128 {
+        payload.push(((i * 31 + 7) % 251).to_u8())
+        i += 1
+    }
+    let snap_data = Vec.with_capacity<u8>(64)
+    let j: u64 = 0
+    while j < 64 {
+        snap_data.push(((j * 19 + 5) % 251).to_u8())
+        j += 1
+    }
+    let acc: u64 = 0
+    let iter: u64 = 0
+    while b.step() {
+        iter += 1
+        let p = c.n1.payload_pool.try_pop() ?? payload.clone()
+        bench_step3_q(mut c, mut qs, 1u32, .Propose { payload: p })
+        let handled = bench_pump3(mut c, mut qs)
+        acc = acc.wrapping_add(handled)
+            .wrapping_add(c.n1.commit_index)
+            .wrapping_add(c.n2.commit_index)
+            .wrapping_add(c.n3.commit_index)
+        if iter % 64 == 0 {
+            let i1 = c.n1.commit_index
+            if i1 > c.n1.snapshot_index {
+                let _ = c.n1.create_snapshot(i1, snap_data)
+            }
+            let i2 = c.n2.commit_index
+            if i2 > c.n2.snapshot_index {
+                let _ = c.n2.create_snapshot(i2, snap_data)
+            }
+            let i3 = c.n3.commit_index
+            if i3 > c.n3.snapshot_index {
+                let _ = c.n3.create_snapshot(i3, snap_data)
+            }
+        }
+    }
+    acc
+}
+

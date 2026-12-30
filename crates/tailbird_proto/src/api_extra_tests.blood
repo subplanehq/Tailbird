@@ -1,0 +1,607 @@
+namespace tailbird_proto
+
+priv fn create_partitions_req_roundtrip(req: CreatePartitionsRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(64)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: CreatePartitionsRequest = CreatePartitionsRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn create_partitions_resp_roundtrip(resp: CreatePartitionsResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(64)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: CreatePartitionsResponse = CreatePartitionsResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+priv fn delete_groups_req_roundtrip(req: DeleteGroupsRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(64)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: DeleteGroupsRequest = DeleteGroupsRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn delete_groups_resp_roundtrip(resp: DeleteGroupsResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(64)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: DeleteGroupsResponse = DeleteGroupsResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+priv fn incremental_alter_configs_req_roundtrip(req: IncrementalAlterConfigsRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(64)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: IncrementalAlterConfigsRequest = IncrementalAlterConfigsRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn incremental_alter_configs_resp_roundtrip(resp: IncrementalAlterConfigsResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(64)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: IncrementalAlterConfigsResponse = IncrementalAlterConfigsResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+priv fn offset_delete_req_roundtrip(req: OffsetDeleteRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(64)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: OffsetDeleteRequest = OffsetDeleteRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn offset_delete_resp_roundtrip(resp: OffsetDeleteResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(64)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: OffsetDeleteResponse = OffsetDeleteResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+priv fn describe_cluster_req_roundtrip(req: DescribeClusterRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(32)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: DescribeClusterRequest = DescribeClusterRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn describe_cluster_resp_roundtrip(resp: DescribeClusterResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(128)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: DescribeClusterResponse = DescribeClusterResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+test "api extra keys and flexible thresholds" {
+    assert API_CREATE_PARTITIONS == 37
+    assert API_DELETE_GROUPS == 42
+    assert API_INCREMENTAL_ALTER_CONFIGS == 44
+    assert API_OFFSET_DELETE == 47
+    assert API_DESCRIBE_CLUSTER == 60
+
+    assert !is_flexible_version(API_CREATE_PARTITIONS, 0)
+    assert !is_flexible_version(API_CREATE_PARTITIONS, 1)
+    assert is_flexible_version(API_CREATE_PARTITIONS, 2)
+    assert is_flexible_version(API_CREATE_PARTITIONS, 3)
+    assert !is_flexible_version(API_DELETE_GROUPS, 0)
+    assert !is_flexible_version(API_DELETE_GROUPS, 1)
+    assert is_flexible_version(API_DELETE_GROUPS, 2)
+    assert !is_flexible_version(API_INCREMENTAL_ALTER_CONFIGS, 0)
+    assert is_flexible_version(API_INCREMENTAL_ALTER_CONFIGS, 1)
+    assert !is_flexible_version(API_OFFSET_DELETE, 0)
+    assert is_flexible_version(API_DESCRIBE_CLUSTER, 0)
+    assert is_flexible_version(API_DESCRIBE_CLUSTER, 1)
+
+    assert response_header_version(API_CREATE_PARTITIONS, 1) == 0
+    assert response_header_version(API_CREATE_PARTITIONS, 2) == 1
+    assert response_header_version(API_DELETE_GROUPS, 1) == 0
+    assert response_header_version(API_DELETE_GROUPS, 2) == 1
+    assert response_header_version(API_INCREMENTAL_ALTER_CONFIGS, 0) == 0
+    assert response_header_version(API_INCREMENTAL_ALTER_CONFIGS, 1) == 1
+    assert response_header_version(API_OFFSET_DELETE, 0) == 0
+    assert response_header_version(API_DESCRIBE_CLUSTER, 0) == 1
+    assert response_header_version(API_DESCRIBE_CLUSTER, 1) == 1
+}
+
+test "create partitions v0 v1 v2 v3 roundtrip" {
+    let broker_ids: Vec<i32> = []
+    broker_ids.push(1)
+    broker_ids.push(2)
+    let assignments: Vec<CreatePartitionsAssignment> = []
+    assignments.push(CreatePartitionsAssignment { broker_ids })
+    let topics: Vec<CreatePartitionsTopic> = []
+    topics.push(CreatePartitionsTopic { name: "orders", count: 6, assignments: .Some(assignments) })
+    topics.push(CreatePartitionsTopic { name: "events", count: 3, assignments: .None })
+    let req = CreatePartitionsRequest { topics, timeout_ms: 30000, validate_only: true }
+    let versions: Vec<i16> = []
+    versions.push(0)
+    versions.push(1)
+    versions.push(2)
+    versions.push(3)
+    for v in versions {
+        assert create_partitions_req_roundtrip(req, v)?
+    }
+
+    let empty_topics: Vec<CreatePartitionsTopic> = []
+    let req_empty = CreatePartitionsRequest { topics: empty_topics, timeout_ms: 0, validate_only: false }
+    assert create_partitions_req_roundtrip(req_empty, 0)?
+    assert create_partitions_req_roundtrip(req_empty, 2)?
+
+    let results: Vec<CreatePartitionsTopicResult> = []
+    results.push(CreatePartitionsTopicResult { name: "orders", error_code: 0, error_message: .None })
+    results.push(CreatePartitionsTopicResult { name: "events", error_code: 37, error_message: .Some("invalid partitions") })
+    let resp = CreatePartitionsResponse { throttle_time_ms: 42, results }
+    for v in versions {
+        assert create_partitions_resp_roundtrip(resp, v)?
+    }
+
+    let empty_results: Vec<CreatePartitionsTopicResult> = []
+    let resp_empty = CreatePartitionsResponse { throttle_time_ms: 0, results: empty_results }
+    assert create_partitions_resp_roundtrip(resp_empty, 1)?
+    assert create_partitions_resp_roundtrip(resp_empty, 3)?
+}
+
+test "create partitions exact wire bytes" {
+    let no_topics: Vec<CreatePartitionsTopic> = []
+    let req = CreatePartitionsRequest { topics: no_topics, timeout_ms: 100, validate_only: true }
+    let w0 = WireWriter.new()
+    req.encode(mut w0, 0)
+    let b0: Vec<u8> = w0.into_vec()
+    let e0: Vec<u8> = b"\x00\x00\x00\x00\x00\x00\x00\x64\x01"
+    assert b0 == e0
+
+    let w2 = WireWriter.new()
+    req.encode(mut w2, 2)
+    let b2: Vec<u8> = w2.into_vec()
+    let e2: Vec<u8> = b"\x01\x00\x00\x00\x64\x01\x00"
+    assert b2 == e2
+
+    let results: Vec<CreatePartitionsTopicResult> = []
+    results.push(CreatePartitionsTopicResult { name: "a", error_code: 0, error_message: .None })
+    let resp = CreatePartitionsResponse { throttle_time_ms: 5, results }
+    let w3 = WireWriter.new()
+    resp.encode(mut w3, 0)
+    let b3: Vec<u8> = w3.into_vec()
+    let e3: Vec<u8> = b"\x00\x00\x00\x05\x00\x00\x00\x01\x00\x01a\x00\x00\xff\xff"
+    assert b3 == e3
+
+    let w4 = WireWriter.new()
+    resp.encode(mut w4, 2)
+    let b4: Vec<u8> = w4.into_vec()
+    let e4: Vec<u8> = b"\x00\x00\x00\x05\x02\x02a\x00\x00\x00\x00\x00"
+    assert b4 == e4
+}
+
+test "delete groups v0 v1 v2 roundtrip" {
+    let names: Vec<str> = []
+    names.push("group-a")
+    names.push("group-b")
+    let req = DeleteGroupsRequest { groups_names: names }
+    let versions: Vec<i16> = []
+    versions.push(0)
+    versions.push(1)
+    versions.push(2)
+    for v in versions {
+        assert delete_groups_req_roundtrip(req, v)?
+    }
+
+    let empty_names: Vec<str> = []
+    let req_empty = DeleteGroupsRequest { groups_names: empty_names }
+    assert delete_groups_req_roundtrip(req_empty, 0)?
+    assert delete_groups_req_roundtrip(req_empty, 2)?
+
+    let results: Vec<DeletableGroupResult> = []
+    results.push(DeletableGroupResult { group_id: "group-a", error_code: 0 })
+    results.push(DeletableGroupResult { group_id: "group-b", error_code: 69 })
+    let resp = DeleteGroupsResponse { throttle_time_ms: 12, results }
+    for v in versions {
+        assert delete_groups_resp_roundtrip(resp, v)?
+    }
+
+    let empty_results: Vec<DeletableGroupResult> = []
+    let resp_empty = DeleteGroupsResponse { throttle_time_ms: 0, results: empty_results }
+    assert delete_groups_resp_roundtrip(resp_empty, 1)?
+    assert delete_groups_resp_roundtrip(resp_empty, 2)?
+}
+
+test "delete groups exact wire bytes" {
+    let names: Vec<str> = []
+    names.push("g")
+    let req = DeleteGroupsRequest { groups_names: names }
+    let w0 = WireWriter.new()
+    req.encode(mut w0, 0)
+    let b0: Vec<u8> = w0.into_vec()
+    let e0: Vec<u8> = b"\x00\x00\x00\x01\x00\x01g"
+    assert b0 == e0
+
+    let w2 = WireWriter.new()
+    req.encode(mut w2, 2)
+    let b2: Vec<u8> = w2.into_vec()
+    let e2: Vec<u8> = b"\x02\x02g\x00"
+    assert b2 == e2
+
+    let results: Vec<DeletableGroupResult> = []
+    results.push(DeletableGroupResult { group_id: "g", error_code: 0 })
+    let resp = DeleteGroupsResponse { throttle_time_ms: 7, results }
+    let w1 = WireWriter.new()
+    resp.encode(mut w1, 1)
+    let b1: Vec<u8> = w1.into_vec()
+    let e1: Vec<u8> = b"\x00\x00\x00\x07\x00\x00\x00\x01\x00\x01g\x00\x00"
+    assert b1 == e1
+
+    let w3 = WireWriter.new()
+    resp.encode(mut w3, 2)
+    let b3: Vec<u8> = w3.into_vec()
+    let e3: Vec<u8> = b"\x00\x00\x00\x07\x02\x02g\x00\x00\x00\x00"
+    assert b3 == e3
+}
+
+test "incremental alter configs v0 v1 roundtrip" {
+    let configs: Vec<IncrementalAlterableConfig> = []
+    configs.push(IncrementalAlterableConfig { name: "retention.ms", config_operation: 0, value: .Some("86400000") })
+    configs.push(IncrementalAlterableConfig { name: "cleanup.policy", config_operation: 1, value: .None })
+    let resources: Vec<IncrementalAlterConfigsResource> = []
+    resources.push(IncrementalAlterConfigsResource { resource_type: 2, resource_name: "orders", configs })
+    let req = IncrementalAlterConfigsRequest { resources, validate_only: true }
+    let versions: Vec<i16> = []
+    versions.push(0)
+    versions.push(1)
+    for v in versions {
+        assert incremental_alter_configs_req_roundtrip(req, v)?
+    }
+
+    let empty_configs: Vec<IncrementalAlterableConfig> = []
+    let empty_resources: Vec<IncrementalAlterConfigsResource> = []
+    empty_resources.push(IncrementalAlterConfigsResource { resource_type: 4, resource_name: "broker-1", configs: empty_configs })
+    let req_empty = IncrementalAlterConfigsRequest { resources: empty_resources, validate_only: false }
+    assert incremental_alter_configs_req_roundtrip(req_empty, 0)?
+    assert incremental_alter_configs_req_roundtrip(req_empty, 1)?
+
+    let responses: Vec<AlterConfigsResourceResult> = []
+    responses.push(AlterConfigsResourceResult {
+        error_code: 0
+        error_message: .None
+        resource_type: 2
+        resource_name: "orders"
+    })
+    responses.push(AlterConfigsResourceResult {
+        error_code: 44
+        error_message: .Some("invalid config")
+        resource_type: 4
+        resource_name: "broker-1"
+    })
+    let resp = IncrementalAlterConfigsResponse { throttle_time_ms: 19, responses }
+    for v in versions {
+        assert incremental_alter_configs_resp_roundtrip(resp, v)?
+    }
+
+    let empty_responses: Vec<AlterConfigsResourceResult> = []
+    let resp_empty = IncrementalAlterConfigsResponse { throttle_time_ms: 0, responses: empty_responses }
+    assert incremental_alter_configs_resp_roundtrip(resp_empty, 0)?
+    assert incremental_alter_configs_resp_roundtrip(resp_empty, 1)?
+}
+
+test "incremental alter configs exact wire bytes" {
+    let configs: Vec<IncrementalAlterableConfig> = []
+    configs.push(IncrementalAlterableConfig { name: "a", config_operation: 0, value: .None })
+    let resources: Vec<IncrementalAlterConfigsResource> = []
+    resources.push(IncrementalAlterConfigsResource { resource_type: 2, resource_name: "t", configs })
+    let req = IncrementalAlterConfigsRequest { resources, validate_only: true }
+    let w0 = WireWriter.new()
+    req.encode(mut w0, 0)
+    let b0: Vec<u8> = w0.into_vec()
+    let e0: Vec<u8> = b"\x00\x00\x00\x01\x02\x00\x01t\x00\x00\x00\x01\x00\x01a\x00\xff\xff\x01"
+    assert b0 == e0
+
+    let w1 = WireWriter.new()
+    req.encode(mut w1, 1)
+    let b1: Vec<u8> = w1.into_vec()
+    let e1: Vec<u8> = b"\x02\x02\x02t\x02\x02a\x00\x00\x00\x00\x01\x00"
+    assert b1 == e1
+
+    let responses: Vec<AlterConfigsResourceResult> = []
+    responses.push(AlterConfigsResourceResult {
+        error_code: 0
+        error_message: .None
+        resource_type: 2
+        resource_name: "t"
+    })
+    let resp = IncrementalAlterConfigsResponse { throttle_time_ms: 3, responses }
+    let w2 = WireWriter.new()
+    resp.encode(mut w2, 0)
+    let b2: Vec<u8> = w2.into_vec()
+    let e2: Vec<u8> = b"\x00\x00\x00\x03\x00\x00\x00\x01\x00\x00\xff\xff\x02\x00\x01t"
+    assert b2 == e2
+
+    let w3 = WireWriter.new()
+    resp.encode(mut w3, 1)
+    let b3: Vec<u8> = w3.into_vec()
+    let e3: Vec<u8> = b"\x00\x00\x00\x03\x02\x00\x00\x00\x02\x02t\x00\x00"
+    assert b3 == e3
+}
+
+test "offset delete v0 roundtrip" {
+    let parts: Vec<OffsetDeleteRequestPartition> = []
+    parts.push(OffsetDeleteRequestPartition { partition_index: 0 })
+    parts.push(OffsetDeleteRequestPartition { partition_index: 3 })
+    let topics: Vec<OffsetDeleteRequestTopic> = []
+    topics.push(OffsetDeleteRequestTopic { name: "orders", partitions: parts })
+    let req = OffsetDeleteRequest { group_id: "group-a", topics }
+    assert offset_delete_req_roundtrip(req, 0)?
+
+    let empty_parts: Vec<OffsetDeleteRequestPartition> = []
+    let empty_topics: Vec<OffsetDeleteRequestTopic> = []
+    empty_topics.push(OffsetDeleteRequestTopic { name: "empty", partitions: empty_parts })
+    let req_empty = OffsetDeleteRequest { group_id: "", topics: empty_topics }
+    assert offset_delete_req_roundtrip(req_empty, 0)?
+
+    let rparts: Vec<OffsetDeleteResponsePartition> = []
+    rparts.push(OffsetDeleteResponsePartition { partition_index: 0, error_code: 0 })
+    rparts.push(OffsetDeleteResponsePartition { partition_index: 3, error_code: 86 })
+    let rtopics: Vec<OffsetDeleteResponseTopic> = []
+    rtopics.push(OffsetDeleteResponseTopic { name: "orders", partitions: rparts })
+    let resp = OffsetDeleteResponse { error_code: 0, throttle_time_ms: 14, topics: rtopics }
+    assert offset_delete_resp_roundtrip(resp, 0)?
+
+    let empty_rparts: Vec<OffsetDeleteResponsePartition> = []
+    let empty_rtopics: Vec<OffsetDeleteResponseTopic> = []
+    empty_rtopics.push(OffsetDeleteResponseTopic { name: "empty", partitions: empty_rparts })
+    let resp_empty = OffsetDeleteResponse { error_code: 69, throttle_time_ms: 0, topics: empty_rtopics }
+    assert offset_delete_resp_roundtrip(resp_empty, 0)?
+}
+
+test "offset delete exact wire bytes" {
+    let parts: Vec<OffsetDeleteRequestPartition> = []
+    parts.push(OffsetDeleteRequestPartition { partition_index: 7 })
+    let topics: Vec<OffsetDeleteRequestTopic> = []
+    topics.push(OffsetDeleteRequestTopic { name: "t", partitions: parts })
+    let req = OffsetDeleteRequest { group_id: "g", topics }
+    let w = WireWriter.new()
+    req.encode(mut w, 0)
+    let b: Vec<u8> = w.into_vec()
+    let e: Vec<u8> = b"\x00\x01g\x00\x00\x00\x01\x00\x01t\x00\x00\x00\x01\x00\x00\x00\x07"
+    assert b == e
+
+    let rparts: Vec<OffsetDeleteResponsePartition> = []
+    rparts.push(OffsetDeleteResponsePartition { partition_index: 7, error_code: 86 })
+    let rtopics: Vec<OffsetDeleteResponseTopic> = []
+    rtopics.push(OffsetDeleteResponseTopic { name: "t", partitions: rparts })
+    let resp = OffsetDeleteResponse { error_code: 0, throttle_time_ms: 2, topics: rtopics }
+    let rw = WireWriter.new()
+    resp.encode(mut rw, 0)
+    let rb: Vec<u8> = rw.into_vec()
+    let re: Vec<u8> = b"\x00\x00\x00\x00\x00\x02\x00\x00\x00\x01\x00\x01t\x00\x00\x00\x01\x00\x00\x00\x07\x00\x56"
+    assert rb == re
+}
+
+test "describe cluster v0 v1 roundtrip" {
+    let req0 = DescribeClusterRequest { include_cluster_authorized_operations: true }
+    assert req0.endpoint_type == 1
+    assert describe_cluster_req_roundtrip(req0, 0)?
+    assert describe_cluster_req_roundtrip(req0, 1)?
+
+    let req1 = DescribeClusterRequest { include_cluster_authorized_operations: false, endpoint_type: 2 }
+    assert describe_cluster_req_roundtrip(req1, 1)?
+
+    let v2 = DescribeClusterRequest { include_cluster_authorized_operations: true, endpoint_type: 2 }
+    assert describe_cluster_req_roundtrip(v2, 1)?
+
+    let brokers: Vec<DescribeClusterBroker> = []
+    brokers.push(DescribeClusterBroker { broker_id: 1, host: "broker-1", port: 9092, rack: .Some("rack-a") })
+    brokers.push(DescribeClusterBroker { broker_id: 2, host: "broker-2", port: 9093, rack: .None })
+    let resp0 = DescribeClusterResponse {
+        throttle_time_ms: 6
+        error_code: 0
+        error_message: .None
+        cluster_id: "cluster-a"
+        controller_id: 1
+        brokers: brokers.clone()
+    }
+    assert resp0.endpoint_type == 1
+    assert resp0.cluster_authorized_operations == -2147483648
+    assert describe_cluster_resp_roundtrip(resp0, 0)?
+    assert describe_cluster_resp_roundtrip(resp0, 1)?
+
+    let resp1 = DescribeClusterResponse {
+        throttle_time_ms: 7
+        error_code: 29
+        error_message: .Some("mismatched endpoint type")
+        endpoint_type: 2
+        cluster_id: "cluster-b"
+        controller_id: -1
+        brokers
+        cluster_authorized_operations: 2147483647
+    }
+    assert describe_cluster_resp_roundtrip(resp1, 1)?
+}
+
+test "describe cluster exact wire bytes" {
+    let req0 = DescribeClusterRequest { include_cluster_authorized_operations: true }
+    let w0 = WireWriter.new()
+    req0.encode(mut w0, 0)
+    let b0: Vec<u8> = w0.into_vec()
+    let e0: Vec<u8> = b"\x01\x00"
+    assert b0 == e0
+
+    let w1 = WireWriter.new()
+    req0.encode(mut w1, 1)
+    let b1: Vec<u8> = w1.into_vec()
+    let e1: Vec<u8> = b"\x01\x01\x00"
+    assert b1 == e1
+
+    let req2 = DescribeClusterRequest { include_cluster_authorized_operations: false, endpoint_type: 2 }
+    let w2 = WireWriter.new()
+    req2.encode(mut w2, 1)
+    let b2: Vec<u8> = w2.into_vec()
+    let e2: Vec<u8> = b"\x00\x02\x00"
+    assert b2 == e2
+
+    let brokers: Vec<DescribeClusterBroker> = []
+    brokers.push(DescribeClusterBroker { broker_id: 1, host: "h", port: 9092, rack: .None })
+    let resp = DescribeClusterResponse {
+        throttle_time_ms: 0
+        error_code: 0
+        error_message: .None
+        cluster_id: "c"
+        controller_id: 1
+        brokers
+    }
+    let w3 = WireWriter.new()
+    resp.encode(mut w3, 0)
+    let b3: Vec<u8> = w3.into_vec()
+    let e3: Vec<u8> = b"\x00\x00\x00\x00\x00\x00\x00\x02c\x00\x00\x00\x01\x02\x00\x00\x00\x01\x02h\x00\x00\x23\x84\x00\x00\x80\x00\x00\x00\x00"
+    assert b3 == e3
+
+    let w4 = WireWriter.new()
+    resp.encode(mut w4, 1)
+    let b4: Vec<u8> = w4.into_vec()
+    let e4: Vec<u8> = b"\x00\x00\x00\x00\x00\x00\x00\x01\x02c\x00\x00\x00\x01\x02\x00\x00\x00\x01\x02h\x00\x00\x23\x84\x00\x00\x80\x00\x00\x00\x00"
+    assert b4 == e4
+}
+
+test "api extra malformed and truncated wire errors" {
+    let empty: Vec<u8> = []
+
+    let r1 = WireReader.new(empty)
+    let k1: ProtoErrorKind = .TrailingBytes
+    try { let _ = CreatePartitionsRequest.decode(mut r1, 0)? } catch { ProtoError { kind, .. } => { k1 = kind } }
+    assert k1 == .Truncated
+
+    let bad_compact_array: Vec<u8> = b"\x00"
+    let r2 = WireReader.new(bad_compact_array)
+    let k2: ProtoErrorKind = .TrailingBytes
+    try { let _ = CreatePartitionsRequest.decode(mut r2, 2)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .InvalidLength
+
+    let trunc_resp: Vec<u8> = b"\x00\x00\x00\x00"
+    let r3 = WireReader.new(trunc_resp)
+    let k3: ProtoErrorKind = .TrailingBytes
+    try { let _ = CreatePartitionsResponse.decode(mut r3, 0)? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .Truncated
+
+    let bad_tags: Vec<u8> = b"\x00\x00\x00\x00\x01\x02\x01\x00\x01\x00"
+    let r4 = WireReader.new(bad_tags)
+    let k4: ProtoErrorKind = .TrailingBytes
+    try { let _ = CreatePartitionsResponse.decode(mut r4, 2)? } catch { ProtoError { kind, .. } => { k4 = kind } }
+    assert k4 == .InvalidTaggedFields
+
+    let r5 = WireReader.new(empty)
+    let k5: ProtoErrorKind = .TrailingBytes
+    try { let _ = DeleteGroupsRequest.decode(mut r5, 0)? } catch { ProtoError { kind, .. } => { k5 = kind } }
+    assert k5 == .Truncated
+
+    let bad_array_len: Vec<u8> = b"\xff\xff\xff\xfe"
+    let r6 = WireReader.new(bad_array_len)
+    let k6: ProtoErrorKind = .TrailingBytes
+    try { let _ = DeleteGroupsRequest.decode(mut r6, 0)? } catch { ProtoError { kind, .. } => { k6 = kind } }
+    assert k6 == .InvalidLength
+
+    let trunc_groups_resp: Vec<u8> = b"\x00\x00\x00\x01"
+    let r7 = WireReader.new(trunc_groups_resp)
+    let k7: ProtoErrorKind = .TrailingBytes
+    try { let _ = DeleteGroupsResponse.decode(mut r7, 2)? } catch { ProtoError { kind, .. } => { k7 = kind } }
+    assert k7 == .Truncated
+
+    let bad_bool: Vec<u8> = b"\x00\x00\x00\x00\x02"
+    let r8 = WireReader.new(bad_bool)
+    let k8: ProtoErrorKind = .TrailingBytes
+    try { let _ = IncrementalAlterConfigsRequest.decode(mut r8, 0)? } catch { ProtoError { kind, .. } => { k8 = kind } }
+    assert k8 == .InvalidBool
+
+    let r9 = WireReader.new(empty)
+    let k9: ProtoErrorKind = .TrailingBytes
+    try { let _ = IncrementalAlterConfigsRequest.decode(mut r9, 1)? } catch { ProtoError { kind, .. } => { k9 = kind } }
+    assert k9 == .Truncated
+
+    let trunc_alter_resp: Vec<u8> = b"\x00\x00\x00\x02"
+    let r10 = WireReader.new(trunc_alter_resp)
+    let k10: ProtoErrorKind = .TrailingBytes
+    try { let _ = IncrementalAlterConfigsResponse.decode(mut r10, 0)? } catch { ProtoError { kind, .. } => { k10 = kind } }
+    assert k10 == .Truncated
+
+    let r11 = WireReader.new(empty)
+    let k11: ProtoErrorKind = .TrailingBytes
+    try { let _ = OffsetDeleteRequest.decode(mut r11, 0)? } catch { ProtoError { kind, .. } => { k11 = kind } }
+    assert k11 == .Truncated
+
+    let bad_topic_count: Vec<u8> = b"\x00\x01g\xff\xff\xff\xff"
+    let r12 = WireReader.new(bad_topic_count)
+    let k12: ProtoErrorKind = .TrailingBytes
+    try { let _ = OffsetDeleteRequest.decode(mut r12, 0)? } catch { ProtoError { kind, .. } => { k12 = kind } }
+    assert k12 == .InvalidLength
+
+    let trunc_offset_resp: Vec<u8> = b"\x00\x00"
+    let r13 = WireReader.new(trunc_offset_resp)
+    let k13: ProtoErrorKind = .TrailingBytes
+    try { let _ = OffsetDeleteResponse.decode(mut r13, 0)? } catch { ProtoError { kind, .. } => { k13 = kind } }
+    assert k13 == .Truncated
+
+    let r14 = WireReader.new(empty)
+    let k14: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeClusterRequest.decode(mut r14, 0)? } catch { ProtoError { kind, .. } => { k14 = kind } }
+    assert k14 == .Truncated
+
+    let bad_cluster_bool: Vec<u8> = b"\x02\x00"
+    let r15 = WireReader.new(bad_cluster_bool)
+    let k15: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeClusterRequest.decode(mut r15, 1)? } catch { ProtoError { kind, .. } => { k15 = kind } }
+    assert k15 == .InvalidBool
+
+    let bad_cluster_tags: Vec<u8> = b"\x01\x02\x01\x00\x01\x00"
+    let r16 = WireReader.new(bad_cluster_tags)
+    let k16: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeClusterRequest.decode(mut r16, 0)? } catch { ProtoError { kind, .. } => { k16 = kind } }
+    assert k16 == .InvalidTaggedFields
+
+    let r17 = WireReader.new(empty)
+    let k17: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeClusterResponse.decode(mut r17, 0)? } catch { ProtoError { kind, .. } => { k17 = kind } }
+    assert k17 == .Truncated
+
+    let trunc_cluster_brokers: Vec<u8> = b"\x00\x00\x00\x00\x00\x00\x00\x02c\x00\x00\x00\x01\x02\x00"
+    let r18 = WireReader.new(trunc_cluster_brokers)
+    let k18: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeClusterResponse.decode(mut r18, 0)? } catch { ProtoError { kind, .. } => { k18 = kind } }
+    assert k18 == .Truncated
+}
+
+test "describe cluster v2 carries fenced broker fields" {
+    let req = DescribeClusterRequest {
+        include_cluster_authorized_operations: true
+        endpoint_type: 2
+        include_fenced_brokers: true
+    }
+    assert describe_cluster_req_roundtrip(req, 2)?
+
+    let brokers: Vec<DescribeClusterBroker> = []
+    brokers.push(DescribeClusterBroker { broker_id: 1, host: "h", port: 9092, rack: .None, is_fenced: true })
+    let resp = DescribeClusterResponse {
+        throttle_time_ms: 0
+        error_code: 0
+        error_message: .None
+        endpoint_type: 2
+        cluster_id: "c"
+        controller_id: 1
+        brokers
+        cluster_authorized_operations: -2147483648
+    }
+    assert describe_cluster_resp_roundtrip(resp, 2)?
+}

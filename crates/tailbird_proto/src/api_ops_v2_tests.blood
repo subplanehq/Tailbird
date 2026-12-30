@@ -1,0 +1,960 @@
+namespace tailbird_proto
+
+priv fn opsv2_add_req_roundtrip(req: AddRaftVoterRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(128)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: AddRaftVoterRequest = AddRaftVoterRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn opsv2_add_resp_roundtrip(resp: AddRaftVoterResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(64)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: AddRaftVoterResponse = AddRaftVoterResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+priv fn opsv2_remove_req_roundtrip(req: RemoveRaftVoterRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(64)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: RemoveRaftVoterRequest = RemoveRaftVoterRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn opsv2_remove_resp_roundtrip(resp: RemoveRaftVoterResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(64)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: RemoveRaftVoterResponse = RemoveRaftVoterResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+priv fn opsv2_alter_req_roundtrip(req: AlterShareGroupOffsetsRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(128)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: AlterShareGroupOffsetsRequest = AlterShareGroupOffsetsRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn opsv2_alter_resp_roundtrip(resp: AlterShareGroupOffsetsResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(256)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: AlterShareGroupOffsetsResponse = AlterShareGroupOffsetsResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+priv fn opsv2_delete_req_roundtrip(req: DeleteShareGroupOffsetsRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(128)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: DeleteShareGroupOffsetsRequest = DeleteShareGroupOffsetsRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn opsv2_delete_resp_roundtrip(resp: DeleteShareGroupOffsetsResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(256)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: DeleteShareGroupOffsetsResponse = DeleteShareGroupOffsetsResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+priv fn opsv2_add_req_sample() -> AddRaftVoterRequest {
+    let listeners: Vec<RaftVoterListener> = []
+    listeners.push(RaftVoterListener { name: "l1", host: "h1", port: 9092 })
+    listeners.push(RaftVoterListener { name: "l2", host: "h2", port: 65535 })
+    AddRaftVoterRequest {
+        cluster_id: .Some("c1")
+        timeout_ms: 5000
+        voter_id: 7
+        voter_directory_id: sample_uuid()
+        listeners
+    }
+}
+
+priv fn opsv2_add_resp_sample() -> AddRaftVoterResponse {
+    AddRaftVoterResponse { throttle_time_ms: 7, error_code: 0, error_message: .Some("ok") }
+}
+
+priv fn opsv2_remove_req_sample() -> RemoveRaftVoterRequest {
+    RemoveRaftVoterRequest {
+        cluster_id: .Some("c1")
+        timeout_ms: 2000
+        voter_id: 3
+        voter_directory_id: sample_uuid()
+    }
+}
+
+priv fn opsv2_remove_resp_sample() -> RemoveRaftVoterResponse {
+    RemoveRaftVoterResponse { throttle_time_ms: 9, error_code: 42, error_message: .Some("gone") }
+}
+
+priv fn opsv2_alter_req_sample() -> AlterShareGroupOffsetsRequest {
+    let p1: Vec<AlterShareGroupOffsetsRequestPartition> = []
+    p1.push(AlterShareGroupOffsetsRequestPartition { partition_index: 0, start_offset: 100 })
+    p1.push(AlterShareGroupOffsetsRequestPartition { partition_index: 1, start_offset: 200 })
+    let topics: Vec<AlterShareGroupOffsetsRequestTopic> = []
+    topics.push(AlterShareGroupOffsetsRequestTopic { topic_name: "t1", partitions: p1 })
+    topics.push(AlterShareGroupOffsetsRequestTopic { topic_name: "t2", partitions: [] })
+    AlterShareGroupOffsetsRequest { group_id: "g1", topics }
+}
+
+priv fn opsv2_alter_resp_sample() -> AlterShareGroupOffsetsResponse {
+    let p1: Vec<AlterShareGroupOffsetsResponsePartition> = []
+    p1.push(AlterShareGroupOffsetsResponsePartition {
+        partition_index: 0
+        error_code: 0
+        error_message: .None
+    })
+    p1.push(AlterShareGroupOffsetsResponsePartition {
+        partition_index: 1
+        error_code: 42
+        error_message: .Some("bad")
+    })
+    let responses: Vec<AlterShareGroupOffsetsResponseTopic> = []
+    responses.push(AlterShareGroupOffsetsResponseTopic {
+        topic_name: "t1"
+        topic_id: sample_uuid()
+        partitions: p1
+    })
+    responses.push(AlterShareGroupOffsetsResponseTopic {
+        topic_name: "t2"
+        topic_id: uuid2()
+        partitions: []
+    })
+    AlterShareGroupOffsetsResponse {
+        throttle_time_ms: 11
+        error_code: 0
+        error_message: .None
+        responses
+    }
+}
+
+priv fn opsv2_delete_req_sample() -> DeleteShareGroupOffsetsRequest {
+    let topics: Vec<DeleteShareGroupOffsetsRequestTopic> = []
+    topics.push(DeleteShareGroupOffsetsRequestTopic { topic_name: "t1" })
+    topics.push(DeleteShareGroupOffsetsRequestTopic { topic_name: "t2" })
+    DeleteShareGroupOffsetsRequest { group_id: "g1", topics }
+}
+
+priv fn opsv2_delete_resp_sample() -> DeleteShareGroupOffsetsResponse {
+    let responses: Vec<DeleteShareGroupOffsetsResponseTopic> = []
+    responses.push(DeleteShareGroupOffsetsResponseTopic {
+        topic_name: "t1"
+        topic_id: sample_uuid()
+        error_code: 0
+        error_message: .None
+    })
+    responses.push(DeleteShareGroupOffsetsResponseTopic {
+        topic_name: "t2"
+        topic_id: uuid2()
+        error_code: 42
+        error_message: .Some("missing")
+    })
+    DeleteShareGroupOffsetsResponse {
+        throttle_time_ms: 11
+        error_code: 0
+        error_message: .None
+        responses
+    }
+}
+
+priv fn opsv2_known_error(k: ProtoErrorKind) -> bool {
+    match k {
+        .Truncated | .InvalidVarint | .InvalidUtf8 | .InvalidLength | .InvalidBool | .InvalidTaggedFields => true
+        _ => false
+    }
+}
+
+priv fn opsv2_fuzz_add_req(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = AddRaftVoterRequest.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !opsv2_known_error(kind) } }
+    !bad
+}
+
+priv fn opsv2_fuzz_add_resp(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = AddRaftVoterResponse.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !opsv2_known_error(kind) } }
+    !bad
+}
+
+priv fn opsv2_fuzz_remove_req(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = RemoveRaftVoterRequest.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !opsv2_known_error(kind) } }
+    !bad
+}
+
+priv fn opsv2_fuzz_remove_resp(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = RemoveRaftVoterResponse.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !opsv2_known_error(kind) } }
+    !bad
+}
+
+priv fn opsv2_fuzz_alter_req(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = AlterShareGroupOffsetsRequest.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !opsv2_known_error(kind) } }
+    !bad
+}
+
+priv fn opsv2_fuzz_alter_resp(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = AlterShareGroupOffsetsResponse.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !opsv2_known_error(kind) } }
+    !bad
+}
+
+priv fn opsv2_fuzz_delete_req(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = DeleteShareGroupOffsetsRequest.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !opsv2_known_error(kind) } }
+    !bad
+}
+
+priv fn opsv2_fuzz_delete_resp(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = DeleteShareGroupOffsetsResponse.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !opsv2_known_error(kind) } }
+    !bad
+}
+
+@budget(max_heap_allocs: 0)
+priv fn opsv2_bomb_add_req(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .TrailingBytes
+    try { let _ = AddRaftVoterRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn opsv2_bomb_add_resp(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .TrailingBytes
+    try { let _ = AddRaftVoterResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn opsv2_bomb_remove_req(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .TrailingBytes
+    try { let _ = RemoveRaftVoterRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn opsv2_bomb_remove_resp(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .TrailingBytes
+    try { let _ = RemoveRaftVoterResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn opsv2_bomb_alter_req(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .TrailingBytes
+    try { let _ = AlterShareGroupOffsetsRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn opsv2_bomb_alter_resp(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .TrailingBytes
+    try { let _ = AlterShareGroupOffsetsResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn opsv2_bomb_delete_req(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .TrailingBytes
+    try { let _ = DeleteShareGroupOffsetsRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn opsv2_bomb_delete_resp(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .TrailingBytes
+    try { let _ = DeleteShareGroupOffsetsResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+priv fn opsv2_prefix_zeros(n: u32, tail: [u8]) -> Vec<u8> {
+    let w = WireWriter.with_capacity(n.to_u64() + tail.len())
+    let i: u32 = 0
+    while i < n {
+        w.write_u8(0)
+        i += 1
+    }
+    w.write_raw(tail)
+    w.into_vec()
+}
+
+test "ops v2 api keys and flexible headers" {
+    assert API_ADD_RAFT_VOTER == 80
+    assert API_REMOVE_RAFT_VOTER == 81
+    assert API_ALTER_SHARE_GROUP_OFFSETS == 91
+    assert API_DELETE_SHARE_GROUP_OFFSETS == 92
+
+    let versions: Vec<i16> = []
+    versions.push(0)
+    versions.push(1)
+    for v in versions {
+        assert is_flexible_version(API_ADD_RAFT_VOTER, v)
+        assert is_flexible_version(API_REMOVE_RAFT_VOTER, v)
+        assert is_flexible_version(API_ALTER_SHARE_GROUP_OFFSETS, v)
+        assert is_flexible_version(API_DELETE_SHARE_GROUP_OFFSETS, v)
+        assert request_header_version(API_ADD_RAFT_VOTER, v) == 2
+        assert request_header_version(API_REMOVE_RAFT_VOTER, v) == 2
+        assert request_header_version(API_ALTER_SHARE_GROUP_OFFSETS, v) == 2
+        assert request_header_version(API_DELETE_SHARE_GROUP_OFFSETS, v) == 2
+        assert response_header_version(API_ADD_RAFT_VOTER, v) == 1
+        assert response_header_version(API_REMOVE_RAFT_VOTER, v) == 1
+        assert response_header_version(API_ALTER_SHARE_GROUP_OFFSETS, v) == 1
+        assert response_header_version(API_DELETE_SHARE_GROUP_OFFSETS, v) == 1
+    }
+}
+
+test "add and remove raft voter roundtrip" {
+    let add_req = opsv2_add_req_sample()
+    assert opsv2_add_req_roundtrip(add_req, 0)?
+    let listeners: Vec<RaftVoterListener> = []
+    listeners.push(RaftVoterListener { name: "", host: "", port: 0 })
+    let add_edge = AddRaftVoterRequest {
+        cluster_id: .Some("")
+        timeout_ms: -2147483648
+        voter_id: 2147483647
+        voter_directory_id: Uuid.zero()
+        listeners
+    }
+    assert opsv2_add_req_roundtrip(add_edge, 0)?
+    let add_null = AddRaftVoterRequest {
+        cluster_id: .None
+        timeout_ms: 0
+        voter_id: -1
+        voter_directory_id: uuid2()
+        listeners: []
+    }
+    assert opsv2_add_req_roundtrip(add_null, 0)?
+
+    let add_resp = opsv2_add_resp_sample()
+    assert opsv2_add_resp_roundtrip(add_resp, 0)?
+    let add_resp_null = AddRaftVoterResponse {
+        throttle_time_ms: -1
+        error_code: 42
+        error_message: .None
+    }
+    assert opsv2_add_resp_roundtrip(add_resp_null, 0)?
+    let add_resp_empty = AddRaftVoterResponse {
+        throttle_time_ms: 2147483647
+        error_code: -1
+        error_message: .Some("")
+    }
+    assert opsv2_add_resp_roundtrip(add_resp_empty, 0)?
+
+    let remove_req = opsv2_remove_req_sample()
+    assert opsv2_remove_req_roundtrip(remove_req, 0)?
+    let remove_edge = RemoveRaftVoterRequest {
+        cluster_id: .Some("")
+        timeout_ms: -1
+        voter_id: -2147483648
+        voter_directory_id: Uuid.zero()
+    }
+    assert opsv2_remove_req_roundtrip(remove_edge, 0)?
+    let remove_null = RemoveRaftVoterRequest {
+        cluster_id: .None
+        timeout_ms: 2147483647
+        voter_id: 2147483647
+        voter_directory_id: uuid2()
+    }
+    assert opsv2_remove_req_roundtrip(remove_null, 0)?
+
+    let remove_resp = opsv2_remove_resp_sample()
+    assert opsv2_remove_resp_roundtrip(remove_resp, 0)?
+    let remove_resp_null = RemoveRaftVoterResponse {
+        throttle_time_ms: 0
+        error_code: 0
+        error_message: .None
+    }
+    assert opsv2_remove_resp_roundtrip(remove_resp_null, 0)?
+    let remove_resp_empty = RemoveRaftVoterResponse {
+        throttle_time_ms: 2147483647
+        error_code: -1
+        error_message: .Some("")
+    }
+    assert opsv2_remove_resp_roundtrip(remove_resp_empty, 0)?
+}
+
+test "alter and delete share group offsets roundtrip" {
+    let alter_req = opsv2_alter_req_sample()
+    assert opsv2_alter_req_roundtrip(alter_req, 0)?
+    let empty_alter = AlterShareGroupOffsetsRequest { group_id: "", topics: [] }
+    assert opsv2_alter_req_roundtrip(empty_alter, 0)?
+    let edge_parts: Vec<AlterShareGroupOffsetsRequestPartition> = []
+    edge_parts.push(AlterShareGroupOffsetsRequestPartition { partition_index: -1, start_offset: -1 })
+    edge_parts.push(AlterShareGroupOffsetsRequestPartition {
+        partition_index: 2147483647
+        start_offset: 9223372036854775807
+    })
+    let edge_topics: Vec<AlterShareGroupOffsetsRequestTopic> = []
+    edge_topics.push(AlterShareGroupOffsetsRequestTopic { topic_name: "", partitions: edge_parts })
+    edge_topics.push(AlterShareGroupOffsetsRequestTopic { topic_name: "t", partitions: [] })
+    let alter_edge = AlterShareGroupOffsetsRequest { group_id: "g", topics: edge_topics }
+    assert opsv2_alter_req_roundtrip(alter_edge, 0)?
+
+    let alter_resp = opsv2_alter_resp_sample()
+    assert opsv2_alter_resp_roundtrip(alter_resp, 0)?
+    let empty_alter_resp = AlterShareGroupOffsetsResponse {
+        throttle_time_ms: 0
+        error_code: 0
+        error_message: .None
+        responses: []
+    }
+    assert opsv2_alter_resp_roundtrip(empty_alter_resp, 0)?
+    let top_error = AlterShareGroupOffsetsResponse {
+        throttle_time_ms: -1
+        error_code: 42
+        error_message: .Some("top")
+        responses: []
+    }
+    assert opsv2_alter_resp_roundtrip(top_error, 0)?
+    let edge_resp_parts: Vec<AlterShareGroupOffsetsResponsePartition> = []
+    edge_resp_parts.push(AlterShareGroupOffsetsResponsePartition {
+        partition_index: -1
+        error_code: -1
+        error_message: .Some("")
+    })
+    let edge_resp_topics: Vec<AlterShareGroupOffsetsResponseTopic> = []
+    edge_resp_topics.push(AlterShareGroupOffsetsResponseTopic {
+        topic_name: ""
+        topic_id: Uuid.zero()
+        partitions: edge_resp_parts
+    })
+    let alter_resp_edge = AlterShareGroupOffsetsResponse {
+        throttle_time_ms: 2147483647
+        error_code: 0
+        error_message: .Some("")
+        responses: edge_resp_topics
+    }
+    assert opsv2_alter_resp_roundtrip(alter_resp_edge, 0)?
+
+    let delete_req = opsv2_delete_req_sample()
+    assert opsv2_delete_req_roundtrip(delete_req, 0)?
+    let empty_delete = DeleteShareGroupOffsetsRequest { group_id: "", topics: [] }
+    assert opsv2_delete_req_roundtrip(empty_delete, 0)?
+    let delete_topics: Vec<DeleteShareGroupOffsetsRequestTopic> = []
+    delete_topics.push(DeleteShareGroupOffsetsRequestTopic { topic_name: "" })
+    delete_topics.push(DeleteShareGroupOffsetsRequestTopic { topic_name: "t" })
+    let delete_edge = DeleteShareGroupOffsetsRequest { group_id: "g", topics: delete_topics }
+    assert opsv2_delete_req_roundtrip(delete_edge, 0)?
+
+    let delete_resp = opsv2_delete_resp_sample()
+    assert opsv2_delete_resp_roundtrip(delete_resp, 0)?
+    let empty_delete_resp = DeleteShareGroupOffsetsResponse {
+        throttle_time_ms: 0
+        error_code: 0
+        error_message: .None
+        responses: []
+    }
+    assert opsv2_delete_resp_roundtrip(empty_delete_resp, 0)?
+    let delete_top_error = DeleteShareGroupOffsetsResponse {
+        throttle_time_ms: 2147483647
+        error_code: 42
+        error_message: .Some("err")
+        responses: []
+    }
+    assert opsv2_delete_resp_roundtrip(delete_top_error, 0)?
+    let delete_resp_topics: Vec<DeleteShareGroupOffsetsResponseTopic> = []
+    delete_resp_topics.push(DeleteShareGroupOffsetsResponseTopic {
+        topic_name: ""
+        topic_id: Uuid.zero()
+        error_code: -1
+        error_message: .Some("")
+    })
+    let delete_resp_edge = DeleteShareGroupOffsetsResponse {
+        throttle_time_ms: -1
+        error_code: 0
+        error_message: .Some("")
+        responses: delete_resp_topics
+    }
+    assert opsv2_delete_resp_roundtrip(delete_resp_edge, 0)?
+}
+
+test "ops v2 exact wire bytes" {
+    let listeners: Vec<RaftVoterListener> = []
+    listeners.push(RaftVoterListener { name: "l1", host: "h1", port: 9092 })
+    let add_req = AddRaftVoterRequest {
+        cluster_id: .Some("c1")
+        timeout_ms: 5000
+        voter_id: 7
+        voter_directory_id: sample_uuid()
+        listeners
+    }
+    let aw0 = WireWriter.new()
+    add_req.encode(mut aw0, 0)
+    assert aw0.into_vec() == b"\x03c1\x00\x00\x13\x88\x00\x00\x00\x07\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x02\x03l1\x03h1#\x84\x00\x00"
+
+    let add_resp = AddRaftVoterResponse { throttle_time_ms: 7, error_code: 0, error_message: .Some("err") }
+    let aw1 = WireWriter.new()
+    add_resp.encode(mut aw1, 0)
+    assert aw1.into_vec() == b"\x00\x00\x00\x07\x00\x00\x04err\x00"
+
+    let remove_req = RemoveRaftVoterRequest {
+        cluster_id: .Some("c1")
+        timeout_ms: 2000
+        voter_id: 3
+        voter_directory_id: sample_uuid()
+    }
+    let rw0 = WireWriter.new()
+    remove_req.encode(mut rw0, 0)
+    assert rw0.into_vec() == b"\x03c1\x00\x00\x07\xd0\x00\x00\x00\x03\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x00"
+
+    let remove_resp = RemoveRaftVoterResponse { throttle_time_ms: 9, error_code: 42, error_message: .Some("bad") }
+    let rw1 = WireWriter.new()
+    remove_resp.encode(mut rw1, 0)
+    assert rw1.into_vec() == b"\x00\x00\x00\x09\x00\x2a\x04bad\x00"
+
+    let alter_parts: Vec<AlterShareGroupOffsetsRequestPartition> = []
+    alter_parts.push(AlterShareGroupOffsetsRequestPartition { partition_index: 0, start_offset: 100 })
+    alter_parts.push(AlterShareGroupOffsetsRequestPartition { partition_index: 1, start_offset: 200 })
+    let alter_topics: Vec<AlterShareGroupOffsetsRequestTopic> = []
+    alter_topics.push(AlterShareGroupOffsetsRequestTopic { topic_name: "t1", partitions: alter_parts })
+    let alter_req = AlterShareGroupOffsetsRequest { group_id: "g1", topics: alter_topics }
+    let aw2 = WireWriter.new()
+    alter_req.encode(mut aw2, 0)
+    assert aw2.into_vec() == b"\x03g1\x02\x03t1\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00d\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\xc8\x00\x00\x00"
+
+    let alter_resp_parts: Vec<AlterShareGroupOffsetsResponsePartition> = []
+    alter_resp_parts.push(AlterShareGroupOffsetsResponsePartition {
+        partition_index: 0
+        error_code: 0
+        error_message: .None
+    })
+    let alter_resp_topics: Vec<AlterShareGroupOffsetsResponseTopic> = []
+    alter_resp_topics.push(AlterShareGroupOffsetsResponseTopic {
+        topic_name: "t1"
+        topic_id: sample_uuid()
+        partitions: alter_resp_parts
+    })
+    let alter_resp = AlterShareGroupOffsetsResponse {
+        throttle_time_ms: 11
+        error_code: 0
+        error_message: .None
+        responses: alter_resp_topics
+    }
+    let aw3 = WireWriter.new()
+    alter_resp.encode(mut aw3, 0)
+    assert aw3.into_vec() == b"\x00\x00\x00\x0b\x00\x00\x00\x02\x03t1\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+
+    let delete_topics: Vec<DeleteShareGroupOffsetsRequestTopic> = []
+    delete_topics.push(DeleteShareGroupOffsetsRequestTopic { topic_name: "t1" })
+    let delete_req = DeleteShareGroupOffsetsRequest { group_id: "g1", topics: delete_topics }
+    let dw0 = WireWriter.new()
+    delete_req.encode(mut dw0, 0)
+    assert dw0.into_vec() == b"\x03g1\x02\x03t1\x00\x00"
+
+    let delete_resp_topics: Vec<DeleteShareGroupOffsetsResponseTopic> = []
+    delete_resp_topics.push(DeleteShareGroupOffsetsResponseTopic {
+        topic_name: "t1"
+        topic_id: sample_uuid()
+        error_code: 1
+        error_message: .Some("e")
+    })
+    let delete_resp = DeleteShareGroupOffsetsResponse {
+        throttle_time_ms: 11
+        error_code: 0
+        error_message: .None
+        responses: delete_resp_topics
+    }
+    let dw1 = WireWriter.new()
+    delete_resp.encode(mut dw1, 0)
+    assert dw1.into_vec() == b"\x00\x00\x00\x0b\x00\x00\x00\x02\x03t1\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x00\x01\x02e\x00\x00"
+}
+
+test "ops v2 malformed wire errors" {
+    let r0 = WireReader.new(b"\x02\xff")
+    let tailbird: ProtoErrorKind = .TrailingBytes
+    try { let _ = AddRaftVoterRequest.decode(mut r0, 0)? } catch { ProtoError { kind, .. } => { tailbird = kind } }
+    assert tailbird == .InvalidUtf8
+
+    let r1 = WireReader.new(b"\x00\x00")
+    let k1: ProtoErrorKind = .TrailingBytes
+    try { let _ = AddRaftVoterResponse.decode(mut r1, 0)? } catch { ProtoError { kind, .. } => { k1 = kind } }
+    assert k1 == .Truncated
+
+    let r2 = WireReader.new(b"\x02\xff")
+    let k2: ProtoErrorKind = .TrailingBytes
+    try { let _ = RemoveRaftVoterRequest.decode(mut r2, 0)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .InvalidUtf8
+
+    let r3 = WireReader.new(opsv2_prefix_zeros(6, b"\xff\xff\xff\xff\xff"))
+    let k3: ProtoErrorKind = .TrailingBytes
+    try { let _ = RemoveRaftVoterResponse.decode(mut r3, 0)? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .InvalidVarint
+
+    let r4 = WireReader.new(opsv2_prefix_zeros(25, b"\x02\x01\x00\x00"))
+    let k4: ProtoErrorKind = .TrailingBytes
+    try { let _ = RemoveRaftVoterRequest.decode(mut r4, 0)? } catch { ProtoError { kind, .. } => { k4 = kind } }
+    assert k4 == .InvalidTaggedFields
+
+    let r5 = WireReader.new(b"\xff\xff\xff\xff\xff")
+    let k5: ProtoErrorKind = .TrailingBytes
+    try { let _ = AlterShareGroupOffsetsRequest.decode(mut r5, 0)? } catch { ProtoError { kind, .. } => { k5 = kind } }
+    assert k5 == .InvalidVarint
+
+    let r6 = WireReader.new(b"\x01\x00")
+    let k6: ProtoErrorKind = .TrailingBytes
+    try { let _ = AlterShareGroupOffsetsRequest.decode(mut r6, 0)? } catch { ProtoError { kind, .. } => { k6 = kind } }
+    assert k6 == .InvalidLength
+
+    let r7 = WireReader.new(b"\x01\x02\x01\x00")
+    let k7: ProtoErrorKind = .TrailingBytes
+    try { let _ = AlterShareGroupOffsetsRequest.decode(mut r7, 0)? } catch { ProtoError { kind, .. } => { k7 = kind } }
+    assert k7 == .InvalidLength
+
+    let r8 = WireReader.new(b"\x00\x00")
+    let k8: ProtoErrorKind = .TrailingBytes
+    try { let _ = AlterShareGroupOffsetsResponse.decode(mut r8, 0)? } catch { ProtoError { kind, .. } => { k8 = kind } }
+    assert k8 == .Truncated
+
+    let r9 = WireReader.new(opsv2_prefix_zeros(7, b"\x02\x02\xff"))
+    let k9: ProtoErrorKind = .TrailingBytes
+    try { let _ = AlterShareGroupOffsetsResponse.decode(mut r9, 0)? } catch { ProtoError { kind, .. } => { k9 = kind } }
+    assert k9 == .InvalidUtf8
+
+    let r10 = WireReader.new(b"\x01\x00")
+    let k10: ProtoErrorKind = .TrailingBytes
+    try { let _ = DeleteShareGroupOffsetsRequest.decode(mut r10, 0)? } catch { ProtoError { kind, .. } => { k10 = kind } }
+    assert k10 == .InvalidLength
+
+    let r11 = WireReader.new(b"\x01\x01\x02\x01\x00\x00")
+    let k11: ProtoErrorKind = .TrailingBytes
+    try { let _ = DeleteShareGroupOffsetsRequest.decode(mut r11, 0)? } catch { ProtoError { kind, .. } => { k11 = kind } }
+    assert k11 == .InvalidTaggedFields
+
+    let r12 = WireReader.new(opsv2_prefix_zeros(7, b"\x00"))
+    let k12: ProtoErrorKind = .TrailingBytes
+    try { let _ = DeleteShareGroupOffsetsResponse.decode(mut r12, 0)? } catch { ProtoError { kind, .. } => { k12 = kind } }
+    assert k12 == .InvalidLength
+
+    let r13 = WireReader.new(opsv2_prefix_zeros(7, b"\x02\x02\xff"))
+    let k13: ProtoErrorKind = .TrailingBytes
+    try { let _ = DeleteShareGroupOffsetsResponse.decode(mut r13, 0)? } catch { ProtoError { kind, .. } => { k13 = kind } }
+    assert k13 == .InvalidUtf8
+
+    let r14 = WireReader.new(opsv2_prefix_zeros(6, b"\x00\x02\x01\x00\x00"))
+    let k14: ProtoErrorKind = .TrailingBytes
+    try { let _ = AddRaftVoterResponse.decode(mut r14, 0)? } catch { ProtoError { kind, .. } => { k14 = kind } }
+    assert k14 == .InvalidTaggedFields
+
+    let r15 = WireReader.new(opsv2_prefix_zeros(25, b"\x01\x02\x01\x00\x00"))
+    let k15: ProtoErrorKind = .TrailingBytes
+    try { let _ = AddRaftVoterRequest.decode(mut r15, 0)? } catch { ProtoError { kind, .. } => { k15 = kind } }
+    assert k15 == .InvalidTaggedFields
+
+    let nw = WireWriter.with_capacity(64)
+    nw.write_i32(0)
+    nw.write_i16(0)
+    nw.write_u8(0)
+    nw.write_uvarint32(2)
+    nw.write_compact_string("t")
+    nw.write_uuid(Uuid.zero())
+    nw.write_i16(0)
+    nw.write_u8(2)
+    nw.write_u8(0xff)
+    let nested_bad: Vec<u8> = nw.into_vec()
+    let r16 = WireReader.new(nested_bad)
+    let k16: ProtoErrorKind = .TrailingBytes
+    try { let _ = DeleteShareGroupOffsetsResponse.decode(mut r16, 0)? } catch { ProtoError { kind, .. } => { k16 = kind } }
+    assert k16 == .InvalidUtf8
+}
+
+test "ops v2 truncated prefixes for all decoders" {
+    let add_req = opsv2_add_req_sample()
+    assert add_req.listeners.len() == 2
+    let aw0 = WireWriter.with_capacity(128)
+    add_req.encode(mut aw0, 0)
+    let add_req_data: Vec<u8> = aw0.into_vec()
+    let add_req_cut: u64 = 0
+    while add_req_cut < add_req_data.len() {
+        let prefix: Vec<u8> = std.slice.to_vec(add_req_data[0..add_req_cut])
+        let r = WireReader.new(prefix)
+        let k: ProtoErrorKind = .UnsupportedApi
+        try { let _ = AddRaftVoterRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+        assert k != .UnsupportedApi && k != .TrailingBytes
+        add_req_cut += 1
+    }
+
+    let add_resp = opsv2_add_resp_sample()
+    let aw1 = WireWriter.with_capacity(64)
+    add_resp.encode(mut aw1, 0)
+    let add_resp_data: Vec<u8> = aw1.into_vec()
+    let add_resp_cut: u64 = 0
+    while add_resp_cut < add_resp_data.len() {
+        let prefix: Vec<u8> = std.slice.to_vec(add_resp_data[0..add_resp_cut])
+        let r = WireReader.new(prefix)
+        let k: ProtoErrorKind = .UnsupportedApi
+        try { let _ = AddRaftVoterResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+        assert k != .UnsupportedApi && k != .TrailingBytes
+        add_resp_cut += 1
+    }
+
+    let remove_req = opsv2_remove_req_sample()
+    let rw0 = WireWriter.with_capacity(64)
+    remove_req.encode(mut rw0, 0)
+    let remove_req_data: Vec<u8> = rw0.into_vec()
+    let remove_req_cut: u64 = 0
+    while remove_req_cut < remove_req_data.len() {
+        let prefix: Vec<u8> = std.slice.to_vec(remove_req_data[0..remove_req_cut])
+        let r = WireReader.new(prefix)
+        let k: ProtoErrorKind = .UnsupportedApi
+        try { let _ = RemoveRaftVoterRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+        assert k != .UnsupportedApi && k != .TrailingBytes
+        remove_req_cut += 1
+    }
+
+    let remove_resp = opsv2_remove_resp_sample()
+    let rw1 = WireWriter.with_capacity(64)
+    remove_resp.encode(mut rw1, 0)
+    let remove_resp_data: Vec<u8> = rw1.into_vec()
+    let remove_resp_cut: u64 = 0
+    while remove_resp_cut < remove_resp_data.len() {
+        let prefix: Vec<u8> = std.slice.to_vec(remove_resp_data[0..remove_resp_cut])
+        let r = WireReader.new(prefix)
+        let k: ProtoErrorKind = .UnsupportedApi
+        try { let _ = RemoveRaftVoterResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+        assert k != .UnsupportedApi && k != .TrailingBytes
+        remove_resp_cut += 1
+    }
+
+    let alter_req = opsv2_alter_req_sample()
+    let aw2 = WireWriter.with_capacity(128)
+    alter_req.encode(mut aw2, 0)
+    let alter_req_data: Vec<u8> = aw2.into_vec()
+    let alter_req_cut: u64 = 0
+    while alter_req_cut < alter_req_data.len() {
+        let prefix: Vec<u8> = std.slice.to_vec(alter_req_data[0..alter_req_cut])
+        let r = WireReader.new(prefix)
+        let k: ProtoErrorKind = .UnsupportedApi
+        try { let _ = AlterShareGroupOffsetsRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+        assert k != .UnsupportedApi && k != .TrailingBytes
+        alter_req_cut += 1
+    }
+
+    let alter_resp = opsv2_alter_resp_sample()
+    let aw3 = WireWriter.with_capacity(256)
+    alter_resp.encode(mut aw3, 0)
+    let alter_resp_data: Vec<u8> = aw3.into_vec()
+    let alter_resp_cut: u64 = 0
+    while alter_resp_cut < alter_resp_data.len() {
+        let prefix: Vec<u8> = std.slice.to_vec(alter_resp_data[0..alter_resp_cut])
+        let r = WireReader.new(prefix)
+        let k: ProtoErrorKind = .UnsupportedApi
+        try { let _ = AlterShareGroupOffsetsResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+        assert k != .UnsupportedApi && k != .TrailingBytes
+        alter_resp_cut += 1
+    }
+
+    let delete_req = opsv2_delete_req_sample()
+    let dw0 = WireWriter.with_capacity(128)
+    delete_req.encode(mut dw0, 0)
+    let delete_req_data: Vec<u8> = dw0.into_vec()
+    let delete_req_cut: u64 = 0
+    while delete_req_cut < delete_req_data.len() {
+        let prefix: Vec<u8> = std.slice.to_vec(delete_req_data[0..delete_req_cut])
+        let r = WireReader.new(prefix)
+        let k: ProtoErrorKind = .UnsupportedApi
+        try { let _ = DeleteShareGroupOffsetsRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+        assert k != .UnsupportedApi && k != .TrailingBytes
+        delete_req_cut += 1
+    }
+
+    let delete_resp = opsv2_delete_resp_sample()
+    let dw1 = WireWriter.with_capacity(256)
+    delete_resp.encode(mut dw1, 0)
+    let delete_resp_data: Vec<u8> = dw1.into_vec()
+    let delete_resp_cut: u64 = 0
+    while delete_resp_cut < delete_resp_data.len() {
+        let prefix: Vec<u8> = std.slice.to_vec(delete_resp_data[0..delete_resp_cut])
+        let r = WireReader.new(prefix)
+        let k: ProtoErrorKind = .UnsupportedApi
+        try { let _ = DeleteShareGroupOffsetsResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+        assert k != .UnsupportedApi && k != .TrailingBytes
+        delete_resp_cut += 1
+    }
+}
+
+test "ops v2 byte mutation fuzz" {
+    let add_req = opsv2_add_req_sample()
+    assert add_req.listeners.len() == 2
+    let aw0 = WireWriter.with_capacity(128)
+    add_req.encode(mut aw0, 0)
+    let add_req_data: Vec<u8> = aw0.into_vec()
+    let add_req_i: u64 = 0
+    while add_req_i < add_req_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(add_req_data)
+        m0[add_req_i] = 0x00
+        assert opsv2_fuzz_add_req(m0, 0)
+        let m1: Vec<u8> = std.slice.to_vec(add_req_data)
+        m1[add_req_i] = 0xff
+        assert opsv2_fuzz_add_req(m1, 0)
+        add_req_i += 1
+    }
+
+    let add_resp = opsv2_add_resp_sample()
+    let aw1 = WireWriter.with_capacity(64)
+    add_resp.encode(mut aw1, 0)
+    let add_resp_data: Vec<u8> = aw1.into_vec()
+    let add_resp_i: u64 = 0
+    while add_resp_i < add_resp_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(add_resp_data)
+        m0[add_resp_i] = 0x00
+        assert opsv2_fuzz_add_resp(m0, 0)
+        let m1: Vec<u8> = std.slice.to_vec(add_resp_data)
+        m1[add_resp_i] = 0xff
+        assert opsv2_fuzz_add_resp(m1, 0)
+        add_resp_i += 1
+    }
+
+    let remove_req = opsv2_remove_req_sample()
+    let rw0 = WireWriter.with_capacity(64)
+    remove_req.encode(mut rw0, 0)
+    let remove_req_data: Vec<u8> = rw0.into_vec()
+    let remove_req_i: u64 = 0
+    while remove_req_i < remove_req_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(remove_req_data)
+        m0[remove_req_i] = 0x00
+        assert opsv2_fuzz_remove_req(m0, 0)
+        let m1: Vec<u8> = std.slice.to_vec(remove_req_data)
+        m1[remove_req_i] = 0xff
+        assert opsv2_fuzz_remove_req(m1, 0)
+        remove_req_i += 1
+    }
+
+    let remove_resp = opsv2_remove_resp_sample()
+    let rw1 = WireWriter.with_capacity(64)
+    remove_resp.encode(mut rw1, 0)
+    let remove_resp_data: Vec<u8> = rw1.into_vec()
+    let remove_resp_i: u64 = 0
+    while remove_resp_i < remove_resp_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(remove_resp_data)
+        m0[remove_resp_i] = 0x00
+        assert opsv2_fuzz_remove_resp(m0, 0)
+        let m1: Vec<u8> = std.slice.to_vec(remove_resp_data)
+        m1[remove_resp_i] = 0xff
+        assert opsv2_fuzz_remove_resp(m1, 0)
+        remove_resp_i += 1
+    }
+
+    let alter_req = opsv2_alter_req_sample()
+    let aw2 = WireWriter.with_capacity(128)
+    alter_req.encode(mut aw2, 0)
+    let alter_req_data: Vec<u8> = aw2.into_vec()
+    let alter_req_i: u64 = 0
+    while alter_req_i < alter_req_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(alter_req_data)
+        m0[alter_req_i] = 0x00
+        assert opsv2_fuzz_alter_req(m0, 0)
+        let m1: Vec<u8> = std.slice.to_vec(alter_req_data)
+        m1[alter_req_i] = 0xff
+        assert opsv2_fuzz_alter_req(m1, 0)
+        alter_req_i += 1
+    }
+
+    let alter_resp = opsv2_alter_resp_sample()
+    let aw3 = WireWriter.with_capacity(256)
+    alter_resp.encode(mut aw3, 0)
+    let alter_resp_data: Vec<u8> = aw3.into_vec()
+    let alter_resp_i: u64 = 0
+    while alter_resp_i < alter_resp_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(alter_resp_data)
+        m0[alter_resp_i] = 0x00
+        assert opsv2_fuzz_alter_resp(m0, 0)
+        let m1: Vec<u8> = std.slice.to_vec(alter_resp_data)
+        m1[alter_resp_i] = 0xff
+        assert opsv2_fuzz_alter_resp(m1, 0)
+        alter_resp_i += 1
+    }
+
+    let delete_req = opsv2_delete_req_sample()
+    let dw0 = WireWriter.with_capacity(128)
+    delete_req.encode(mut dw0, 0)
+    let delete_req_data: Vec<u8> = dw0.into_vec()
+    let delete_req_i: u64 = 0
+    while delete_req_i < delete_req_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(delete_req_data)
+        m0[delete_req_i] = 0x00
+        assert opsv2_fuzz_delete_req(m0, 0)
+        let m1: Vec<u8> = std.slice.to_vec(delete_req_data)
+        m1[delete_req_i] = 0xff
+        assert opsv2_fuzz_delete_req(m1, 0)
+        delete_req_i += 1
+    }
+
+    let delete_resp = opsv2_delete_resp_sample()
+    let dw1 = WireWriter.with_capacity(256)
+    delete_resp.encode(mut dw1, 0)
+    let delete_resp_data: Vec<u8> = dw1.into_vec()
+    let delete_resp_i: u64 = 0
+    while delete_resp_i < delete_resp_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(delete_resp_data)
+        m0[delete_resp_i] = 0x00
+        assert opsv2_fuzz_delete_resp(m0, 0)
+        let m1: Vec<u8> = std.slice.to_vec(delete_resp_data)
+        m1[delete_resp_i] = 0xff
+        assert opsv2_fuzz_delete_resp(m1, 0)
+        delete_resp_i += 1
+    }
+}
+
+test "ops v2 absurd lengths fail without allocation" {
+    let w = WireWriter.new()
+    w.write_uvarint32(4294967295)
+    let z: u32 = 0
+    while z < 15 {
+        w.write_u8(0)
+        z += 1
+    }
+    let compact_bomb: Vec<u8> = w.into_vec()
+
+    assert opsv2_bomb_add_req(opsv2_prefix_zeros(25, compact_bomb.clone())) == .InvalidLength
+    assert opsv2_bomb_add_resp(opsv2_prefix_zeros(6, compact_bomb.clone())) == .Truncated
+    assert opsv2_bomb_remove_req(opsv2_prefix_zeros(25, compact_bomb.clone())) == .InvalidTaggedFields
+    assert opsv2_bomb_remove_resp(opsv2_prefix_zeros(6, compact_bomb.clone())) == .Truncated
+
+    let aw = WireWriter.with_capacity(32)
+    aw.write_u8(1)
+    aw.write_raw(compact_bomb.clone())
+    let alter_req_bomb: Vec<u8> = aw.into_vec()
+    assert opsv2_bomb_alter_req(alter_req_bomb) == .InvalidLength
+
+    assert opsv2_bomb_alter_resp(opsv2_prefix_zeros(7, compact_bomb.clone())) == .InvalidLength
+
+    let dw = WireWriter.with_capacity(32)
+    dw.write_u8(1)
+    dw.write_raw(compact_bomb.clone())
+    let delete_req_bomb: Vec<u8> = dw.into_vec()
+    assert opsv2_bomb_delete_req(delete_req_bomb) == .InvalidLength
+
+    assert opsv2_bomb_delete_resp(opsv2_prefix_zeros(7, compact_bomb)) == .InvalidLength
+}

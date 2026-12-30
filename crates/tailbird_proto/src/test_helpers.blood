@@ -1,0 +1,56 @@
+namespace tailbird_proto
+
+priv fn req_ok(api_key: i16, ver: i16, body: RequestBody) -> bool fails { ProtoError } {
+    let header = RequestHeader { api_key, api_version: ver, correlation_id: 1234, client_id: .Some("tailbird") }
+    let req = KafkaRequest { header: header.clone(), body: body.clone() }
+    let framed: Vec<u8> = encode_request(req)
+    let len: u32 = frame_decode_len(framed[0..4])?
+    if len.to_u64() != framed.len() - 4 {
+        fail ProtoError { kind: .InvalidLength, offset: 0 }
+    }
+    let dec: KafkaRequest = decode_request(framed[4..])?
+    dec.header == header && dec.body == body
+}
+
+priv fn resp_ok(api_key: i16, ver: i16, resp: KafkaResponse) -> bool fails { ProtoError } {
+    let corr: i32 = 4321
+    let framed: Vec<u8> = encode_response(corr, api_key, ver, resp)
+    let len: u32 = frame_decode_len(framed[0..4])?
+    if len.to_u64() != framed.len() - 4 {
+        fail ProtoError { kind: .InvalidLength, offset: 0 }
+    }
+    let dec: KafkaResponse = decode_response(framed[4..], api_key, ver)?
+    if dec != resp { return false }
+    let r = WireReader.new(framed[4..])
+    let got_corr: i32 = r.read_i32()?
+    got_corr == corr
+}
+
+priv fn i32s2(a: i32, b: i32) -> Vec<i32> {
+    let v: Vec<i32> = []
+    v.push(a)
+    v.push(b)
+    v
+}
+
+priv fn i32s3(a: i32, b: i32, c: i32) -> Vec<i32> {
+    let v: Vec<i32> = []
+    v.push(a)
+    v.push(b)
+    v.push(c)
+    v
+}
+
+priv fn sample_uuid() -> Uuid {
+    Uuid.from_bytes(b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10")
+}
+
+priv fn uuid2() -> Uuid {
+    Uuid.from_bytes(b"\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20")
+}
+
+priv fn strs1(a: str) -> Vec<str> {
+    let v: Vec<str> = []
+    v.push(a.clone())
+    v
+}

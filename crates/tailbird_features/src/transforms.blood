@@ -1,0 +1,644 @@
+namespace tailbird_features
+
+@derive(Eq, Show)
+pub enum TransformRule {
+    DropIfContains { needle: str }
+    DropIfKeyPrefix { prefix: str }
+    MaskField { field: str }
+    RouteByPrefix { prefix: str, topic: str }
+    AddHeader { name: str, value: str }
+}
+
+@derive(Eq, Show)
+pub struct TransformHeader {
+    pub name: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub enum TransformOutput {
+    Emit { key: str, value: str, topic: str, headers: Vec<TransformHeader> }
+    Drop { reason: str }
+    DeadLetter { reason: str }
+}
+
+@derive(Eq, Show)
+pub struct TransformRecord {
+    pub key: str
+    pub value: str
+    pub topic: str
+    pub headers: Vec<TransformHeader>
+}
+
+@derive(Eq, Show)
+pub struct DeadLetterRecord {
+    pub pipeline: str
+    pub source_topic: str
+    pub dead_letter_topic: str
+    pub key: str
+    pub value: str
+    pub reason: str
+}
+
+@derive(Eq, Show)
+pub struct TransformPipelineSpec {
+    pub name: str = ""
+    pub source_topic: str = ""
+    pub target_topic: str = ""
+    pub dead_letter_topic: str = ""
+}
+
+@derive(Eq, Show)
+pub struct TransformPipeline {
+    pub name: str
+    pub source_topic: str
+    pub target_topic: str
+    pub dead_letter_topic: str
+    pub rules: Vec<TransformRule>
+}
+
+pub fn TransformPipeline.new(spec: TransformPipelineSpec) -> TransformPipeline {
+    TransformPipeline {
+        name: spec.name.clone(),
+        source_topic: spec.source_topic.clone(),
+        target_topic: spec.target_topic.clone(),
+        dead_letter_topic: spec.dead_letter_topic.clone(),
+        rules: [],
+    }
+}
+
+pub fn TransformPipeline.with_rule(p: TransformPipeline, rule: TransformRule) -> TransformPipeline {
+    let out = p.clone()
+    out.rules.push(rule.clone())
+    out
+}
+
+@derive(Eq, Show)
+pub struct PipelineResult {
+    pub emitted: Vec<TransformRecord>
+    pub dropped: u64
+    pub dead_lettered: u64
+    pub dead_letter_topic: str
+}
+
+priv fn mask_json_field(value: str, field: str) -> Option<str> {
+    if field.len() == 0 { return .None }
+    let n = value.len()
+    let open = skip_ws(value, 0)
+    if open >= n || value.byte(open) != 123u8 { return .None }
+    if !is_valid_json(value) { return .None }
+    let out = std.bytes.Bytes.with_capacity(value.len() + 8)
+    let masked = false
+    let cursor: u64 = 0
+    let i = open + 1
+    while i < n {
+        let k = skip_ws(value, i)
+        if k >= n { break }
+        let kb = value.byte(k)
+        if kb == 125u8 { break }
+        if kb == 44u8 {
+            i = k + 1
+            continue
+        }
+        if kb != 34u8 { break }
+        let .Some(key_end) = skip_json_string(value, k) else { break }
+        let colon = skip_ws(value, key_end)
+        if colon >= n || value.byte(colon) != 58u8 { break }
+        let val = skip_ws(value, colon + 1)
+        if val >= n { break }
+        let .Some(after) = scan_json_value_end(value, val) else { break }
+        if json_key_matches(value, k, key_end, field) {
+            if val > cursor { out.push_str_range(value, cursor, val - cursor) }
+            out.push_str("\"***\"")
+            cursor = after
+            masked = true
+        }
+        i = after
+    }
+    if !masked { return .None }
+    if cursor < n { out.push_str_range(value, cursor, n - cursor) }
+    .Some(out.into_str() ?? "")
+}
+
+@inline
+priv fn is_kv_key_boundary(c: u8) -> bool {
+    c == 59u8 || c == 38u8 || c == 44u8 || c == 32u8 || c == 10u8 || c == 13u8 || c == 9u8 || c == 63u8 || c == 35u8
+}
+
+@inline
+priv fn is_kv_value_end(c: u8) -> bool {
+    c == 59u8 || c == 38u8 || c == 44u8 || c == 32u8 || c == 10u8 || c == 13u8 || c == 9u8 || c == 35u8
+}
+
+priv fn kv_value_end(value: str, val_start: u64) -> u64 {
+    let n = value.len()
+    if val_start >= n { return val_start }
+    let first = value.byte(val_start)
+    if first == 34u8 || first == 39u8 {
+        let quote = first
+        let i = val_start + 1
+        while i < n {
+            let c = value.byte(i)
+            if c == 92u8 {
+                if i + 1 < n {
+                    i += 2
+                } else {
+                    return n
+                }
+            } else if c == quote {
+                return i + 1
+            } else {
+                i += 1
+            }
+        }
+        return n
+    }
+    let end = val_start
+    while end < n && !is_kv_value_end(value.byte(end)) { end += 1 }
+    end
+}
+
+priv fn mask_kv_field(value: str, field: str) -> Option<str> {
+    if field.len() == 0 { return .None }
+    let n = value.len()
+    let out = std.bytes.Bytes.with_capacity(n + 16)
+    let masked = false
+    let cursor: u64 = 0
+    let from: u64 = 0
+    while from < n {
+        let .Some(pos) = find_substr_from(value, field, from) else { break }
+        let eq = pos + field.len()
+        if eq >= n || value.byte(eq) != 61u8 {
+            from = pos + 1
+            continue
+        }
+        let boundary = pos == 0 || is_kv_key_boundary(value.byte(pos - 1))
+        if !boundary {
+            from = pos + 1
+            continue
+        }
+        let val_start = eq + 1
+        let end = kv_value_end(value, val_start)
+        if val_start > cursor { out.push_str_range(value, cursor, val_start - cursor) }
+        out.push_str("***")
+        cursor = end
+        masked = true
+        from = if end > pos { end } else { pos + 1 }
+    }
+    if !masked { return .None }
+    if cursor < n { out.push_str_range(value, cursor, n - cursor) }
+    .Some(out.into_str() ?? "")
+}
+
+@inline
+priv fn emit_plain(key: str, value: str) -> TransformOutput {
+    TransformOutput.Emit { key: key.clone(), value: value.clone(), topic: "", headers: [] }
+}
+
+pub fn apply_transform(rule: TransformRule, key: str, value: str) -> TransformOutput {
+    match rule {
+        .DropIfContains { needle } => {
+            if value.contains(needle) {
+                .Drop { reason: "value contains forbidden fragment: $needle" }
+            } else {
+                emit_plain(key, value)
+            }
+        }
+        .DropIfKeyPrefix { prefix } => {
+            if key.starts_with(prefix) {
+                .Drop { reason: "key starts with forbidden prefix: $prefix" }
+            } else {
+                emit_plain(key, value)
+            }
+        }
+        .MaskField { field } => {
+            let masked = if value.trim().starts_with("{") {
+                mask_json_field(value, field)
+            } else {
+                mask_kv_field(value, field)
+            }
+            if masked is .Some(new_value) {
+                .Emit { key: key.clone(), value: new_value, topic: "", headers: [] }
+            } else {
+                .DeadLetter { reason: "mask field not found: $field" }
+            }
+        }
+        .RouteByPrefix { prefix, topic } => {
+            if key.starts_with(prefix) {
+                .Emit { key: key.clone(), value: value.clone(), topic: topic.clone(), headers: [] }
+            } else {
+                emit_plain(key, value)
+            }
+        }
+        .AddHeader { name, value: header_value } => {
+            .Emit {
+                key: key.clone(),
+                value: value.clone(),
+                topic: "",
+                headers: [TransformHeader { name: name.clone(), value: header_value.clone() }],
+            }
+        }
+    }
+}
+
+priv fn valid_transform_rule(rule: TransformRule) -> bool {
+    match rule {
+        .DropIfContains { needle } => !needle.is_empty()
+        .DropIfKeyPrefix { prefix } => !prefix.is_empty()
+        .MaskField { field } => !field.is_empty()
+        .RouteByPrefix { prefix, topic } => !prefix.is_empty() && !topic.trim().is_empty()
+        .AddHeader { name, .. } => !name.trim().is_empty()
+    }
+}
+
+@derive(Eq, Show)
+pub struct TransformEngine {
+    pub pipelines: Map<str, TransformPipeline>
+    pub dead_letters: Vec<DeadLetterRecord>
+    pub processed: u64 = 0
+    pub dropped: u64 = 0
+    pub dead_lettered: u64 = 0
+}
+
+pub fn TransformEngine.new() -> TransformEngine {
+    TransformEngine {
+        pipelines: Map.new<str, TransformPipeline>(),
+        dead_letters: [],
+    }
+}
+
+pub fn TransformEngine.register(mut e: TransformEngine, pipeline: TransformPipeline) -> bool {
+    let name = pipeline.name.trim()
+    if name.is_empty() || pipeline.source_topic.trim().is_empty() || pipeline.target_topic.trim().is_empty() || pipeline.dead_letter_topic.trim().is_empty() { return false }
+    for existing in e.pipelines.keys_view() {
+        if existing.trim() == name { return false }
+    }
+    let ri: u64 = 0
+    while ri < pipeline.rules.len() {
+        if !valid_transform_rule(pipeline.rules[ri]) { return false }
+        ri += 1
+    }
+    e.pipelines.put(pipeline.name.clone(), pipeline.clone())
+    true
+}
+
+pub fn TransformEngine.pipeline_names(e: TransformEngine) -> Vec<str> {
+    let names: Vec<str> = Vec.with_capacity(e.pipelines.len())
+    for k in e.pipelines.keys_view() { names.push(k.clone()) }
+    names.sort()
+    names
+}
+
+priv fn dead_letter_result(mut e: TransformEngine, move record: DeadLetterRecord) -> PipelineResult {
+    let dl_topic = record.dead_letter_topic.clone()
+    e.dead_letters.push(move record)
+    e.dead_lettered += 1
+    PipelineResult {
+        emitted: [],
+        dropped: 0u64,
+        dead_lettered: 1u64,
+        dead_letter_topic: dl_topic,
+    }
+}
+
+pub fn TransformEngine.run(mut e: TransformEngine, pipeline_name: str, key: str, value: str) -> PipelineResult {
+    let .Some(pipeline) = e.pipelines.get_view_str(pipeline_name) else {
+        let rb = std.bytes.Bytes.with_capacity(24 + pipeline_name.len() * 2)
+        rb.push_str("unknown pipeline: ")
+        rb.push_str(pipeline_name)
+        let reason = rb.into_str() ?? ""
+        return dead_letter_result(mut e, move DeadLetterRecord {
+            pipeline: pipeline_name.clone(),
+            source_topic: "",
+            dead_letter_topic: "tailbird.dlq",
+            key: key.clone(),
+            value: value.clone(),
+            reason: reason,
+        })
+    }
+    let masked_value: Option<str> = .None
+    let routed_topic = ""
+    let headers: Vec<TransformHeader> = []
+    let ri: u64 = 0
+    while ri < pipeline.rules.len() {
+        match pipeline.rules[ri] {
+            .DropIfContains { needle } => {
+                let hit = if masked_value is .Some(current) {
+                    current.contains(needle)
+                } else {
+                    value.contains(needle)
+                }
+                if hit {
+                    e.dropped += 1
+                    return PipelineResult {
+                        emitted: [],
+                        dropped: 1u64,
+                        dead_lettered: 0u64,
+                        dead_letter_topic: "",
+                    }
+                }
+            }
+            .DropIfKeyPrefix { prefix } => {
+                if key.starts_with(prefix) {
+                    e.dropped += 1
+                    return PipelineResult {
+                        emitted: [],
+                        dropped: 1u64,
+                        dead_lettered: 0u64,
+                        dead_letter_topic: "",
+                    }
+                }
+            }
+            .MaskField { field } => {
+                let masked = if masked_value is .Some(current) {
+                    if current.trim().starts_with("{") {
+                        mask_json_field(current, field)
+                    } else {
+                        mask_kv_field(current, field)
+                    }
+                } else if value.trim().starts_with("{") {
+                    mask_json_field(value, field)
+                } else {
+                    mask_kv_field(value, field)
+                }
+                if masked is .Some(new_value) {
+                    masked_value = .Some(new_value)
+                } else {
+                    let bad_value = if masked_value is .Some(current) { current.clone() } else { value.clone() }
+                    let record = DeadLetterRecord {
+                        pipeline: pipeline.name.clone(),
+                        source_topic: pipeline.source_topic.clone(),
+                        dead_letter_topic: pipeline.dead_letter_topic.clone(),
+                        key: key.clone(),
+                        value: bad_value,
+                        reason: "mask field not found: $field",
+                    }
+                    return dead_letter_result(mut e, move record)
+                }
+            }
+            .RouteByPrefix { prefix, topic } => {
+                if key.starts_with(prefix) {
+                    if !topic.is_empty() { routed_topic = topic.clone() }
+                }
+            }
+            .AddHeader { name, value: header_value } => {
+                headers.push(TransformHeader { name: name.clone(), value: header_value.clone() })
+            }
+        }
+        ri += 1
+    }
+    let final_topic = if routed_topic.is_empty() { pipeline.target_topic.clone() } else { routed_topic }
+    let final_value = match masked_value {
+        .Some(v) => v,
+        .None => value.clone(),
+    }
+    e.processed += 1
+    PipelineResult {
+        emitted: [TransformRecord { key: key.clone(), value: final_value, topic: final_topic, headers: headers }],
+        dropped: 0u64,
+        dead_lettered: 0u64,
+        dead_letter_topic: "",
+    }
+}
+
+pub fn TransformEngine.process(mut e: TransformEngine, pipeline_name: str, key: str, value: str) -> Option<TransformRecord> {
+    let result = e.run(pipeline_name, key, value)
+    let emitted = result.emitted
+    emitted.try_pop()
+}
+
+test "apply_transform drop and mask and route rules" {
+    let dropped = apply_transform(.DropIfContains("secret"), "k", "top secret value")
+    assert dropped is .Drop { .. }
+    let kept = apply_transform(.DropIfContains("secret"), "k", "public value")
+    assert kept is .Emit { .. }
+
+    let key_drop = apply_transform(.DropIfKeyPrefix("internal."), "internal.metrics", "v")
+    assert key_drop is .Drop { .. }
+    let key_keep = apply_transform(.DropIfKeyPrefix("internal."), "orders", "v")
+    assert key_keep is .Emit { .. }
+
+    let masked = apply_transform(.MaskField("email"), "user-1", "{\"id\":1,\"email\":\"alice@example.com\",\"tier\":\"gold\"}")
+    assert match masked {
+        .Emit { value, .. } => value == "{\"id\":1,\"email\":\"***\",\"tier\":\"gold\"}"
+        _ => false
+    }
+    let masked_kv = apply_transform(.MaskField("token"), "k", "user=alice;token=abc123;role=admin")
+    assert match masked_kv {
+        .Emit { value, .. } => value == "user=alice;token=***;role=admin"
+        _ => false
+    }
+    let missing = apply_transform(.MaskField("ssn"), "k", "{\"id\":1}")
+    assert missing is .DeadLetter { .. }
+
+    let routed_rule = TransformRule.RouteByPrefix { prefix: "pay.", topic: "payments" }
+    let routed2 = apply_transform(routed_rule, "pay.card", "v")
+    assert match routed2 {
+        .Emit { topic, .. } => topic == "payments"
+        _ => false
+    }
+
+    let hdr = apply_transform(.AddHeader { name: "x-source", value: "tailbird" }, "k", "v")
+    assert match hdr {
+        .Emit { headers, .. } => headers.len() == 1 && headers[0].name == "x-source" && headers[0].value == "tailbird"
+        _ => false
+    }
+}
+
+test "transform engine pipelines drop and route dead letters" {
+    let engine = TransformEngine.new()
+    let p = TransformPipeline.new(TransformPipelineSpec { name: "clean-orders", source_topic: "raw.orders", target_topic: "orders", dead_letter_topic: "orders.dlq" })
+    let p = p.with_rule(.DropIfKeyPrefix("debug."))
+    let p = p.with_rule(.MaskField("card"))
+    let p = p.with_rule(.AddHeader { name: "x-pipeline", value: "clean-orders" })
+    assert engine.register(p)
+    assert !engine.register(TransformPipeline.new(TransformPipelineSpec { name: "clean-orders", source_topic: "a", target_topic: "b", dead_letter_topic: "c" }))
+    assert engine.pipeline_names().len() == 1
+
+    let ok = engine.run("clean-orders", "order-1", "{\"id\":\"order-1\",\"card\":\"4111111111111111\"}")
+    assert ok.emitted.len() == 1
+    assert ok.dropped == 0 && ok.dead_lettered == 0
+    assert ok.emitted[0].topic == "orders"
+    assert ok.emitted[0].value == "{\"id\":\"order-1\",\"card\":\"***\"}"
+    assert ok.emitted[0].headers.len() == 1
+    assert ok.emitted[0].headers[0].name == "x-pipeline"
+
+    let dropped = engine.run("clean-orders", "debug.order", "{\"id\":\"o2\",\"card\":\"x\"}")
+    assert dropped.dropped == 1 && dropped.emitted.len() == 0
+    assert engine.dropped == 1
+
+    let dlq = engine.run("clean-orders", "order-3", "{\"id\":\"order-3\"}")
+    assert dlq.dead_lettered == 1 && dlq.emitted.len() == 0
+    assert dlq.dead_letter_topic == "orders.dlq"
+    assert engine.dead_lettered == 1
+    assert engine.dead_letters.len() == 1
+    assert engine.dead_letters[0].dead_letter_topic == "orders.dlq"
+    assert engine.dead_letters[0].source_topic == "raw.orders"
+
+    let unknown = engine.run("missing", "k", "v")
+    assert unknown.dead_lettered == 1 && unknown.dead_letter_topic == "tailbird.dlq"
+    assert engine.dead_lettered == 2
+}
+
+test "transform engine routes by prefix and exposes process helper" {
+    let engine = TransformEngine.new()
+    let p = TransformPipeline.new(TransformPipelineSpec { name: "router", source_topic: "in", target_topic: "default", dead_letter_topic: "in.dlq" })
+    let p = p.with_rule(.RouteByPrefix { prefix: "pay.", topic: "payments" })
+    let p = p.with_rule(.AddHeader { name: "h", value: "1" })
+    assert engine.register(p)
+    let rec = engine.process("router", "pay.1", "hello") ?? TransformRecord { key: "", value: "", topic: "", headers: [] }
+    assert rec.topic == "payments"
+    assert rec.key == "pay.1" && rec.value == "hello"
+    let rec2 = engine.process("router", "other", "world") ?? rec
+    assert rec2.topic == "default"
+    let rec3 = engine.process("router", "x", "y")
+    assert rec3.is_some()
+    assert engine.processed == 3
+}
+
+test "mask field handles key boundaries duplicates escapes and nested json" {
+    let masked = apply_transform(.MaskField("token"), "k", "userid=alice;token=abc;token=def;mytoken=keep")
+    assert match masked {
+        .Emit { value, .. } => value == "userid=alice;token=***;token=***;mytoken=keep"
+        _ => false
+    }
+    let query = apply_transform(.MaskField("token"), "k", "?token=abc&next=1")
+    assert match query {
+        .Emit { value, .. } => value == "?token=***&next=1"
+        _ => false
+    }
+    let crlf = apply_transform(.MaskField("token"), "k", "token=abc\r\nnext=1")
+    assert match crlf {
+        .Emit { value, .. } => value == "token=***\r\nnext=1"
+        _ => false
+    }
+    let partial = apply_transform(.MaskField("token"), "k", "mytoken=abc")
+    assert partial is .DeadLetter { .. }
+    let empty_field = apply_transform(.MaskField(""), "k", "=abc")
+    assert empty_field is .DeadLetter { .. }
+
+    let dup_json = apply_transform(.MaskField("email"), "k", "{\"email\":\"a\",\"email\":\"b\",\"x\":1}")
+    assert match dup_json {
+        .Emit { value, .. } => value == "{\"email\":\"***\",\"email\":\"***\",\"x\":1}"
+        _ => false
+    }
+    let escaped_key = apply_transform(.MaskField("email"), "k", r#"{"e\u006dail":"a"}"#)
+    assert match escaped_key {
+        .Emit { value, .. } => value == "{\"e\\u006dail\":\"***\"}"
+        _ => false
+    }
+    let nested_only = apply_transform(.MaskField("email"), "k", "{\"user\":{\"email\":\"a\"}}")
+    assert nested_only is .DeadLetter { .. }
+}
+
+test "transform engine rejects empty pipeline name" {
+    let engine = TransformEngine.new()
+    assert !engine.register(TransformPipeline.new(TransformPipelineSpec { name: "", source_topic: "a", target_topic: "b", dead_letter_topic: "c" }))
+    assert engine.pipeline_names().len() == 0
+}
+
+test "mask field preserves escapes handles whitespace and rejects empty field" {
+    let masked = apply_transform(.MaskField("secret"), "k", r#"{"id":"a\"b","secret":"x\\y","nested":{"secret":"keep"},"tail":"z"}"#)
+    assert match masked {
+        .Emit { value, .. } => value == r#"{"id":"a\"b","secret":"***","nested":{"secret":"keep"},"tail":"z"}"#
+        _ => false
+    }
+    let pretty = apply_transform(.MaskField("secret"), "k", "{\n  \"a\": 1,\n  \"secret\": {\"nested\": true}\n}")
+    assert match pretty {
+        .Emit { value, .. } => value == "{\n  \"a\": 1,\n  \"secret\": \"***\"\n}"
+        _ => false
+    }
+    let number = apply_transform(.MaskField("pin"), "k", "{\"pin\":1234,\"ok\":true}")
+    assert match number {
+        .Emit { value, .. } => value == "{\"pin\":\"***\",\"ok\":true}"
+        _ => false
+    }
+    let escaped_key = apply_transform(.MaskField("secret"), "k", r#"{"s\u0065cret":"hide","x":2}"#)
+    assert match escaped_key {
+        .Emit { value, .. } => value == r#"{"s\u0065cret":"***","x":2}"#
+        _ => false
+    }
+    assert apply_transform(.MaskField(""), "k", "{\"\":\"value\"}") is .DeadLetter { .. }
+    assert apply_transform(.MaskField("secret"), "k", "{\"secret\":") is .DeadLetter { .. }
+    assert apply_transform(.MaskField("secret"), "k", "") is .DeadLetter { .. }
+    assert apply_transform(.MaskField("secret"), "k", "{\"other\":\"secret\"}") is .DeadLetter { .. }
+}
+
+test "mask field handles quoted kv values escapes fragments and boundaries" {
+    let quoted = apply_transform(.MaskField("token"), "k", "token=\"a b\\\"c\";next=1")
+    assert match quoted {
+        .Emit { value, .. } => value == "token=***;next=1"
+        _ => false
+    }
+    let single = apply_transform(.MaskField("token"), "k", "token='a;b'&x=1")
+    assert match single {
+        .Emit { value, .. } => value == "token=***&x=1"
+        _ => false
+    }
+    let fragment = apply_transform(.MaskField("token"), "k", "?token=abc#frag")
+    assert match fragment {
+        .Emit { value, .. } => value == "?token=***#frag"
+        _ => false
+    }
+    let hash_key = apply_transform(.MaskField("token"), "k", "#token=abc")
+    assert match hash_key {
+        .Emit { value, .. } => value == "#token=***"
+        _ => false
+    }
+    let suffix = apply_transform(.MaskField("token"), "k", "tokenx=abc")
+    assert suffix is .DeadLetter { .. }
+    let unterminated = apply_transform(.MaskField("token"), "k", "token=\"abc")
+    assert match unterminated {
+        .Emit { value, .. } => value == "token=***"
+        _ => false
+    }
+}
+
+test "transform engine rejects invalid pipeline configurations" {
+    let engine = TransformEngine.new()
+    assert !engine.register(TransformPipeline.new(TransformPipelineSpec { name: "p", source_topic: "", target_topic: "out", dead_letter_topic: "dlq" }))
+    assert !engine.register(TransformPipeline.new(TransformPipelineSpec { name: "p", source_topic: "in", target_topic: " ", dead_letter_topic: "dlq" }))
+    assert !engine.register(TransformPipeline.new(TransformPipelineSpec { name: "p", source_topic: "in", target_topic: "out", dead_letter_topic: "" }))
+    assert !engine.register(TransformPipeline.new(TransformPipelineSpec { name: "p", source_topic: "in", target_topic: "out", dead_letter_topic: "dlq" }).with_rule(.MaskField("")))
+    assert !engine.register(TransformPipeline.new(TransformPipelineSpec { name: "p", source_topic: "in", target_topic: "out", dead_letter_topic: "dlq" }).with_rule(.DropIfContains { needle: "" }))
+    assert !engine.register(TransformPipeline.new(TransformPipelineSpec { name: "p", source_topic: "in", target_topic: "out", dead_letter_topic: "dlq" }).with_rule(.DropIfKeyPrefix { prefix: "" }))
+    assert !engine.register(TransformPipeline.new(TransformPipelineSpec { name: "p", source_topic: "in", target_topic: "out", dead_letter_topic: "dlq" }).with_rule(.RouteByPrefix { prefix: "", topic: "t" }))
+    assert !engine.register(TransformPipeline.new(TransformPipelineSpec { name: "p", source_topic: "in", target_topic: "out", dead_letter_topic: "dlq" }).with_rule(.RouteByPrefix { prefix: "x", topic: " " }))
+    assert !engine.register(TransformPipeline.new(TransformPipelineSpec { name: "p", source_topic: "in", target_topic: "out", dead_letter_topic: "dlq" }).with_rule(.AddHeader { name: "", value: "v" }))
+    assert engine.register(TransformPipeline.new(TransformPipelineSpec { name: "p", source_topic: "in", target_topic: "out", dead_letter_topic: "dlq" }).with_rule(.AddHeader { name: "h", value: "" }))
+    assert engine.pipeline_names().len() == 1
+    assert !engine.register(TransformPipeline.new(TransformPipelineSpec { name: " p ", source_topic: "in", target_topic: "out", dead_letter_topic: "dlq" }))
+    assert engine.pipeline_names().len() == 1
+}
+
+test "transform engine chains routing headers masking and dead letters" {
+    let engine = TransformEngine.new()
+    let pipeline = TransformPipeline.new(TransformPipelineSpec { name: "chain", source_topic: "raw", target_topic: "default.topic", dead_letter_topic: "raw.dlq" })
+    let pipeline = pipeline.with_rule(.RouteByPrefix { prefix: "pay.", topic: "payments" })
+    let pipeline = pipeline.with_rule(.AddHeader { name: "x-one", value: "1" })
+    let pipeline = pipeline.with_rule(.MaskField("card"))
+    let pipeline = pipeline.with_rule(.AddHeader { name: "x-two", value: "2" })
+    assert engine.register(pipeline)
+    let result = engine.run("chain", "pay.42", "{\"card\":\"4111\",\"id\":\"o1\"}")
+    assert result.emitted.len() == 1 && result.dropped == 0 && result.dead_lettered == 0
+    assert result.emitted[0].topic == "payments"
+    assert result.emitted[0].key == "pay.42"
+    assert result.emitted[0].value == "{\"card\":\"***\",\"id\":\"o1\"}"
+    assert result.emitted[0].headers.len() == 2
+    assert result.emitted[0].headers[0].name == "x-one" && result.emitted[0].headers[1].name == "x-two"
+    let fallback = engine.run("chain", "other", "{\"card\":\"9999\"}")
+    assert fallback.emitted.len() == 1 && fallback.emitted[0].topic == "default.topic"
+    let dead = engine.run("chain", "pay.7", "{\"id\":\"missing-card\"}")
+    assert dead.dead_lettered == 1 && dead.emitted.len() == 0
+    assert dead.dead_letter_topic == "raw.dlq"
+    assert engine.dead_letters.len() == 1
+    assert engine.dead_letters[0].pipeline == "chain"
+    assert engine.dead_letters[0].source_topic == "raw"
+    assert engine.dead_letters[0].key == "pay.7"
+    assert engine.dead_letters[0].value == "{\"id\":\"missing-card\"}"
+    assert engine.dead_letters[0].reason == "mask field not found: card"
+    assert engine.process("chain", "pay.8", "{\"id\":\"no-card\"}").is_none()
+    assert engine.process("missing", "k", "v").is_none()
+    assert engine.dead_letters.len() == 3
+    assert engine.dead_letters[2].reason == "unknown pipeline: missing"
+}

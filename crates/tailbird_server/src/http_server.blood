@@ -1,0 +1,609 @@
+namespace tailbird_server
+
+priv const HEALTH_GET_KA: [u8; 131] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 36\r\nConnection: keep-alive\r\n\r\n{\"status\":\"ok\",\"service\":\"tailbird\"}"
+priv const HEALTH_GET_CLOSE: [u8; 126] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 36\r\nConnection: close\r\n\r\n{\"status\":\"ok\",\"service\":\"tailbird\"}"
+priv const HEALTH_HEAD_KA: [u8; 95] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 36\r\nConnection: keep-alive\r\n\r\n"
+priv const HEALTH_HEAD_CLOSE: [u8; 90] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 36\r\nConnection: close\r\n\r\n"
+
+priv const READY_GET_KA: [u8; 113] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 18\r\nConnection: keep-alive\r\n\r\n{\"status\":\"ready\"}"
+priv const READY_GET_CLOSE: [u8; 108] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{\"status\":\"ready\"}"
+priv const READY_HEAD_KA: [u8; 95] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 18\r\nConnection: keep-alive\r\n\r\n"
+priv const READY_HEAD_CLOSE: [u8; 90] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 18\r\nConnection: close\r\n\r\n"
+
+priv const NOTREADY_GET_KA: [u8; 134] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 22\r\nConnection: keep-alive\r\n\r\n{\"status\":\"not_ready\"}"
+priv const NOTREADY_GET_CLOSE: [u8; 129] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 22\r\nConnection: close\r\n\r\n{\"status\":\"not_ready\"}"
+priv const NOTREADY_HEAD_KA: [u8; 112] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 22\r\nConnection: keep-alive\r\n\r\n"
+priv const NOTREADY_HEAD_CLOSE: [u8; 107] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 22\r\nConnection: close\r\n\r\n"
+
+priv const LIVE_GET_KA: [u8; 110] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: keep-alive\r\n\r\n{\"status\":\"ok\"}"
+priv const LIVE_GET_CLOSE: [u8; 105] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}"
+priv const LIVE_HEAD_KA: [u8; 95] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: keep-alive\r\n\r\n"
+priv const LIVE_HEAD_CLOSE: [u8; 90] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n"
+
+pub fn find_header_end_from(data: [u8], start: u64) -> Option<u64> {
+    let n = data.len()
+    if n < 4 || start > n - 4 { return .None }
+    let i = start
+    while i <= n - 4 {
+        if data[i] == 13 && data[i + 1] == 10 && data[i + 2] == 13 && data[i + 3] == 10 {
+            return .Some(i + 4)
+        }
+        i += 1
+    }
+    .None
+}
+
+@inline
+pub fn find_header_end_bytes(data: [u8]) -> Option<u64> {
+    find_header_end_from(data, 0)
+}
+
+pub fn http_reason(status: u16) -> str {
+    if status == 200 { return "OK" }
+    if status == 201 { return "Created" }
+    if status == 204 { return "No Content" }
+    if status == 400 { return "Bad Request" }
+    if status == 404 { return "Not Found" }
+    if status == 405 { return "Method Not Allowed" }
+    if status == 409 { return "Conflict" }
+    if status == 413 { return "Payload Too Large" }
+    if status == 500 { return "Internal Server Error" }
+    if status == 501 { return "Not Implemented" }
+    if status == 503 { return "Service Unavailable" }
+    "Status"
+}
+
+priv fn write_head_into(
+    mut tx: std.bytes.Bytes,
+    status: u16,
+    content_type: str,
+    body_len: u64,
+    keep_alive: bool,
+) {
+    tx.push_str("HTTP/1.1 ")
+    tx.push_u64(status.to_u64())
+    tx.push_byte(32)
+    tx.push_str(http_reason(status))
+    tx.push_str("\r\nContent-Type: ")
+    tx.push_str(content_type)
+    tx.push_str("\r\nContent-Length: ")
+    tx.push_u64(body_len)
+    tx.push_str("\r\nConnection: ")
+    if keep_alive {
+        tx.push_str("keep-alive")
+    } else {
+        tx.push_str("close")
+    }
+    tx.push_str("\r\n\r\n")
+}
+
+priv fn write_reply_into(
+    mut tx: std.bytes.Bytes,
+    reply: tailbird_features.HttpReply,
+    head_only: bool,
+    keep_alive: bool,
+) {
+    write_head_into(mut tx, reply.status, reply.content_type, reply.body.len(), keep_alive)
+    if !head_only {
+        tx.push_str(reply.body)
+    }
+}
+
+priv fn write_error_into(mut tx: std.bytes.Bytes, status: u16, body: [u8], head_only: bool) {
+    write_head_into(mut tx, status, "application/json", body.len(), false)
+    if !head_only {
+        tx.push_bytes(body)
+    }
+}
+
+priv fn push_health_response(mut tx: std.bytes.Bytes, head_only: bool, keep_alive: bool) {
+    if head_only {
+        if keep_alive {
+            tx.push_bytes(HEALTH_HEAD_KA)
+        } else {
+            tx.push_bytes(HEALTH_HEAD_CLOSE)
+        }
+    } else {
+        if keep_alive {
+            tx.push_bytes(HEALTH_GET_KA)
+        } else {
+            tx.push_bytes(HEALTH_GET_CLOSE)
+        }
+    }
+}
+
+priv fn push_livez_response(mut tx: std.bytes.Bytes, head_only: bool, keep_alive: bool) {
+    if head_only {
+        if keep_alive {
+            tx.push_bytes(LIVE_HEAD_KA)
+        } else {
+            tx.push_bytes(LIVE_HEAD_CLOSE)
+        }
+    } else {
+        if keep_alive {
+            tx.push_bytes(LIVE_GET_KA)
+        } else {
+            tx.push_bytes(LIVE_GET_CLOSE)
+        }
+    }
+}
+
+priv fn push_readyz_response(mut tx: std.bytes.Bytes, ready: bool, head_only: bool, keep_alive: bool) {
+    if ready {
+        if head_only {
+            if keep_alive {
+                tx.push_bytes(READY_HEAD_KA)
+            } else {
+                tx.push_bytes(READY_HEAD_CLOSE)
+            }
+        } else {
+            if keep_alive {
+                tx.push_bytes(READY_GET_KA)
+            } else {
+                tx.push_bytes(READY_GET_CLOSE)
+            }
+        }
+    } else {
+        if head_only {
+            if keep_alive {
+                tx.push_bytes(NOTREADY_HEAD_KA)
+            } else {
+                tx.push_bytes(NOTREADY_HEAD_CLOSE)
+            }
+        } else {
+            if keep_alive {
+                tx.push_bytes(NOTREADY_GET_KA)
+            } else {
+                tx.push_bytes(NOTREADY_GET_CLOSE)
+            }
+        }
+    }
+}
+
+priv fn is_token_byte(b: u8) -> bool {
+    if b >= 48 && b <= 57 { return true }
+    if b >= 65 && b <= 90 { return true }
+    if b >= 97 && b <= 122 { return true }
+    if b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39 || b == 42 || b == 43 || b == 45 || b == 46 || b == 94 || b == 95 || b == 96 || b == 124 || b == 126 {
+        return true
+    }
+    false
+}
+
+priv fn is_valid_token_bytes(data: [u8], from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    let i = from
+    while i < to {
+        if !is_token_byte(data[i]) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn is_valid_header_value_bytes(data: [u8], from: u64, to: u64) -> bool {
+    let i = from
+    while i < to {
+        let b = data[i]
+        if b == 9 {
+            i += 1
+            continue
+        }
+        if b < 32 || b == 127 { return false }
+        i += 1
+    }
+    true
+}
+
+@derive(Copy)
+priv struct HttpHeadScan {
+    status: u16 = 0
+    header_end: u64 = 0
+    content_length: u64 = 0
+    keep_alive: bool = false
+    head_only: bool = false
+    method_start: u64 = 0
+    method_end: u64 = 0
+    target_start: u64 = 0
+    target_end: u64 = 0
+}
+
+priv fn scan_http_head(raw_req: [u8]) -> HttpHeadScan {
+    let .Some(head_end) = find_header_end_bytes(raw_req) else {
+        return HttpHeadScan { status: 400u16 }
+    }
+    if head_end < 4 {
+        return HttpHeadScan { status: 400u16 }
+    }
+    if head_end > MAX_HTTP_HEADER_BYTES {
+        return HttpHeadScan { status: 400u16 }
+    }
+    let header_body_end = head_end - 4
+    if !std.bytes.is_valid_utf8_range(raw_req, 0, header_body_end) {
+        return HttpHeadScan { status: 400u16 }
+    }
+    let line_end = std.bytes.find(raw_req, 0, header_body_end, b"\r\n")
+    if line_end == 0 || line_end > header_body_end {
+        return HttpHeadScan { status: 400u16, header_end: head_end }
+    }
+    if raw_req[0] == 32 || raw_req[line_end - 1] == 32 {
+        return HttpHeadScan { status: 400u16, header_end: head_end }
+    }
+    let i: u64 = 0
+    while i + 1 < line_end {
+        if raw_req[i] == 32 && raw_req[i + 1] == 32 {
+            return HttpHeadScan { status: 400u16, header_end: head_end }
+        }
+        i += 1
+    }
+    let sp1 = std.bytes.find_byte(raw_req, 0, line_end, 32)
+    if sp1 >= line_end {
+        return HttpHeadScan { status: 400u16, header_end: head_end }
+    }
+    let sp2 = std.bytes.find_byte(raw_req, sp1 + 1, line_end, 32)
+    if sp2 >= line_end {
+        return HttpHeadScan { status: 400u16, header_end: head_end }
+    }
+    let sp3 = std.bytes.find_byte(raw_req, sp2 + 1, line_end, 32)
+    if sp3 < line_end {
+        return HttpHeadScan { status: 400u16, header_end: head_end }
+    }
+    if !is_valid_token_bytes(raw_req, 0, sp1) {
+        return HttpHeadScan { status: 400u16, header_end: head_end }
+    }
+    let is_head = std.bytes.eq_ignore_ascii_case(raw_req, 0, sp1, "HEAD")
+    let target_start = sp1 + 1
+    if target_start >= sp2 || raw_req[target_start] != 47 {
+        return HttpHeadScan { status: 400u16, header_end: head_end, head_only: is_head }
+    }
+    let ti = target_start
+    while ti < sp2 {
+        let b = raw_req[ti]
+        if b <= 32 || b == 127 {
+            return HttpHeadScan { status: 400u16, header_end: head_end, head_only: is_head }
+        }
+        ti += 1
+    }
+    let version_start = sp2 + 1
+    let is_v11 = std.bytes.eq(raw_req[version_start..line_end], b"HTTP/1.1")
+    let is_v10 = std.bytes.eq(raw_req[version_start..line_end], b"HTTP/1.0")
+    if !is_v11 && !is_v10 {
+        return HttpHeadScan { status: 400u16, header_end: head_end, head_only: is_head }
+    }
+    let content_length: u64 = 0
+    let seen_content_length = false
+    let saw_keep_alive = false
+    let saw_close = false
+    let cursor = if line_end < header_body_end { line_end + 2 } else { header_body_end }
+    while cursor < header_body_end {
+        let this_end = std.bytes.find(raw_req, cursor, header_body_end, b"\r\n")
+        if cursor < this_end {
+            let colon = std.bytes.find_byte(raw_req, cursor, this_end, 58)
+            if colon >= this_end {
+                return HttpHeadScan { status: 400u16, header_end: head_end, head_only: is_head }
+            }
+            if colon == cursor {
+                return HttpHeadScan { status: 400u16, header_end: head_end, head_only: is_head }
+            }
+            if !is_valid_token_bytes(raw_req, cursor, colon) {
+                return HttpHeadScan { status: 400u16, header_end: head_end, head_only: is_head }
+            }
+            if !is_valid_header_value_bytes(raw_req, colon + 1, this_end) {
+                return HttpHeadScan { status: 400u16, header_end: head_end, head_only: is_head }
+            }
+            if std.bytes.eq_ignore_ascii_case(raw_req, cursor, colon, "transfer-encoding") {
+                return HttpHeadScan { status: 501u16, header_end: head_end, head_only: is_head }
+            }
+            if std.bytes.eq_ignore_ascii_case(raw_req, cursor, colon, "content-length") {
+                if seen_content_length {
+                    return HttpHeadScan { status: 400u16, header_end: head_end, head_only: is_head }
+                }
+                let vs = colon + 1
+                let ve = this_end
+                while vs < ve && (raw_req[vs] == 32 || raw_req[vs] == 9) {
+                    vs += 1
+                }
+                while ve > vs && (raw_req[ve - 1] == 32 || raw_req[ve - 1] == 9) {
+                    ve -= 1
+                }
+                if ve == vs {
+                    return HttpHeadScan { status: 400u16, header_end: head_end, head_only: is_head }
+                }
+                let n: u64 = 0
+                let overflow = false
+                let k = vs
+                while k < ve {
+                    let b = raw_req[k]
+                    if b < 48 || b > 57 {
+                        return HttpHeadScan { status: 400u16, header_end: head_end, head_only: is_head }
+                    }
+                    let d = b - 48
+                    if n > 1844674407370955161 {
+                        overflow = true
+                    } else if n == 1844674407370955161 && d > 5 {
+                        overflow = true
+                    } else {
+                        n = n * 10 + d.to_u64()
+                    }
+                    k += 1
+                }
+                if overflow {
+                    return HttpHeadScan { status: 400u16, header_end: head_end, head_only: is_head }
+                }
+                content_length = n
+                seen_content_length = true
+            } else if std.bytes.eq_ignore_ascii_case(raw_req, cursor, colon, "connection") {
+                let vs = colon + 1
+                let ve = this_end
+                while vs < ve && (raw_req[vs] == 32 || raw_req[vs] == 9) {
+                    vs += 1
+                }
+                while ve > vs && (raw_req[ve - 1] == 32 || raw_req[ve - 1] == 9) {
+                    ve -= 1
+                }
+                let seg = vs
+                while seg < ve {
+                    let comma = std.bytes.find_byte(raw_req, seg, ve, 44)
+                    let ts = seg
+                    let te = comma
+                    while ts < te && (raw_req[ts] == 32 || raw_req[ts] == 9) {
+                        ts += 1
+                    }
+                    while te > ts && (raw_req[te - 1] == 32 || raw_req[te - 1] == 9) {
+                        te -= 1
+                    }
+                    if ts < te {
+                        if std.bytes.eq_ignore_ascii_case(raw_req, ts, te, "close") {
+                            saw_close = true
+                        } else if std.bytes.eq_ignore_ascii_case(raw_req, ts, te, "keep-alive") {
+                            saw_keep_alive = true
+                        }
+                    }
+                    if comma >= ve { break }
+                    seg = comma + 1
+                }
+            }
+        }
+        if this_end >= header_body_end { break }
+        cursor = this_end + 2
+    }
+    if content_length > MAX_HTTP_BODY_BYTES {
+        return HttpHeadScan { status: 413u16, header_end: head_end, head_only: is_head }
+    }
+    let keep_alive = if is_v11 { !saw_close } else { saw_keep_alive && !saw_close }
+    HttpHeadScan {
+        status: 0u16
+        header_end: head_end
+        content_length: content_length
+        keep_alive: keep_alive
+        head_only: is_head
+        method_start: 0
+        method_end: sp1
+        target_start: target_start
+        target_end: sp2
+    }
+}
+
+pub struct HttpHeadInfo {
+    pub status: u16 = 0
+    pub header_end: u64 = 0
+    pub content_length: u64 = 0
+    pub keep_alive: bool = false
+    pub head_only: bool = false
+    pub method: str = ""
+    pub target: str = ""
+}
+
+pub fn inspect_http_head(raw_req: [u8]) -> HttpHeadInfo {
+    let scan = scan_http_head(raw_req)
+    if scan.status != 0u16 {
+        return HttpHeadInfo {
+            status: scan.status
+            header_end: scan.header_end
+            head_only: scan.head_only
+        }
+    }
+    let method: str = try {
+        std.text.from_utf8_slice(raw_req[scan.method_start..scan.method_end])?
+    } catch {
+        std.Malformed => { return HttpHeadInfo { status: 400u16, header_end: scan.header_end, head_only: scan.head_only } }
+    }
+    let target: str = try {
+        std.text.from_utf8_slice(raw_req[scan.target_start..scan.target_end])?
+    } catch {
+        std.Malformed => { return HttpHeadInfo { status: 400u16, header_end: scan.header_end, head_only: scan.head_only } }
+    }
+    HttpHeadInfo {
+        status: 0u16
+        header_end: scan.header_end
+        content_length: scan.content_length
+        keep_alive: scan.keep_alive
+        head_only: scan.head_only
+        method: method
+        target: target
+    }
+}
+
+pub fn http_response_keeps_alive(resp: [u8]) -> bool {
+    let .Some(head_end) = find_header_end_bytes(resp) else { return false }
+    let text: str = try {
+        std.text.from_utf8_slice(resp[0..head_end])?
+    } catch {
+        std.Malformed => { return false }
+    }
+    let lines = text.split("\r\n")
+    let i: u64 = 1
+    while i < lines.len() {
+        let line = lines[i]
+        let colon_opt: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound => .None }
+        if colon_opt is .Some(colon) {
+            if colon > 0 && std.text.ascii_lower_str(line[0..colon].trim()) == "connection" {
+                return std.text.ascii_lower_str(line[(colon + 1)..line.len()].trim()) == "keep-alive"
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn target_matches_path(raw_req: [u8], scan: HttpHeadScan, path: str) -> bool {
+    let len = scan.target_end - scan.target_start
+    let plen = path.len()
+    if len < plen { return false }
+    let i: u64 = 0
+    while i < plen {
+        if raw_req[scan.target_start + i] != path.byte(i) { return false }
+        i += 1
+    }
+    if len == plen { return true }
+    raw_req[scan.target_start + plen] == 63
+}
+
+pub fn handle_http_bytes_into(
+    mut state: ServerState,
+    raw_req: [u8],
+    keep_alive: bool,
+    mut tx: std.bytes.Bytes,
+) -> bool {
+    let scan = scan_http_head(raw_req)
+    if scan.status == 501u16 {
+        write_error_into(mut tx, 501u16, b"{\"error_code\":501,\"message\":\"Not Implemented\"}", scan.head_only)
+        return false
+    }
+    if scan.status == 413u16 {
+        write_error_into(mut tx, 413u16, b"{\"error_code\":413,\"message\":\"Payload Too Large\"}", scan.head_only)
+        return false
+    }
+    if scan.status != 0u16 {
+        write_error_into(mut tx, 400u16, b"{\"error_code\":400,\"message\":\"Bad Request\"}", scan.head_only)
+        return false
+    }
+    let header_end = scan.header_end
+    let content_length = scan.content_length
+    let total_needed = header_end + content_length
+    if raw_req.len() < total_needed {
+        write_error_into(mut tx, 400u16, b"{\"error_code\":400,\"message\":\"Bad Request\"}", scan.head_only)
+        return false
+    }
+    if content_length > 0 && !std.bytes.is_valid_utf8_range(raw_req, header_end, total_needed) {
+        write_error_into(mut tx, 400u16, b"{\"error_code\":400,\"message\":\"Bad Request\"}", scan.head_only)
+        return false
+    }
+    let is_head = scan.head_only
+    let is_get = std.bytes.eq_ignore_ascii_case(raw_req, scan.method_start, scan.method_end, "GET")
+    if is_get || is_head {
+        if target_matches_path(raw_req, scan, "/health") {
+            push_health_response(mut tx, is_head, keep_alive)
+            return keep_alive
+        }
+        if target_matches_path(raw_req, scan, "/livez") {
+            push_livez_response(mut tx, is_head, keep_alive)
+            return keep_alive
+        }
+        if target_matches_path(raw_req, scan, "/readyz") {
+            push_readyz_response(mut tx, state.admin.ready, is_head, keep_alive)
+            return keep_alive
+        }
+        if target_matches_path(raw_req, scan, "/metrics") {
+            sync_admin(mut state)
+            state.admin.recompute_gauges()
+            let scratch = std.bytes.Bytes.with_capacity(2048)
+            state.admin.metrics.render_prometheus_into(mut scratch)
+            write_head_into(mut tx, 200u16, "text/plain; version=0.0.4", scratch.len(), keep_alive)
+            if !is_head {
+                tx.push_bytes(scratch.view_of())
+            }
+            return keep_alive
+        }
+    }
+    sync_admin(mut state)
+    let method: str = try {
+        std.text.from_utf8_slice(raw_req[scan.method_start..scan.method_end])?
+    } catch {
+        std.Malformed => {
+            write_error_into(mut tx, 400u16, b"{\"error_code\":400,\"message\":\"Bad Request\"}", scan.head_only)
+            return false
+        }
+    }
+    let target: str = try {
+        std.text.from_utf8_slice(raw_req[scan.target_start..scan.target_end])?
+    } catch {
+        std.Malformed => {
+            write_error_into(mut tx, 400u16, b"{\"error_code\":400,\"message\":\"Bad Request\"}", scan.head_only)
+            return false
+        }
+    }
+    let body: str = try {
+        std.text.from_utf8_slice(raw_req[header_end..total_needed])?
+    } catch {
+        std.Malformed => {
+            write_error_into(mut tx, 400u16, b"{\"error_code\":400,\"message\":\"Bad Request\"}", scan.head_only)
+            return false
+        }
+    }
+    let mutating = std.bytes.eq_ignore_ascii_case(raw_req, scan.method_start, scan.method_end, "POST")
+        || std.bytes.eq_ignore_ascii_case(raw_req, scan.method_start, scan.method_end, "PUT")
+        || std.bytes.eq_ignore_ascii_case(raw_req, scan.method_start, scan.method_end, "DELETE")
+        || std.bytes.eq_ignore_ascii_case(raw_req, scan.method_start, scan.method_end, "PATCH")
+    let dispatch_method = if is_head { "GET" } else { method }
+    let reply = tailbird_features.handle_http(mut state.admin, tailbird_features.HttpRequest {
+        method: dispatch_method
+        path: target
+        body: body
+    })
+    if mutating {
+        reconcile_admin_topics(mut state)
+    }
+    write_reply_into(mut tx, reply, is_head, keep_alive)
+    keep_alive
+}
+
+pub fn handle_http_bytes(mut state: ServerState, raw_req: [u8]) -> Vec<u8> {
+    handle_http_bytes_conn(mut state, raw_req, false)
+}
+
+pub fn handle_http_bytes_conn(mut state: ServerState, raw_req: [u8], keep_alive: bool) -> Vec<u8> {
+    let declared_body = content_length_of_header(raw_req)
+    let cap = if declared_body > 4096 { 4352 } else { 256 + declared_body }
+    let tx = std.bytes.Bytes.with_capacity(cap)
+    let _ = handle_http_bytes_into(mut state, raw_req, keep_alive, mut tx)
+    std.bytes.Bytes.into_vec(move tx)
+}
+
+pub fn content_length_of_header(header: [u8]) -> u64 {
+    let text: str = try {
+        std.text.from_utf8_slice(header)?
+    } catch {
+        std.Malformed => { return 0 }
+    }
+    parse_content_length(text.split("\r\n"))
+}
+
+priv fn parse_content_length(lines: Vec<str>) -> u64 {
+    let i: u64 = 1
+    while i < lines.len() {
+        let line = lines[i]
+        if line.is_empty() {
+            i += 1
+            continue
+        }
+        let colon_opt: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound => .None }
+        let .Some(colon) = colon_opt else {
+            i += 1
+            continue
+        }
+        if colon == 0 {
+            i += 1
+            continue
+        }
+        if std.text.ascii_lower_str(line[0..colon].trim()) == "content-length" {
+            let value = line[(colon + 1)..line.len()].trim()
+            let n_opt: Option<u64> = try { .Some(std.num.parse_u64(value)?) } catch { std.Malformed => .None, std.Overflow => .None }
+            match n_opt {
+                .Some(n) => { return n }
+                .None => { return 0 }
+            }
+        }
+        i += 1
+    }
+    0
+}

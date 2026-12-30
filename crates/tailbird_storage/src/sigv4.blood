@@ -1,0 +1,507 @@
+namespace tailbird_storage
+
+pub const EMPTY_SHA256: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+@derive(Eq, Show)
+pub struct S3Credentials {
+    pub access: str = ""
+    pub secret: str = ""
+    pub zone: str = "us-east-1"
+    pub access_key: str = ""
+    pub secret_key: str = ""
+    pub session_token: str = ""
+    pub token: str = ""
+    pub security_token: str = ""
+    pub service: str = "s3"
+}
+
+@inline
+priv fn cred_access(c: S3Credentials) -> view str {
+    if !c.access.is_empty() { c.access } else { c.access_key }
+}
+
+@inline
+priv fn cred_secret(c: S3Credentials) -> view str {
+    if !c.secret.is_empty() { c.secret } else { c.secret_key }
+}
+
+@inline
+priv fn cred_token(c: S3Credentials) -> view str {
+    if !c.session_token.is_empty() {
+        c.session_token
+    } else if !c.token.is_empty() {
+        c.token
+    } else {
+        c.security_token
+    }
+}
+
+@inline
+priv fn cred_service(c: S3Credentials) -> view str {
+    if c.service.is_empty() { "s3" } else { c.service }
+}
+
+@derive(Eq, Show)
+pub struct S3Header {
+    pub name: str
+    pub value: str
+}
+
+pub fn S3Header.new(name: str, value: str) -> S3Header {
+    S3Header { name: name.clone(), value: value.clone() }
+}
+
+@derive(Eq, Show)
+pub struct S3SignedRequest {
+    pub method: str
+    pub path: str
+    pub query: str
+    pub headers: Vec<S3Header>
+    pub payload_hash: str
+    pub signature: str
+    pub authorization: str
+    pub canonical_request: str
+    pub string_to_sign: str
+}
+
+priv fn push_hex_bytes(mut out: std.bytes.Bytes, b: [u8]) {
+    for x in b {
+        out.push_hex(x.to_u64(), 2, .Lower)
+    }
+}
+
+pub fn hex(b: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.len() * 2)
+    push_hex_bytes(mut out, b)
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    hex(std.crypto.sha256(data))
+}
+
+pub fn payload_hash_for(body: [u8]) -> str {
+    if body.is_empty() { EMPTY_SHA256.clone() } else { sha256_hex(body) }
+}
+
+@inline
+priv fn uri_byte_plain(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+        || c == 45 || c == 46 || c == 95 || c == 126
+}
+
+@inline
+priv fn hex_value(c: u8) -> Option<u8> {
+    if c >= 48 && c <= 57 {
+        .Some(c - 48)
+    } else if c >= 65 && c <= 70 {
+        .Some(c - 55)
+    } else if c >= 97 && c <= 102 {
+        .Some(c - 87)
+    } else {
+        .None
+    }
+}
+
+priv fn push_uri_encoded(mut out: std.bytes.Bytes, s: str, keep_slash: bool) {
+    let raw: [u8] = s
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw[i]
+        let remaining = raw.len() - i
+        if c == 37 && remaining >= 3 {
+            if hex_value(raw[i + 1]) is .Some(hi) {
+                if hex_value(raw[i + 2]) is .Some(lo) {
+                    let decoded = hi * 16 + lo
+                    if uri_byte_plain(decoded) {
+                        out.push_byte(decoded)
+                    } else {
+                        out.push_byte(37)
+                        out.push_hex(decoded.to_u64(), 2, .Upper)
+                    }
+                    i += 3
+                    continue
+                }
+            }
+        }
+        if uri_byte_plain(c) || (keep_slash && c == 47) {
+            out.push_byte(c)
+        } else {
+            out.push_byte(37)
+            out.push_hex(c.to_u64(), 2, .Upper)
+        }
+        i += 1
+    }
+}
+
+pub fn uri_encode(s: str, keep_slash: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    if s.is_empty() && keep_slash {
+        out.push_byte('/')
+    } else {
+        push_uri_encoded(mut out, s, keep_slash)
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn canonical_query_component(s: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        let b = c
+        let step: u64 = 1
+        if c == 37 && s.len() - i >= 3 {
+            if hex_value(s[i + 1]) is .Some(hi) {
+                if hex_value(s[i + 2]) is .Some(lo) {
+                    b = hi * 16 + lo
+                    step = 3
+                }
+            }
+        }
+        if uri_byte_plain(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37)
+            out.push_hex(b.to_u64(), 2, .Upper)
+        }
+        i += step
+    }
+    out
+}
+
+priv struct QueryParam {
+    name: std.bytes.Bytes
+    value: std.bytes.Bytes
+}
+
+priv fn push_canonical_query(mut out: std.bytes.Bytes, query: str) {
+    if query.is_empty() {
+        return
+    }
+    let parts = std.text.split_views(query, "&")
+    let params = Vec.with_capacity<QueryParam>(parts.len())
+    for part in parts {
+        if part.is_empty() {
+            continue
+        }
+        let pb: [u8] = part
+        let eq = std.bytes.find_byte(pb, 0, pb.len(), 61)
+        if eq < pb.len() {
+            params.push(QueryParam {
+                name: canonical_query_component(pb[0..eq]),
+                value: canonical_query_component(pb[eq + 1..pb.len()]),
+            })
+        } else {
+            params.push(QueryParam {
+                name: canonical_query_component(pb),
+                value: std.bytes.Bytes.new(),
+            })
+        }
+    }
+    params.sort_by { a, b =>
+        let c = std.bytes.cmp(a.name, b.name)
+        match c {
+            .Equal => std.bytes.cmp(a.value, b.value),
+            .Less | .Greater => c,
+        }
+    }
+    for i in 0..params.len() {
+        if i > 0 {
+            out.push_byte(38)
+        }
+        out.push_bytes(params[i].name)
+        out.push_byte(61)
+        out.push_bytes(params[i].value)
+    }
+}
+
+pub fn canonical_header_value(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let raw: [u8] = s
+    let have_line = false
+    let line_has = false
+    let pending_space = false
+    for c in raw {
+        if c == '\n' {
+            line_has = false
+            pending_space = false
+        } else if c == ' ' || c == '\t' || c == '\r' {
+            if line_has {
+                pending_space = true
+            }
+        } else {
+            if !line_has {
+                if have_line {
+                    out.push_byte(',')
+                }
+                have_line = true
+                line_has = true
+                pending_space = false
+            } else if pending_space {
+                out.push_byte(' ')
+                pending_space = false
+            }
+            out.push_byte(c)
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn normalize_header(h: S3Header) -> S3Header {
+    S3Header {
+        name: std.text.ascii_lower_str(h.name),
+        value: canonical_header_value(h.value),
+    }
+}
+
+priv fn merge_header_values(a: str, b: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(a.len() + b.len() + 1)
+    out.push_str(a)
+    out.push_byte(',')
+    out.push_str(b)
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn finalize_canonical_headers(move raw: Vec<S3Header>) -> Vec<S3Header> {
+    raw.sort_by { a, b => a.name.cmp(b.name) }
+    let out = Vec.with_capacity<S3Header>(raw.len())
+    for h in move raw {
+        if !out.is_empty() {
+            let last = out.len() - 1
+            if out[last].name == h.name {
+                let merged = merge_header_values(out[last].value, h.value)
+                out[last].value = merged
+                continue
+            }
+        }
+        out.push(h)
+    }
+    out
+}
+
+pub fn canonical_headers(headers: Vec<S3Header>) -> Vec<S3Header> {
+    let raw = Vec.with_capacity<S3Header>(headers.len())
+    for h in headers {
+        raw.push(normalize_header(h))
+    }
+    finalize_canonical_headers(move raw)
+}
+
+priv fn ascii_eq_ci(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() {
+        return false
+    }
+    for i in 0..ab.len() {
+        let x = if ab[i] >= 65 && ab[i] <= 90 { ab[i] + 32 } else { ab[i] }
+        let y = if bb[i] >= 65 && bb[i] <= 90 { bb[i] + 32 } else { bb[i] }
+        if x != y {
+            return false
+        }
+    }
+    true
+}
+
+priv fn headers_have_name(headers: Vec<S3Header>, name: str) -> bool {
+    for h in headers {
+        if ascii_eq_ci(h.name, name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn canonical_headers_signed(creds: S3Credentials, headers: Vec<S3Header>) -> Vec<S3Header> {
+    let raw = Vec.with_capacity<S3Header>(headers.len() + 1)
+    for h in headers {
+        raw.push(normalize_header(h))
+    }
+    let token = cred_token(creds)
+    if !token.is_empty() && !headers_have_name(raw, "x-amz-security-token") {
+        raw.push(S3Header {
+            name: "x-amz-security-token",
+            value: canonical_header_value(token),
+        })
+    }
+    finalize_canonical_headers(move raw)
+}
+
+priv fn join_header_names(hs: Vec<S3Header>) -> str {
+    let cap: u64 = 0
+    for h in hs {
+        cap += h.name.len() + 1
+    }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    for i in 0..hs.len() {
+        if i > 0 {
+            out.push_byte(';')
+        }
+        out.push_str(hs[i].name)
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn build_canonical_request(method: str, path: str, query: str, hs: Vec<S3Header>, names: str, payload_hash: str) -> str {
+    let cap = method.len() + path.len() + query.len() + names.len() + payload_hash.len() + 32
+    for h in hs {
+        cap += h.name.len() + h.value.len() + 2
+    }
+    let canon = std.bytes.Bytes.with_capacity(cap)
+    canon.push_str(method)
+    canon.push_byte('\n')
+    if path.is_empty() {
+        canon.push_byte('/')
+    } else {
+        push_uri_encoded(mut canon, path, true)
+    }
+    canon.push_byte('\n')
+    push_canonical_query(mut canon, query)
+    canon.push_byte('\n')
+    for h in hs {
+        canon.push_str(h.name)
+        canon.push_byte(':')
+        canon.push_str(h.value)
+        canon.push_byte('\n')
+    }
+    canon.push_byte('\n')
+    canon.push_str(names)
+    canon.push_byte('\n')
+    canon.push_str(payload_hash)
+    std.bytes.Bytes.into_str(move canon) ?? ""
+}
+
+@inline
+priv fn scope_for(creds: S3Credentials, day: str) -> str {
+    "$day/${creds.zone}/${cred_service(creds)}/aws4_request"
+}
+
+priv fn build_string_to_sign(scope: str, stamp: str, canonical_request: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(stamp.len() + scope.len() + 80)
+    out.push_str("AWS4-HMAC-SHA256\n")
+    out.push_str(stamp)
+    out.push_byte('\n')
+    out.push_str(scope)
+    out.push_byte('\n')
+    push_hex_bytes(mut out, std.crypto.sha256(canonical_request))
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn derive_signature(creds: S3Credentials, day: str, to_sign: str) -> str {
+    let secret = cred_secret(creds)
+    let key_material = std.bytes.Bytes.with_capacity(secret.len() + 4)
+    key_material.push_str("AWS4")
+    key_material.push_str(secret)
+    let k1 = std.crypto.hmac_sha256(key_material, day)
+    let k2 = std.crypto.hmac_sha256(k1, creds.zone)
+    let k3 = std.crypto.hmac_sha256(k2, cred_service(creds))
+    let k4 = std.crypto.hmac_sha256(k3, "aws4_request")
+    hex(std.crypto.hmac_sha256(k4, to_sign))
+}
+
+priv fn build_auth_header(creds: S3Credentials, scope: str, names: str, sig: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(cred_access(creds).len() + scope.len() + names.len() + sig.len() + 80)
+    out.push_str("AWS4-HMAC-SHA256 Credential=")
+    out.push_str(cred_access(creds))
+    out.push_byte('/')
+    out.push_str(scope)
+    out.push_str(",SignedHeaders=")
+    out.push_str(names)
+    out.push_str(",Signature=")
+    out.push_str(sig)
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+pub fn canonical_request_text(method: str, path: str, query: str, headers: Vec<S3Header>, payload_hash: str) -> str {
+    let hs = canonical_headers(headers)
+    build_canonical_request(method, path, query, hs, join_header_names(hs), payload_hash)
+}
+
+priv fn stamp_day(stamp: str) -> str {
+    if stamp.len() >= 8 && stamp.is_char_boundary(8) {
+        stamp[0..8].clone()
+    } else {
+        stamp.clone()
+    }
+}
+
+pub fn signature(creds: S3Credentials, method: str, path: str, query: str, headers: Vec<S3Header>, payload_hash: str, stamp: str) -> str {
+    let day = stamp_day(stamp)
+    let hs = canonical_headers_signed(creds, headers)
+    let canon = build_canonical_request(method, path, query, hs, join_header_names(hs), payload_hash)
+    let to_sign = build_string_to_sign(scope_for(creds, day), stamp, canon)
+    derive_signature(creds, day, to_sign)
+}
+
+pub fn authorization(creds: S3Credentials, method: str, path: str, query: str, headers: Vec<S3Header>, payload_hash: str, stamp: str) -> str {
+    let hs = canonical_headers_signed(creds, headers)
+    let names = join_header_names(hs)
+    let canon = build_canonical_request(method, path, query, hs, names, payload_hash)
+    let day = stamp_day(stamp)
+    let scope = scope_for(creds, day)
+    let sig = derive_signature(creds, day, build_string_to_sign(scope, stamp, canon))
+    build_auth_header(creds, scope, names, sig)
+}
+
+pub fn sign_s3_request(
+    creds: S3Credentials,
+    method: str,
+    host: [u8],
+    path: str,
+    query: str,
+    extra_headers: Vec<S3Header>,
+    payload_hash: str,
+    stamp: str,
+) -> S3SignedRequest {
+    let host_text = std.text.from_utf8_slice(host) ?? ""
+    let raw = Vec.with_capacity<S3Header>(4 + extra_headers.len())
+    raw.push(S3Header { name: "host", value: canonical_header_value(host_text) })
+    raw.push(S3Header { name: "x-amz-content-sha256", value: canonical_header_value(payload_hash) })
+    raw.push(S3Header { name: "x-amz-date", value: canonical_header_value(stamp) })
+    for h in extra_headers {
+        raw.push(S3Header {
+            name: std.text.ascii_lower_str(h.name),
+            value: canonical_header_value(h.value),
+        })
+    }
+    let token = cred_token(creds)
+    if !token.is_empty() && !headers_have_name(raw, "x-amz-security-token") {
+        raw.push(S3Header {
+            name: "x-amz-security-token",
+            value: canonical_header_value(token),
+        })
+    }
+    let headers = finalize_canonical_headers(move raw)
+    let names = join_header_names(headers)
+    let canon = build_canonical_request(method, path, query, headers, names, payload_hash)
+    let day = stamp_day(stamp)
+    let scope = scope_for(creds, day)
+    let to_sign = build_string_to_sign(scope, stamp, canon)
+    let sig = derive_signature(creds, day, to_sign)
+    let auth = build_auth_header(creds, scope, names, sig)
+    S3SignedRequest {
+        method: method.clone(),
+        path: path.clone(),
+        query: query.clone(),
+        headers: headers,
+        payload_hash: payload_hash.clone(),
+        signature: sig,
+        authorization: auth,
+        canonical_request: canon,
+        string_to_sign: to_sign,
+    }
+}
+
+pub fn sign_s3_request_body(
+    creds: S3Credentials,
+    method: str,
+    host: [u8],
+    path: str,
+    query: str,
+    extra_headers: Vec<S3Header>,
+    body: [u8],
+    stamp: str,
+) -> S3SignedRequest {
+    sign_s3_request(creds, method, host, path, query, extra_headers, payload_hash_for(body), stamp)
+}

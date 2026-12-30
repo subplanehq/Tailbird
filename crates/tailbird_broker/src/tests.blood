@@ -1,0 +1,864 @@
+namespace tailbird_broker
+
+priv fn rfc_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn rfc_hex(b: [u8]) -> str {
+    std.enc.hex_str(b)
+}
+
+priv fn rfc_nibble(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 {
+        return c - 48u8
+    }
+    if c >= 97u8 && c <= 102u8 {
+        return c - 87u8
+    }
+    if c >= 65u8 && c <= 70u8 {
+        return c - 55u8
+    }
+    0u8
+}
+
+priv fn rfc_hex_vec(h: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < h.len() {
+        let hi = rfc_nibble(h.byte(i))
+        let lo = rfc_nibble(h.byte(i + 1))
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    out
+}
+
+test "PBKDF2 HMAC SHA256 RFC vectors single and multi block" {
+    let password = rfc_bytes("password")
+    let salt = rfc_bytes("salt")
+    assert rfc_hex(pbkdf2_sha256(password, salt, 1, 32)) == "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+    assert rfc_hex(pbkdf2_sha256(password, salt, 2, 32)) == "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+    assert rfc_hex(pbkdf2_sha256(password, salt, 4096, 32)) == "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
+    assert rfc_hex(pbkdf2_sha256(password, salt, 4096, 64)) == "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134af7ad98c1b458ce3fd74ca35beba3cda7b8d1038d6a87071b918f837405f3fe77"
+    let rfc7914 = pbkdf2_sha256(rfc_bytes("passwd"), salt, 1, 64)
+    assert rfc_hex(rfc7914) == "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783"
+    let forty = pbkdf2_sha256(password, salt, 2, 40)
+    assert rfc_hex(forty) == "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43830651afcb5c862f"
+    assert rfc_hex(pbkdf2_sha256(password, salt, 0, 32)) == "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+    assert pbkdf2_sha256(password, salt, 2, 0).len() == 0
+}
+
+test "SCRAM SHA256 test vector adapted from RFC 7677" {
+    let salt = rfc_hex_vec("5b6d99689d12358eeca04b141236fa81")
+    let salted = pbkdf2_sha256(rfc_bytes("pencil"), salt, 4096, 32)
+    assert rfc_hex(salted) == "c4a49510323ab4f952cac1fa99441939e78ea74d6be81ddf7096e87513dc615d"
+    assert std.enc.base64_str(salted, .Standard) == "xKSVEDI6tPlSysH6mUQZOeeOp01r6B3fcJbodRPcYV0="
+    let client_key = std.crypto.hmac_sha256(salted, rfc_bytes("Client Key"))
+    assert rfc_hex(client_key) == "a60fc923d67e8644a92d16b96eda5ef4656b0c725c484374be25535576996e8b"
+    let stored_key = std.crypto.sha256(client_key)
+    assert rfc_hex(stored_key) == "586e5df283e6dceb5c3e791d8b8528ec191e664045ce971792e2e6b5bb13e2a6"
+    let server_key = std.crypto.hmac_sha256(salted, rfc_bytes("Server Key"))
+    assert rfc_hex(server_key) == "c1f3cbc1c13a9d35a14c0990eed97629ea225863e566a4314ab99f3f00e5d9d5"
+
+    let client_first_bare = "n=user,r=rOprNGfwEbeRWgbNEkqO"
+    let server_first = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$tailbird,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+    let client_final_without_proof = "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$tailbird"
+    let auth_message = "$client_first_bare,$server_first,$client_final_without_proof"
+    let client_sig = std.crypto.hmac_sha256(stored_key, rfc_bytes(auth_message))
+    let proof: Vec<u8> = []
+    for i in 0..32 {
+        proof.push(client_key[i] ^ client_sig[i])
+    }
+    assert std.enc.base64_str(proof, .Standard) == "I+XT7AtXFcn1qDvwBQJo66pZ3KSPKJw4stDB5gIFfO4="
+    let server_sig = std.crypto.hmac_sha256(server_key, rfc_bytes(auth_message))
+    assert std.enc.base64_str(server_sig, .Standard) == "S3YkpWYmZW3LrYu40SHWIXcyHjY/IHCCsfMmMhu2gd0="
+
+    let auth = SaslAuth.new()
+    assert auth.add_scram_user("user", "pencil", salt, 4096)
+    let first = auth.scram_server_first("user", "rOprNGfwEbeRWgbNEkqO")
+    assert first.error_code == tailbird_types.ERR_NONE
+    assert first.iterations == 4096
+    assert rfc_hex(first.salt) == "5b6d99689d12358eeca04b141236fa81"
+    assert std.enc.base64_str(first.salt, .Standard) == "W22ZaJ0SNY7soEsUEjb6gQ=="
+    assert first.server_first.contains("s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096")
+    let verified = auth.scram_verify(ScramVerifyRequest {
+        username: "user"
+        client_first_bare: client_first_bare
+        server_first: server_first
+        client_final_without_proof: client_final_without_proof
+        proof: proof
+    })
+    assert verified.error_code == tailbird_types.ERR_NONE
+    assert verified.server_final == "v=S3YkpWYmZW3LrYu40SHWIXcyHjY/IHCCsfMmMhu2gd0="
+    assert rfc_hex(verified.server_signature) == "4b7624a56626656dcbad8bb8d121d62177321e363f207082b1f326321bb681dd"
+    let wrong = auth.verify_plain("user", "wrong")
+    assert !wrong
+}
+
+test "broker client quota usage throttle helper" {
+    let e = BrokerEngine.new()
+    assert e.record_client_quota_usage("c1", 1000000, 1000000, 0) == 0
+    assert e.alter_client_quota(ClientQuotaAlter { client_id: .Some("c1"), key: "producer_byte_rate", value: 1000.0, remove: false, validate_only: false }) == tailbird_types.ERR_NONE
+    assert e.alter_client_quota(ClientQuotaAlter { client_id: .Some("c1"), key: "consumer_byte_rate", value: 500.0, remove: false, validate_only: false }) == tailbird_types.ERR_NONE
+    assert e.record_client_quota_usage("c1", 600, 400, 0) == 0
+    assert e.record_client_quota_usage("c1", 0, 600, 0) == 0
+    assert e.record_client_quota_usage("c1", 0, 500, 0) == 1000
+    assert e.record_client_quota_usage("c1", 500, 0, 0) == 100
+    assert e.record_client_quota_usage("c1", 0, 501, 1000) == 2
+    assert e.record_client_quota_usage("c1", 500, 0, 1000) == 0
+    assert e.record_client_quota_usage("c1", 0, 0, 1000) == 0
+
+    let e2 = BrokerEngine.new()
+    assert e2.alter_client_quota(ClientQuotaAlter { client_id: .Some("p"), key: "producer_byte_rate", value: 100.0, remove: false, validate_only: false }) == tailbird_types.ERR_NONE
+    assert e2.record_client_quota_usage("p", 100, 0, 0) == 0
+    assert e2.record_client_quota_usage("p", 50, 0, 0) == 500
+    assert e2.record_client_quota_usage("p", 0, 1000000, 0) == 0
+    assert e2.alter_client_quota(ClientQuotaAlter { client_id: .Some("both"), key: "producer_byte_rate", value: 100.0, remove: false, validate_only: false }) == tailbird_types.ERR_NONE
+    assert e2.alter_client_quota(ClientQuotaAlter { client_id: .Some("both"), key: "consumer_byte_rate", value: 100.0, remove: false, validate_only: false }) == tailbird_types.ERR_NONE
+    assert e2.record_client_quota_usage("both", 150, 175, 0) == 750
+    assert e2.alter_client_quota(ClientQuotaAlter { client_id: .Some("p"), key: "producer_byte_rate", value: 0.0, remove: true, validate_only: false }) == tailbird_types.ERR_NONE
+    assert e2.record_client_quota_usage("p", 1000000, 1000000, 1000) == 0
+
+    let e3 = BrokerEngine.new()
+    assert e3.alter_client_quota(ClientQuotaAlter { client_id: .None, key: "producer_byte_rate", value: 200.0, remove: false, validate_only: false }) == tailbird_types.ERR_NONE
+    assert e3.record_client_quota_usage("any", 150, 0, 0) == 0
+    assert e3.record_client_quota_usage("other", 300, 0, 0) == 500
+    assert e3.record_client_quota_usage("", 300, 0, 0) == 500
+    assert e3.alter_client_quota(ClientQuotaAlter { client_id: .None, key: "consumer_byte_rate", value: 100.0, remove: false, validate_only: false }) == tailbird_types.ERR_NONE
+    assert e3.record_client_quota_usage("any", 0, 250, 0) == 500
+    assert e3.record_client_quota_usage("other", 0, 150, 0) == 0
+    assert e3.record_client_quota_usage("other", 0, 250, 0) == 2000
+    assert e3.alter_client_quota(ClientQuotaAlter { client_id: .None, key: "producer_byte_rate", value: 0.0, remove: true, validate_only: false }) == tailbird_types.ERR_NONE
+    assert e3.alter_client_quota(ClientQuotaAlter { client_id: .None, key: "consumer_byte_rate", value: 0.0, remove: true, validate_only: false }) == tailbird_types.ERR_NONE
+    assert e3.record_client_quota_usage("any", 1000000, 1000000, 0) == 0
+
+    let e4 = BrokerEngine.new()
+    assert e4.alter_client_quota(ClientQuotaAlter { client_id: .Some("huge"), key: "producer_byte_rate", value: 1.0, remove: false, validate_only: false }) == tailbird_types.ERR_NONE
+    assert e4.record_client_quota_usage("huge", 18446744073709551615u64, 0, 0) == 2147483647
+}
+
+test "classic multi consumer rebalance two and three members converge" {
+    let e = BrokerEngine.new()
+    assert e.create_topic(tailbird_types.TopicConfig { name: "rb", partitions: 3 }) == tailbird_types.ERR_NONE
+
+    let c0 = e.join_group("g", .None, "c0", "h0", 10000, 30000, "consumer", ["range"])
+    assert c0.error_code == tailbird_types.ERR_NONE
+    assert c0.generation_id == 1
+    assert c0.member_id == "c0-1"
+    assert c0.leader_id == "c0-1"
+    assert c0.members.len() == 1
+
+    let c1 = e.join_group("g", .None, "c1", "h1", 10000, 30000, "consumer", ["range"])
+    assert c1.error_code == tailbird_types.ERR_NONE
+    assert c1.generation_id == 2
+    assert c1.member_id == "c1-2"
+    assert c1.leader_id == "c0-1"
+    assert c1.members.len() == 2
+    assert e.describe_groups(["g"])[0].state == "PreparingRebalance"
+    assert e.describe_groups(["g"])[0].generation_id == 2
+    assert !e.classic_group_join_complete("g", 2)
+    assert e.heartbeat("g", "c0-1", 1) == 27i16
+    assert e.heartbeat("g", "c0-1", 2) == 27i16
+    assert e.heartbeat("g", "c1-2", 2) == 27i16
+    assert e.sync_group("g", "c1-2", 2, []).error_code == 27i16
+
+    let c0j = e.join_group("g", .Some("c0-1"), "c0", "h0", 10000, 30000, "consumer", ["range"])
+    assert c0j.error_code == tailbird_types.ERR_NONE
+    assert c0j.member_id == "c0-1"
+    assert c0j.generation_id == 2
+    assert c0j.leader_id == "c0-1"
+    assert c0j.members.len() == 2
+    assert e.classic_group_join_complete("g", 2)
+    assert e.classic_group_join_complete("g", 1)
+    assert e.classic_group_join_complete("missing", 2)
+    assert e.describe_groups(["g"])[0].state == "CompletingRebalance"
+
+    let assigns2: Vec<MemberAssignment> = [
+        MemberAssignment { member_id: "c0-1", topic: "rb", partitions: [0] },
+        MemberAssignment { member_id: "c1-2", topic: "rb", partitions: [1] },
+    ]
+    let early = e.sync_group("g", "c1-2", 2, [])
+    assert early.error_code == 27i16
+    let s0 = e.sync_group("g", "c0-1", 2, assigns2)
+    assert s0.error_code == tailbird_types.ERR_NONE
+    assert s0.assignment.len() == 1
+    assert s0.assignment[0].partition == 0
+    assert e.describe_groups(["g"])[0].state == "Stable"
+    let s1 = e.sync_group("g", "c1-2", 2, [])
+    assert s1.error_code == tailbird_types.ERR_NONE
+    assert s1.assignment.len() == 1
+    assert s1.assignment[0].partition == 1
+    assert e.heartbeat("g", "c0-1", 2) == tailbird_types.ERR_NONE
+    assert e.heartbeat("g", "c1-2", 2) == tailbird_types.ERR_NONE
+    assert e.heartbeat("g", "c0-1", 1) == tailbird_types.ERR_ILLEGAL_GENERATION
+
+    let c2 = e.join_group("g", .None, "c2", "h2", 10000, 30000, "consumer", ["range"])
+    assert c2.error_code == tailbird_types.ERR_NONE
+    assert c2.generation_id == 3
+    assert c2.member_id == "c2-3"
+    assert c2.leader_id == "c0-1"
+    assert c2.members.len() == 3
+    assert e.heartbeat("g", "c0-1", 2) == 27i16
+    assert e.heartbeat("g", "c2-3", 3) == 27i16
+    assert !e.classic_group_join_complete("g", 3)
+    let c1j = e.join_group("g", .Some("c1-2"), "c1", "h1", 10000, 30000, "consumer", ["range"])
+    assert c1j.error_code == tailbird_types.ERR_NONE
+    assert c1j.generation_id == 3
+    assert c1j.member_id == "c1-2"
+    assert c1j.members.len() == 3
+    assert !e.classic_group_join_complete("g", 3)
+    let c0j3 = e.join_group("g", .Some("c0-1"), "c0", "h0", 10000, 30000, "consumer", ["range"])
+    assert c0j3.error_code == tailbird_types.ERR_NONE
+    assert c0j3.generation_id == 3
+    assert c0j3.member_id == "c0-1"
+    assert c0j3.leader_id == "c0-1"
+    assert c0j3.members.len() == 3
+    assert e.classic_group_join_complete("g", 3)
+    let assigns3: Vec<MemberAssignment> = [
+        MemberAssignment { member_id: "c0-1", topic: "rb", partitions: [0] },
+        MemberAssignment { member_id: "c1-2", topic: "rb", partitions: [1] },
+        MemberAssignment { member_id: "c2-3", topic: "rb", partitions: [2] },
+    ]
+    let l3 = e.sync_group("g", "c0-1", 3, assigns3)
+    assert l3.error_code == tailbird_types.ERR_NONE
+    assert l3.assignment.len() == 1
+    assert l3.assignment[0].partition == 0
+    let f3a = e.sync_group("g", "c1-2", 3, [])
+    assert f3a.error_code == tailbird_types.ERR_NONE
+    assert f3a.assignment.len() == 1
+    assert f3a.assignment[0].partition == 1
+    let f3b = e.sync_group("g", "c2-3", 3, [])
+    assert f3b.error_code == tailbird_types.ERR_NONE
+    assert f3b.assignment.len() == 1
+    assert f3b.assignment[0].partition == 2
+    assert e.heartbeat("g", "c2-3", 3) == tailbird_types.ERR_NONE
+
+    assert e.leave_group("g", "c2-3") == tailbird_types.ERR_NONE
+    let d4 = e.describe_groups(["g"])[0]
+    assert d4.state == "PreparingRebalance"
+    assert d4.generation_id == 4
+    assert d4.member_count == 2
+    assert e.heartbeat("g", "c0-1", 3) == 27i16
+    assert e.heartbeat("g", "c1-2", 3) == 27i16
+    assert e.heartbeat("g", "c0-1", 4) == 27i16
+    assert e.heartbeat("g", "c2-3", 3) == tailbird_types.ERR_UNKNOWN_MEMBER_ID
+    assert !e.classic_group_join_complete("g", 4)
+    let r0 = e.join_group("g", .Some("c0-1"), "c0", "h0", 10000, 30000, "consumer", ["range"])
+    assert r0.error_code == tailbird_types.ERR_NONE
+    assert r0.generation_id == 4
+    assert !e.classic_group_join_complete("g", 4)
+    let r1 = e.join_group("g", .Some("c1-2"), "c1", "h1", 10000, 30000, "consumer", ["range"])
+    assert r1.error_code == tailbird_types.ERR_NONE
+    assert r1.generation_id == 4
+    assert r1.members.len() == 2
+    assert e.classic_group_join_complete("g", 4)
+    let assigns4: Vec<MemberAssignment> = [
+        MemberAssignment { member_id: "c0-1", topic: "rb", partitions: [0, 2] },
+        MemberAssignment { member_id: "c1-2", topic: "rb", partitions: [1] },
+    ]
+    let l4 = e.sync_group("g", "c0-1", 4, assigns4)
+    assert l4.error_code == tailbird_types.ERR_NONE
+    assert l4.assignment.len() == 2
+    let fa4 = e.sync_group("g", "c1-2", 4, [])
+    assert fa4.error_code == tailbird_types.ERR_NONE
+    assert fa4.assignment.len() == 1
+    assert fa4.assignment[0].partition == 1
+    assert e.heartbeat("g", "c1-2", 4) == tailbird_types.ERR_NONE
+
+    assert e.leave_group("g", "c0-1") == tailbird_types.ERR_NONE
+    let d5 = e.describe_groups(["g"])[0]
+    assert d5.state == "PreparingRebalance"
+    assert d5.generation_id == 5
+    assert d5.member_count == 1
+    assert e.heartbeat("g", "c1-2", 4) == 27i16
+    assert !e.classic_group_join_complete("g", 5)
+    let solo = e.join_group("g", .Some("c1-2"), "c1", "h1", 10000, 30000, "consumer", ["range"])
+    assert solo.error_code == tailbird_types.ERR_NONE
+    assert solo.generation_id == 5
+    assert solo.leader_id == "c1-2"
+    assert solo.members.len() == 1
+    assert e.classic_group_join_complete("g", 5)
+    let solo_assign: Vec<MemberAssignment> = [
+        MemberAssignment { member_id: "c1-2", topic: "rb", partitions: [0, 1, 2] },
+    ]
+    let l5 = e.sync_group("g", "c1-2", 5, solo_assign)
+    assert l5.error_code == tailbird_types.ERR_NONE
+    assert l5.assignment.len() == 3
+    assert e.heartbeat("g", "c1-2", 5) == tailbird_types.ERR_NONE
+
+    assert e.leave_group("g", "c1-2") == tailbird_types.ERR_NONE
+    let d6 = e.describe_groups(["g"])[0]
+    assert d6.state == "Empty"
+    assert d6.generation_id == 6
+    assert d6.member_count == 0
+    assert e.heartbeat("g", "c1-2", 6) == tailbird_types.ERR_UNKNOWN_MEMBER_ID
+}
+
+test "classic group join snapshot timeout and simultaneous joins" {
+    let e = BrokerEngine.new()
+    let a = e.join_group("sg", .None, "a", "ha", 10000, 30000, "consumer", ["range"])
+    assert a.generation_id == 1
+    let b = e.join_group("sg", .None, "b", "hb", 10000, 30000, "consumer", ["range"])
+    assert b.generation_id == 2
+    assert b.members.len() == 2
+    assert !e.classic_group_join_complete("sg", 2)
+    let wrong_gen = e.classic_group_join_snapshot("sg", "b-2", 1)
+    assert wrong_gen.error_code == tailbird_types.ERR_ILLEGAL_GENERATION
+    let ghost = e.classic_group_join_snapshot("sg", "ghost", 2)
+    assert ghost.error_code == tailbird_types.ERR_UNKNOWN_MEMBER_ID
+    let missing = e.classic_group_join_snapshot("no-group", "b-2", 2)
+    assert missing.error_code == tailbird_types.ERR_UNKNOWN_MEMBER_ID
+    let snap = e.classic_group_join_snapshot("sg", "b-2", 2)
+    assert snap.error_code == tailbird_types.ERR_NONE
+    assert snap.generation_id == 2
+    assert snap.member_id == "b-2"
+    assert snap.leader_id == "a-1"
+    assert snap.protocol_name == "range"
+    assert snap.members.len() == 2
+    assert snap.members[0].member_id == "a-1"
+    assert snap.members[1].member_id == "b-2"
+    assert e.describe_groups(["sg"])[0].state == "CompletingRebalance"
+    assert e.classic_group_join_complete("sg", 2)
+    let assigns: Vec<MemberAssignment> = [
+        MemberAssignment { member_id: "a-1", topic: "snap", partitions: [0] },
+        MemberAssignment { member_id: "b-2", topic: "snap", partitions: [1] },
+    ]
+    assert e.sync_group("sg", "a-1", 2, assigns).error_code == tailbird_types.ERR_NONE
+    let bs = e.sync_group("sg", "b-2", 2, [])
+    assert bs.error_code == tailbird_types.ERR_NONE
+    assert bs.assignment.len() == 1
+    assert bs.assignment[0].partition == 1
+    assert e.heartbeat("sg", "b-2", 2) == tailbird_types.ERR_NONE
+
+    let e2 = BrokerEngine.new()
+    let x = e2.join_group("sim", .None, "x", "hx", 10000, 30000, "consumer", ["range"])
+    assert x.generation_id == 1
+    let y = e2.join_group("sim", .None, "y", "hy", 10000, 30000, "consumer", ["range"])
+    assert y.generation_id == 2
+    assert y.members.len() == 2
+    let z = e2.join_group("sim", .None, "z", "hz", 10000, 30000, "consumer", ["range"])
+    assert z.generation_id == 2
+    assert z.member_id == "z-3"
+    assert z.members.len() == 3
+    assert !e2.classic_group_join_complete("sim", 2)
+    let y2 = e2.join_group("sim", .Some("y-2"), "y", "hy", 10000, 30000, "consumer", ["range"])
+    assert y2.generation_id == 2
+    assert !e2.classic_group_join_complete("sim", 2)
+    let x2 = e2.join_group("sim", .Some("x-1"), "x", "hx", 10000, 30000, "consumer", ["range"])
+    assert x2.generation_id == 2
+    assert x2.leader_id == "x-1"
+    assert x2.members.len() == 3
+    assert e2.classic_group_join_complete("sim", 2)
+    let assigns2: Vec<MemberAssignment> = [
+        MemberAssignment { member_id: "x-1", topic: "sim", partitions: [0] },
+        MemberAssignment { member_id: "y-2", topic: "sim", partitions: [1] },
+        MemberAssignment { member_id: "z-3", topic: "sim", partitions: [2] },
+    ]
+    let lx = e2.sync_group("sim", "x-1", 2, assigns2)
+    assert lx.error_code == tailbird_types.ERR_NONE
+    assert lx.assignment[0].partition == 0
+    let sy = e2.sync_group("sim", "y-2", 2, [])
+    assert sy.error_code == tailbird_types.ERR_NONE
+    assert sy.assignment[0].partition == 1
+    let sz = e2.sync_group("sim", "z-3", 2, [])
+    assert sz.error_code == tailbird_types.ERR_NONE
+    assert sz.assignment[0].partition == 2
+    assert e2.heartbeat("sim", "x-1", 2) == tailbird_types.ERR_NONE
+    assert e2.heartbeat("sim", "y-2", 2) == tailbird_types.ERR_NONE
+    assert e2.heartbeat("sim", "z-3", 2) == tailbird_types.ERR_NONE
+}
+
+
+priv fn audit_batch(tag: u8, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..len {
+        out.push(tag + i.to_u8())
+    }
+    out
+}
+
+priv fn audit_tp(topic: str, partition: i32) -> tailbird_types.TopicPartition {
+    tailbird_types.TopicPartition { topic: topic.clone(), partition }
+}
+
+test "transaction audit concurrent lso and abort ranges" {
+    let e = BrokerEngine.new()
+    assert e.create_topic(tailbird_types.TopicConfig { name: "il" }) == tailbird_types.ERR_NONE
+    let b = audit_batch(0, 16)
+    let tps: Vec<tailbird_types.TopicPartition> = [audit_tp("il", 0)]
+    let ia = e.init_producer_id(.Some("ta"), 60000, -1, -1)
+    let ib = e.init_producer_id(.Some("tb"), 60000, -1, -1)
+    let ic = e.init_producer_id(.Some("tc"), 60000, -1, -1)
+    assert e.add_partitions_to_txn("ta", ia.producer_id, ia.producer_epoch, tps) == tailbird_types.ERR_NONE
+    assert e.add_partitions_to_txn("tb", ib.producer_id, ib.producer_epoch, tps) == tailbird_types.ERR_NONE
+    assert e.add_partitions_to_txn("tc", ic.producer_id, ic.producer_epoch, tps) == tailbird_types.ERR_NONE
+
+    assert e.produce("il", 0, b, 2, ia.producer_id, ia.producer_epoch, 0, 10, 10, true).base_offset == 0
+    assert e.produce("il", 0, b, 1, ib.producer_id, ib.producer_epoch, 0, 10, 10, true).base_offset == 2
+    assert e.produce("il", 0, b, 1, -1, -1, -1, 10, 10, false).base_offset == 3
+    assert e.produce("il", 0, b, 1, ic.producer_id, ic.producer_epoch, 0, 10, 10, true).base_offset == 4
+    assert e.describe_topic("il").partitions[0].last_stable_offset == 0
+
+    let cb = e.end_txn("tb", ib.producer_id, ib.producer_epoch, true)
+    assert cb.error_code == tailbird_types.ERR_NONE
+    assert cb.control_offset == 5
+    assert e.describe_topic("il").partitions[0].last_stable_offset == 0
+
+    let ca = e.end_txn("ta", ia.producer_id, ia.producer_epoch, false)
+    assert ca.error_code == tailbird_types.ERR_NONE
+    assert ca.control_offset == 6
+    assert e.describe_topic("il").partitions[0].last_stable_offset == 4
+
+    let f0 = e.fetch("il", 0, 0, 4096, 1)
+    assert f0.error_code == tailbird_types.ERR_NONE
+    assert f0.last_stable_offset == 4
+    assert f0.batches.len() == 2
+    assert f0.batches[0].base_offset == 2
+    assert f0.batches[1].base_offset == 3
+    assert f0.aborted_transactions.len() == 1
+    assert f0.aborted_transactions[0].producer_id == ia.producer_id
+    assert f0.aborted_transactions[0].first_offset == 0
+    assert f0.aborted_transactions[0].last_offset == 1
+
+    let f2 = e.fetch("il", 0, 2, 4096, 1)
+    assert f2.batches.len() == 2
+    assert f2.batches[0].base_offset == 2
+    assert f2.aborted_transactions.len() == 0
+
+    let f3 = e.fetch("il", 0, 3, 4096, 1)
+    assert f3.batches.len() == 1
+    assert f3.batches[0].base_offset == 3
+    assert f3.aborted_transactions.len() == 0
+
+    let cc = e.end_txn("tc", ic.producer_id, ic.producer_epoch, true)
+    assert cc.error_code == tailbird_types.ERR_NONE
+    assert cc.control_offset == 7
+    assert e.describe_topic("il").partitions[0].last_stable_offset == 8
+
+    let fdone = e.fetch("il", 0, 0, 4096, 1)
+    assert fdone.batches.len() == 3
+    assert fdone.batches[0].base_offset == 2
+    assert fdone.batches[1].base_offset == 3
+    assert fdone.batches[2].base_offset == 4
+    assert fdone.aborted_transactions.len() == 1
+    assert fdone.aborted_transactions[0].first_offset == 0
+    assert fdone.aborted_transactions[0].last_offset == 1
+
+    let e2 = BrokerEngine.new()
+    assert e2.create_topic(tailbird_types.TopicConfig { name: "emptyadd" }) == tailbird_types.ERR_NONE
+    assert e2.produce("emptyadd", 0, b, 1, -1, -1, -1, 10, 10, false).base_offset == 0
+    let ie = e2.init_producer_id(.Some("te"), 60000, -1, -1)
+    let etps: Vec<tailbird_types.TopicPartition> = [audit_tp("emptyadd", 0)]
+    assert e2.add_partitions_to_txn("te", ie.producer_id, ie.producer_epoch, etps) == tailbird_types.ERR_NONE
+    assert e2.produce("emptyadd", 0, b, 1, -1, -1, -1, 20, 20, false).base_offset == 1
+    assert e2.describe_topic("emptyadd").partitions[0].last_stable_offset == 2
+    let plain_rc = e2.fetch("emptyadd", 0, 0, 4096, 1)
+    assert plain_rc.batches.len() == 2
+    assert plain_rc.last_stable_offset == 2
+    assert e2.produce("emptyadd", 0, b, 1, ie.producer_id, ie.producer_epoch, 0, 30, 30, true).base_offset == 2
+    assert e2.describe_topic("emptyadd").partitions[0].last_stable_offset == 2
+    let end_e = e2.end_txn("te", ie.producer_id, ie.producer_epoch, true)
+    assert end_e.control_offset == 3
+    assert e2.describe_topic("emptyadd").partitions[0].last_stable_offset == 4
+}
+
+test "transaction audit epoch fencing all operations" {
+    let e = BrokerEngine.new()
+    assert e.create_topic(tailbird_types.TopicConfig { name: "fence" }) == tailbird_types.ERR_NONE
+    let b = audit_batch(0, 16)
+    let tps: Vec<tailbird_types.TopicPartition> = [audit_tp("fence", 0)]
+    let i0 = e.init_producer_id(.Some("ft"), 60000, -1, -1)
+    let pid = i0.producer_id
+    assert i0.producer_epoch == 0
+    assert e.add_partitions_to_txn("ft", pid, 0, tps) == tailbird_types.ERR_NONE
+    assert e.produce("fence", 0, b, 1, pid, 0, 0, 10, 10, true).base_offset == 0
+    assert e.produce("fence", 0, b, 1, pid, 1, 0, 10, 10, true).error_code == tailbird_types.ERR_INVALID_PRODUCER_EPOCH
+    assert e.produce("fence", 0, b, 1, pid, 1, 9, 10, 10, true).error_code == tailbird_types.ERR_INVALID_PRODUCER_EPOCH
+    assert e.add_partitions_to_txn("ft", pid, 1, tps) == tailbird_types.ERR_INVALID_PRODUCER_EPOCH
+    assert e.end_txn("ft", pid, 1, true).error_code == tailbird_types.ERR_INVALID_PRODUCER_EPOCH
+    assert e.describe_topic("fence").partitions[0].high_watermark == 1
+    assert e.describe_topic("fence").partitions[0].last_stable_offset == 0
+    assert e.produce("fence", 0, b, 1, pid, 0, 1, 10, 10, true).base_offset == 1
+
+    let i1 = e.init_producer_id(.Some("ft"), 60000, -1, -1)
+    assert i1.error_code == tailbird_types.ERR_NONE
+    assert i1.producer_id == pid
+    assert i1.producer_epoch == 1
+    assert e.describe_topic("fence").partitions[0].high_watermark == 3
+    assert e.describe_topic("fence").partitions[0].last_stable_offset == 3
+    let raw = e.fetch("fence", 0, 0, 4096, 0)
+    assert raw.batches[0].is_aborted
+    assert raw.batches[1].is_aborted
+    assert raw.batches[2].is_control
+
+    assert e.produce("fence", 0, b, 1, pid, 0, 2, 10, 10, true).error_code == tailbird_types.ERR_INVALID_PRODUCER_EPOCH
+    assert e.produce("fence", 0, b, 1, pid, 0, 0, 10, 10, true).error_code == tailbird_types.ERR_INVALID_PRODUCER_EPOCH
+    assert e.add_partitions_to_txn("ft", pid, 0, tps) == tailbird_types.ERR_INVALID_PRODUCER_EPOCH
+    assert e.end_txn("ft", pid, 0, true).error_code == tailbird_types.ERR_INVALID_PRODUCER_EPOCH
+    assert e.add_partitions_to_txn("ft", pid, 1, tps) == tailbird_types.ERR_NONE
+    assert e.produce("fence", 0, b, 1, pid, 1, 0, 10, 10, true).base_offset == 3
+    let c = e.end_txn("ft", pid, 1, true)
+    assert c.error_code == tailbird_types.ERR_NONE
+    assert c.control_offset == 4
+    assert e.describe_topic("fence").partitions[0].last_stable_offset == 5
+}
+
+test "delete records retention bytes and aborted offset ranges" {
+    let e = BrokerEngine.new()
+    assert e.create_topic(tailbird_types.TopicConfig {
+        name: "audit-rb",
+        cleanup_policy: .Delete,
+        retention_ms: -1,
+        retention_bytes: 32,
+    }) == tailbird_types.ERR_NONE
+    let b = audit_batch(0, 16)
+    assert e.produce("audit-rb", 0, b, 1, -1, -1, -1, 10, 10, false).log_start_offset == 0
+    assert e.produce("audit-rb", 0, b, 1, -1, -1, -1, 20, 20, false).log_start_offset == 0
+    assert e.produce("audit-rb", 0, b, 1, -1, -1, -1, 30, 30, false).log_start_offset == 1
+    assert e.delete_records("audit-rb", 0, 2) == 2
+    assert e.list_offsets("audit-rb", 0, -2).offset == 2
+    assert e.fetch("audit-rb", 0, 2, 4096, 0).batches.len() == 1
+    assert e.produce("audit-rb", 0, b, 1, -1, -1, -1, 40, 40, false).base_offset == 3
+    assert e.list_offsets("audit-rb", 0, -2).offset == 2
+    assert e.delete_records("audit-rb", 0, 3) == 3
+    assert e.produce("audit-rb", 0, b, 1, -1, -1, -1, 50, 50, false).base_offset == 4
+    assert e.delete_records("audit-rb", 0, 999) == 5
+    assert e.list_offsets("audit-rb", 0, -2).offset == 5
+    assert e.fetch("audit-rb", 0, 5, 4096, 0).batches.len() == 0
+    assert e.produce("audit-rb", 0, b, 1, -1, -1, -1, 60, 60, false).base_offset == 5
+    assert e.list_offsets("audit-rb", 0, -2).offset == 5
+    assert e.fetch("audit-rb", 0, 5, 4096, 0).batches.len() == 1
+
+    let e2 = BrokerEngine.new()
+    assert e2.create_topic(tailbird_types.TopicConfig {
+        name: "audit-abort",
+        cleanup_policy: .Delete,
+        retention_ms: -1,
+        retention_bytes: 32,
+    }) == tailbird_types.ERR_NONE
+    let tps: Vec<tailbird_types.TopicPartition> = [audit_tp("audit-abort", 0)]
+    let it = e2.init_producer_id(.Some("dta"), 60000, -1, -1)
+    assert e2.add_partitions_to_txn("dta", it.producer_id, it.producer_epoch, tps) == tailbird_types.ERR_NONE
+    assert e2.produce("audit-abort", 0, b, 2, it.producer_id, it.producer_epoch, 0, 10, 10, true).base_offset == 0
+    assert e2.produce("audit-abort", 0, b, 3, it.producer_id, it.producer_epoch, 2, 10, 10, true).base_offset == 2
+    let ab = e2.end_txn("dta", it.producer_id, it.producer_epoch, false)
+    assert ab.error_code == tailbird_types.ERR_NONE
+    assert ab.control_offset == 5
+    let rc = e2.fetch("audit-abort", 0, 0, 4096, 1)
+    assert rc.last_stable_offset == 6
+    assert rc.batches.len() == 0
+    assert rc.aborted_transactions.len() == 1
+    assert rc.aborted_transactions[0].first_offset == 0
+    assert rc.aborted_transactions[0].last_offset == 4
+    let rc1 = e2.fetch("audit-abort", 0, 1, 4096, 1)
+    assert rc1.aborted_transactions.len() == 1
+    let rc4 = e2.fetch("audit-abort", 0, 4, 4096, 1)
+    assert rc4.aborted_transactions.len() == 1
+    let rc5 = e2.fetch("audit-abort", 0, 5, 4096, 1)
+    assert rc5.aborted_transactions.len() == 0
+    assert e2.delete_records("audit-abort", 0, 2) == 2
+    let mid = e2.fetch("audit-abort", 0, 2, 4096, 1)
+    assert mid.error_code == tailbird_types.ERR_NONE
+    assert mid.batches.len() == 0
+    assert mid.aborted_transactions.len() == 1
+    assert mid.aborted_transactions[0].last_offset == 4
+    assert e2.delete_records("audit-abort", 0, 5) == 5
+    let after = e2.fetch("audit-abort", 0, 5, 4096, 1)
+    assert after.error_code == tailbird_types.ERR_NONE
+    assert after.batches.len() == 0
+    assert after.aborted_transactions.len() == 0
+    let plain = e2.produce("audit-abort", 0, b, 1, -1, -1, -1, 90, 90, false)
+    assert plain.base_offset == 6
+    assert plain.log_start_offset == 6
+    assert e2.list_offsets("audit-abort", 0, -2).offset == 6
+    let final_rc = e2.fetch("audit-abort", 0, 6, 4096, 1)
+    assert final_rc.batches.len() == 1
+    assert final_rc.batches[0].base_offset == 6
+    assert final_rc.aborted_transactions.len() == 0
+}
+
+test "delegation token lifecycle HMAC renew expire describe" {
+    let e = BrokerEngine.new()
+    let renewers: Vec<(str, str)> = [("User", "bob")]
+    let tok = e.create_delegation_token(DelegationTokenCreate {
+        owner_principal_type: "User"
+        owner_principal_name: "alice"
+        requester_principal_type: "User"
+        requester_principal_name: "bob"
+        renewers: renewers
+        max_lifetime_ms: 10000
+        now_ms: 1000
+    })
+    assert tok.token_id == "token-1"
+    assert tok.owner_principal_type == "User"
+    assert tok.owner_principal_name == "alice"
+    assert tok.requester_principal_type == "User"
+    assert tok.requester_principal_name == "bob"
+    assert tok.renewers.len() == 1
+    assert tok.renewers[0].0 == "User"
+    assert tok.renewers[0].1 == "bob"
+    assert tok.issue_timestamp_ms == 1000
+    assert tok.expiry_timestamp_ms == 11000
+    assert tok.max_timestamp_ms == 11000
+    assert tok.hmac.len() == 32
+    assert e.delegation_tokens.len() == 1
+
+    let all = e.describe_delegation_tokens(.None, 2000)
+    assert all.len() == 1
+    assert all[0].token_id == "token-1"
+    let owners_ok: Vec<(str, str)> = [("User", "alice")]
+    assert e.describe_delegation_tokens(.Some(owners_ok), 2000).len() == 1
+    let owners_miss: Vec<(str, str)> = [("User", "carol")]
+    assert e.describe_delegation_tokens(.Some(owners_miss), 2000).len() == 0
+    assert e.describe_delegation_tokens(.None, 11000).len() == 0
+
+    let r1 = e.renew_delegation_token(tok.hmac, 2000, 2000)
+    assert r1.0 == tailbird_types.ERR_NONE
+    assert r1.1 == 4000
+    let r2 = e.renew_delegation_token(tok.hmac, 50000, 3000)
+    assert r2.0 == tailbird_types.ERR_NONE
+    assert r2.1 == 11000
+    let exp = e.renew_delegation_token(tok.hmac, 1000, 11000)
+    assert exp.0 == ERR_DELEGATION_TOKEN_EXPIRED
+    assert exp.1 == -1
+    let bad_hmac = tok.hmac.clone()
+    bad_hmac[0] = bad_hmac[0] ^ 1u8
+    let missing = e.renew_delegation_token(bad_hmac, 1000, 3000)
+    assert missing.0 == ERR_DELEGATION_TOKEN_NOT_FOUND
+    let short: Vec<u8> = [1, 2, 3]
+    assert e.renew_delegation_token(short, 1000, 3000).0 == ERR_DELEGATION_TOKEN_NOT_FOUND
+
+    let gone = e.expire_delegation_token(tok.hmac, -1, 3000)
+    assert gone.0 == tailbird_types.ERR_NONE
+    assert gone.1 == -1
+    assert e.delegation_tokens.len() == 0
+    assert e.renew_delegation_token(tok.hmac, 1000, 3000).0 == ERR_DELEGATION_TOKEN_NOT_FOUND
+    assert e.expire_delegation_token(tok.hmac, -1, 3000).0 == ERR_DELEGATION_TOKEN_NOT_FOUND
+
+    let empty_renewers: Vec<(str, str)> = []
+    let tok2 = e.create_delegation_token(DelegationTokenCreate {
+        owner_principal_type: "User"
+        owner_principal_name: "carol"
+        requester_principal_type: "User"
+        requester_principal_name: "carol"
+        renewers: empty_renewers.clone()
+        max_lifetime_ms: 5000
+        now_ms: 100
+    })
+    assert tok2.token_id == "token-2"
+    assert tok2.hmac != tok.hmac
+    let e2 = e.expire_delegation_token(tok2.hmac, 2000, 200)
+    assert e2.0 == tailbird_types.ERR_NONE
+    assert e2.1 == 2200
+    assert e.describe_delegation_tokens(.None, 2199).len() == 1
+    assert e.describe_delegation_tokens(.None, 2200).len() == 0
+    assert e.renew_delegation_token(tok2.hmac, 100, 2200).0 == ERR_DELEGATION_TOKEN_EXPIRED
+
+    let forge = e.create_delegation_token(DelegationTokenCreate {
+        owner_principal_type: "User"
+        owner_principal_name: "dave"
+        requester_principal_type: "User"
+        requester_principal_name: "dave"
+        renewers: empty_renewers.clone()
+        max_lifetime_ms: 5000
+        now_ms: 100
+    })
+    e.delegation_tokens[1].owner_principal_name = "evil"
+    assert e.renew_delegation_token(forge.hmac, 1000, 200).0 == ERR_DELEGATION_TOKEN_NOT_FOUND
+    assert e.expire_delegation_token(forge.hmac, -1, 200).0 == ERR_DELEGATION_TOKEN_NOT_FOUND
+}
+
+test "share group offset describe lifecycle" {
+    let e = BrokerEngine.new()
+    assert e.create_topic(tailbird_types.TopicConfig { name: "shd", partitions: 1 }) == tailbird_types.ERR_NONE
+    let b = rfc_bytes("0123456789abcdef")
+    for i in 0..3 {
+        assert e.produce("shd", 0, b, 1, -1, -1, -1, i.to_i64(), i.to_i64(), false).base_offset == i.to_i64()
+    }
+    let missing = e.describe_share_group_offsets("nope", "shd", 0)
+    assert missing.0 == tailbird_types.ERR_GROUP_ID_NOT_FOUND
+    assert missing.1 == -1
+    assert missing.2 == -1
+    let empty = e.describe_share_group_offsets("", "shd", 0)
+    assert empty.0 == tailbird_types.ERR_INVALID_GROUP_ID
+    assert e.configure_share_group("sgd", 5) == tailbird_types.ERR_NONE
+    let no_topic = e.describe_share_group_offsets("sgd", "no-topic", 0)
+    assert no_topic.0 == tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+    let bad_part = e.describe_share_group_offsets("sgd", "shd", 2)
+    assert bad_part.0 == tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+    let fresh = e.describe_share_group_offsets("sgd", "shd", 0)
+    assert fresh.0 == tailbird_types.ERR_NONE
+    assert fresh.1 == 0
+    assert fresh.2 == 0
+    let f1 = e.share_fetch("sgd", "m1", "shd", 0, 2)
+    assert f1.records.len() == 2
+    let acquired = e.describe_share_group_offsets("sgd", "shd", 0)
+    assert acquired.0 == tailbird_types.ERR_NONE
+    assert acquired.1 == 0
+    assert e.share_acknowledge("sgd", "m1", "shd", 0, 0, .Accept).error_code == tailbird_types.ERR_NONE
+    let progressed = e.describe_share_group_offsets("sgd", "shd", 0)
+    assert progressed.1 == 1
+    assert e.share_acknowledge("sgd", "m1", "shd", 0, 1, .Release).error_code == tailbird_types.ERR_NONE
+    let released = e.describe_share_group_offsets("sgd", "shd", 0)
+    assert released.1 == 1
+    let f2 = e.share_fetch("sgd", "m1", "shd", 0, 3)
+    assert f2.records.len() == 2
+    assert e.share_acknowledge("sgd", "m1", "shd", 0, 1, .Accept).error_code == tailbird_types.ERR_NONE
+    assert e.share_acknowledge("sgd", "m1", "shd", 0, 2, .Accept).error_code == tailbird_types.ERR_NONE
+    let done = e.describe_share_group_offsets("sgd", "shd", 0)
+    assert done.1 == 3
+    assert e.delete_records("shd", 0, 2) == 2
+    assert e.produce("shd", 0, b, 1, -1, -1, -1, 9, 9, false).base_offset == 3
+    let f3 = e.share_fetch("sgd", "m1", "shd", 0, 1)
+    assert f3.records.len() == 1
+    assert f3.records[0].offset == 3
+    assert e.delete_records("shd", 0, 3) == 3
+    let clamped = e.describe_share_group_offsets("sgd", "shd", 0)
+    assert clamped.0 == tailbird_types.ERR_NONE
+    assert clamped.1 == 3
+}
+
+test "share group offset alter and delete lifecycle" {
+    let e = BrokerEngine.new()
+    assert e.create_topic(tailbird_types.TopicConfig { name: "sga", partitions: 2 }) == tailbird_types.ERR_NONE
+    let b = rfc_bytes("0123456789abcdef")
+    for i in 0..4 {
+        assert e.produce("sga", 0, b, 1, -1, -1, -1, i.to_i64(), i.to_i64(), false).base_offset == i.to_i64()
+    }
+    assert e.produce("sga", 1, b, 1, -1, -1, -1, 10, 10, false).base_offset == 0
+    assert e.alter_share_group_offsets("", "sga", 0, 2) == tailbird_types.ERR_INVALID_GROUP_ID
+    assert e.alter_share_group_offsets("missing", "sga", 0, 2) == tailbird_types.ERR_GROUP_ID_NOT_FOUND
+    assert e.configure_share_group("sage", 5) == tailbird_types.ERR_NONE
+    assert e.alter_share_group_offsets("sage", "sga", 0, -1) == tailbird_types.ERR_INVALID_REQUEST
+    assert e.alter_share_group_offsets("sage", "no-topic", 0, 2) == tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+    assert e.alter_share_group_offsets("sage", "sga", -1, 2) == tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+    assert e.alter_share_group_offsets("sage", "sga", 2, 2) == tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+    assert e.alter_share_group_offsets("sage", "sga", 0, 2) == tailbird_types.ERR_NONE
+    let d0 = e.describe_share_group_offsets("sage", "sga", 0)
+    assert d0.0 == tailbird_types.ERR_NONE
+    assert d0.1 == 2
+    let f0 = e.share_fetch("sage", "m1", "sga", 0, 1)
+    assert f0.error_code == tailbird_types.ERR_NONE
+    assert f0.records.len() == 1
+    assert f0.records[0].offset == 2
+    assert e.share_acknowledge("sage", "m1", "sga", 0, 2, .Accept).error_code == tailbird_types.ERR_NONE
+    let d1 = e.describe_share_group_offsets("sage", "sga", 0)
+    assert d1.0 == tailbird_types.ERR_NONE
+    assert d1.1 == 3
+    assert e.alter_share_group_offsets("sage", "sga", 0, 1) == tailbird_types.ERR_NONE
+    let d2 = e.describe_share_group_offsets("sage", "sga", 0)
+    assert d2.0 == tailbird_types.ERR_NONE
+    assert d2.1 == 1
+    assert e.alter_share_group_offsets("sage", "sga", 1, 1) == tailbird_types.ERR_NONE
+    assert e.describe_share_group_offsets("sage", "sga", 1).1 == 1
+    assert e.delete_share_group_offsets("", "sga") == tailbird_types.ERR_INVALID_GROUP_ID
+    assert e.delete_share_group_offsets("missing", "sga") == tailbird_types.ERR_GROUP_ID_NOT_FOUND
+    assert e.delete_share_group_offsets("sage", "no-topic") == tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+    assert e.delete_share_group_offsets("sage", "sga") == tailbird_types.ERR_NONE
+    assert e.describe_share_group_offsets("sage", "sga", 0).1 == 0
+    assert e.describe_share_group_offsets("sage", "sga", 1).1 == 0
+    assert e.delete_share_group_offsets("sage", "sga") == tailbird_types.ERR_NONE
+    assert e.alter_share_group_offsets("sage", "sga", 1, 0) == tailbird_types.ERR_NONE
+    assert e.describe_share_group_offsets("sage", "sga", 1).1 == 0
+}
+
+test "list offsets max timestamp and batch timestamp search" {
+    let e = BrokerEngine.new()
+    assert e.create_topic(tailbird_types.TopicConfig { name: "tsx", partitions: 1 }) == tailbird_types.ERR_NONE
+    let b = rfc_bytes("0123456789abcdef")
+    assert e.produce("tsx", 0, b, 1, -1, -1, -1, 100, 150, false).base_offset == 0
+    assert e.produce("tsx", 0, b, 1, -1, -1, -1, 120, 300, false).base_offset == 1
+    assert e.produce("tsx", 0, b, 1, -1, -1, -1, 200, 250, false).base_offset == 2
+    let t0 = e.list_offsets("tsx", 0, 0)
+    assert t0.error_code == tailbird_types.ERR_NONE
+    assert t0.offset == 0
+    assert t0.timestamp == 150
+    let t150 = e.list_offsets("tsx", 0, 150)
+    assert t150.offset == 0
+    assert t150.timestamp == 150
+    let t151 = e.list_offsets("tsx", 0, 151)
+    assert t151.offset == 1
+    assert t151.timestamp == 300
+    let t300 = e.list_offsets("tsx", 0, 300)
+    assert t300.offset == 1
+    assert t300.timestamp == 300
+    let t301 = e.list_offsets("tsx", 0, 301)
+    assert t301.error_code == tailbird_types.ERR_NONE
+    assert t301.offset == -1
+    assert t301.timestamp == -1
+    let max = e.list_offsets("tsx", 0, -3)
+    assert max.error_code == tailbird_types.ERR_NONE
+    assert max.offset == 1
+    assert max.timestamp == 300
+    let earliest = e.list_offsets("tsx", 0, -2)
+    assert earliest.offset == 0
+    assert earliest.timestamp == -1
+    let latest = e.list_offsets("tsx", 0, -1)
+    assert latest.offset == 3
+    assert latest.timestamp == -1
+    assert e.list_offsets("tsx", 0, -4).error_code == tailbird_types.ERR_INVALID_TIMESTAMP
+    assert e.delete_records("tsx", 0, 1) == 1
+    let after1 = e.list_offsets("tsx", 0, 0)
+    assert after1.offset == 1
+    assert after1.timestamp == 300
+    let max1 = e.list_offsets("tsx", 0, -3)
+    assert max1.offset == 1
+    assert max1.timestamp == 300
+    assert e.delete_records("tsx", 0, 2) == 2
+    let max2 = e.list_offsets("tsx", 0, -3)
+    assert max2.offset == 2
+    assert max2.timestamp == 250
+    assert e.offset_commit("tg", "tsx", 0, -1, "bad") == ERR_INVALID_COMMIT_OFFSET_SIZE
+    assert ERR_INVALID_COMMIT_OFFSET_SIZE == 28
+    let e2 = BrokerEngine.new()
+    assert e2.create_topic(tailbird_types.TopicConfig { name: "tsempty" }) == tailbird_types.ERR_NONE
+    let empty_max = e2.list_offsets("tsempty", 0, -3)
+    assert empty_max.error_code == tailbird_types.ERR_NONE
+    assert empty_max.offset == -1
+    assert empty_max.timestamp == -1
+}
+
+test "delete topic cleans group assignments subscriptions and share state" {
+    let e = BrokerEngine.new()
+    assert e.create_topic(tailbird_types.TopicConfig { name: "dcl", partitions: 1 }) == tailbird_types.ERR_NONE
+    let b = rfc_bytes("0123456789abcdef")
+    assert e.produce("dcl", 0, b, 1, -1, -1, -1, 10, 10, false).base_offset == 0
+    let cj = e.join_group("dg", .None, "c1", "h", 10000, 30000, "consumer", ["range"])
+    assert cj.error_code == tailbird_types.ERR_NONE
+    let assigns: Vec<MemberAssignment> = [
+        MemberAssignment { member_id: cj.member_id.clone(), topic: "dcl", partitions: [0] },
+    ]
+    assert e.sync_group("dg", cj.member_id, cj.generation_id, assigns).error_code == tailbird_types.ERR_NONE
+    let kh = e.consumer_group_heartbeat("kg", "m1", 0, "c1", "range", [TopicSubscription { topic: "dcl", partitions: 1 }])
+    assert kh.error_code == tailbird_types.ERR_NONE
+    assert e.configure_share_group("sg", 3) == tailbird_types.ERR_NONE
+    let sf = e.share_fetch("sg", "m1", "dcl", 0, 1)
+    assert sf.records.len() == 1
+    let (_, start, _) = e.describe_share_group_offsets("sg", "dcl", 0)
+    assert start == 0
+    assert e.offset_commit("og", "dcl", 0, 1, "m") == tailbird_types.ERR_NONE
+    assert e.delete_topic("dcl") == tailbird_types.ERR_NONE
+    let .Some(cg) = e.classic_groups.get_view_str("dg") else {
+        assert false
+        return
+    }
+    assert cg.members[0].assignment.len() == 0
+    let .Some(kg) = e.kip_groups.get_view_str("kg") else {
+        assert false
+        return
+    }
+    assert kg.members[0].subscriptions.len() == 0
+    assert kg.members[0].assignment.len() == 0
+    assert !e.offset_fetch("og", "dcl", 0).found
+    let listed = e.describe_share_group_offsets("sg", "dcl", 0)
+    assert listed.0 == tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+    assert e.create_topic(tailbird_types.TopicConfig { name: "dcl", partitions: 1 }) == tailbird_types.ERR_NONE
+    assert e.produce("dcl", 0, b, 1, -1, -1, -1, 20, 20, false).base_offset == 0
+    let sf2 = e.share_fetch("sg", "m2", "dcl", 0, 1)
+    assert sf2.records.len() == 1
+    assert sf2.records[0].offset == 0
+}

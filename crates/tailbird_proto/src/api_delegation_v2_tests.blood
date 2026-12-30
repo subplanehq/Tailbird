@@ -1,0 +1,1487 @@
+namespace tailbird_proto
+
+priv fn delv2_create_req_roundtrip(req: CreateDelegationTokenRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(128)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: CreateDelegationTokenRequest = CreateDelegationTokenRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn delv2_create_resp_roundtrip(resp: CreateDelegationTokenResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(128)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: CreateDelegationTokenResponse = CreateDelegationTokenResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+priv fn delv2_renew_req_roundtrip(req: RenewDelegationTokenRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(64)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: RenewDelegationTokenRequest = RenewDelegationTokenRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn delv2_renew_resp_roundtrip(resp: RenewDelegationTokenResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(32)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: RenewDelegationTokenResponse = RenewDelegationTokenResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+priv fn delv2_expire_req_roundtrip(req: ExpireDelegationTokenRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(64)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: ExpireDelegationTokenRequest = ExpireDelegationTokenRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn delv2_expire_resp_roundtrip(resp: ExpireDelegationTokenResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(32)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: ExpireDelegationTokenResponse = ExpireDelegationTokenResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+priv fn delv2_describe_req_roundtrip(req: DescribeDelegationTokenRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(128)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: DescribeDelegationTokenRequest = DescribeDelegationTokenRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn delv2_describe_resp_roundtrip(resp: DescribeDelegationTokenResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(256)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: DescribeDelegationTokenResponse = DescribeDelegationTokenResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+priv fn delv2_list_metrics_req_roundtrip(req: ListClientMetricsResourcesRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(16)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: ListClientMetricsResourcesRequest = ListClientMetricsResourcesRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn delv2_list_metrics_resp_roundtrip(resp: ListClientMetricsResourcesResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(128)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: ListClientMetricsResourcesResponse = ListClientMetricsResourcesResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+priv fn delv2_share_offsets_req_roundtrip(req: DescribeShareGroupOffsetsRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(128)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: DescribeShareGroupOffsetsRequest = DescribeShareGroupOffsetsRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn delv2_share_offsets_resp_roundtrip(resp: DescribeShareGroupOffsetsResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(256)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: DescribeShareGroupOffsetsResponse = DescribeShareGroupOffsetsResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+priv fn delv2_create_req_sample() -> CreateDelegationTokenRequest {
+    let renewers: Vec<CreatableRenewer> = []
+    renewers.push(CreatableRenewer { principal_type: "User", principal_name: "alice" })
+    renewers.push(CreatableRenewer { principal_type: "User", principal_name: "bob" })
+    CreateDelegationTokenRequest {
+        owner_principal_type: .None
+        owner_principal_name: .None
+        renewers
+        max_lifetime_ms: 60000
+    }
+}
+
+priv fn delv2_create_req_owner_sample() -> CreateDelegationTokenRequest {
+    let renewers: Vec<CreatableRenewer> = []
+    renewers.push(CreatableRenewer { principal_type: "User", principal_name: "alice" })
+    CreateDelegationTokenRequest {
+        owner_principal_type: .Some("User")
+        owner_principal_name: .Some("alice")
+        renewers
+        max_lifetime_ms: 60000
+    }
+}
+
+priv fn delv2_create_resp_sample(requester_type: str, requester_name: str) -> CreateDelegationTokenResponse {
+    CreateDelegationTokenResponse {
+        error_code: 0
+        principal_type: "User"
+        principal_name: "alice"
+        token_requester_principal_type: requester_type.clone()
+        token_requester_principal_name: requester_name.clone()
+        issue_timestamp_ms: 1000
+        expiry_timestamp_ms: 2000
+        max_timestamp_ms: 3000
+        token_id: "token-1"
+        hmac: b"\xaa\xbb\xcc"
+        throttle_time_ms: 12
+    }
+}
+
+priv fn delv2_renew_req_sample() -> RenewDelegationTokenRequest {
+    RenewDelegationTokenRequest { hmac: b"\x01\x02\x03\x04", renew_period_ms: 5000 }
+}
+
+priv fn delv2_renew_resp_sample() -> RenewDelegationTokenResponse {
+    RenewDelegationTokenResponse { error_code: 0, expiry_timestamp_ms: 15000, throttle_time_ms: 7 }
+}
+
+priv fn delv2_expire_req_sample() -> ExpireDelegationTokenRequest {
+    ExpireDelegationTokenRequest { hmac: b"\x05\x06\x07\x08", expiry_time_period_ms: 2500 }
+}
+
+priv fn delv2_expire_resp_sample() -> ExpireDelegationTokenResponse {
+    ExpireDelegationTokenResponse { error_code: 7, expiry_timestamp_ms: 12345, throttle_time_ms: 3 }
+}
+
+priv fn delv2_describe_req_sample() -> DescribeDelegationTokenRequest {
+    let owners: Vec<DescribeDelegationTokenOwner> = []
+    owners.push(DescribeDelegationTokenOwner { principal_type: "User", principal_name: "alice" })
+    owners.push(DescribeDelegationTokenOwner { principal_type: "User", principal_name: "bob" })
+    DescribeDelegationTokenRequest { owners: .Some(owners) }
+}
+
+priv fn delv2_describe_resp_sample(requester_type: str, requester_name: str) -> DescribeDelegationTokenResponse {
+    let renewers: Vec<DescribedDelegationTokenRenewer> = []
+    renewers.push(DescribedDelegationTokenRenewer { principal_type: "User", principal_name: "bob" })
+    let tokens: Vec<DescribedDelegationToken> = []
+    tokens.push(DescribedDelegationToken {
+        principal_type: "User"
+        principal_name: "alice"
+        token_requester_principal_type: requester_type.clone()
+        token_requester_principal_name: requester_name.clone()
+        issue_timestamp: 1000
+        expiry_timestamp: 2000
+        max_timestamp: 3000
+        token_id: "token-1"
+        hmac: b"\xde\xad\xbe\xef"
+        renewers
+    })
+    DescribeDelegationTokenResponse { error_code: 0, tokens, throttle_time_ms: 5 }
+}
+
+priv fn delv2_list_metrics_req_sample() -> ListClientMetricsResourcesRequest {
+    ListClientMetricsResourcesRequest {}
+}
+
+priv fn delv2_list_metrics_resp_sample() -> ListClientMetricsResourcesResponse {
+    let resources: Vec<ClientMetricsResource> = []
+    resources.push(ClientMetricsResource { name: "r1" })
+    resources.push(ClientMetricsResource { name: "r2" })
+    ListClientMetricsResourcesResponse {
+        throttle_time_ms: 7
+        error_code: 0
+        client_metrics_resources: resources
+    }
+}
+
+priv fn delv2_share_offsets_req_sample() -> DescribeShareGroupOffsetsRequest {
+    let topic_partitions: Vec<DescribeShareGroupOffsetsRequestTopic> = []
+    topic_partitions.push(DescribeShareGroupOffsetsRequestTopic { topic_name: "orders", partitions: i32s2(0, 1) })
+    topic_partitions.push(DescribeShareGroupOffsetsRequestTopic { topic_name: "events", partitions: [2] })
+    let groups: Vec<DescribeShareGroupOffsetsRequestGroup> = []
+    groups.push(DescribeShareGroupOffsetsRequestGroup { group_id: "group-a", topics: topic_partitions })
+    groups.push(DescribeShareGroupOffsetsRequestGroup { group_id: "group-b", topics: [] })
+    DescribeShareGroupOffsetsRequest { groups }
+}
+
+priv fn delv2_share_offsets_resp_sample() -> DescribeShareGroupOffsetsResponse {
+    let partitions: Vec<DescribeShareGroupOffsetsResponsePartition> = []
+    partitions.push(DescribeShareGroupOffsetsResponsePartition {
+        partition_index: 0
+        start_offset: 100
+        leader_epoch: 3
+        error_code: 0
+        error_message: .None
+    })
+    partitions.push(DescribeShareGroupOffsetsResponsePartition {
+        partition_index: 1
+        start_offset: 200
+        leader_epoch: -1
+        error_code: 42
+        error_message: .Some("boom")
+    })
+    let responses: Vec<DescribeShareGroupOffsetsResponseTopic> = []
+    responses.push(DescribeShareGroupOffsetsResponseTopic {
+        topic_name: "orders"
+        topic_id: sample_uuid()
+        partitions
+    })
+    let groups: Vec<DescribeShareGroupOffsetsResponseGroup> = []
+    groups.push(DescribeShareGroupOffsetsResponseGroup { group_id: "group-a", responses })
+    groups.push(DescribeShareGroupOffsetsResponseGroup { group_id: "group-b", responses: [] })
+    DescribeShareGroupOffsetsResponse { throttle_time_ms: 9, groups }
+}
+
+priv fn delv2_known_error(k: ProtoErrorKind) -> bool {
+    match k {
+        .Truncated | .InvalidVarint | .InvalidUtf8 | .InvalidLength | .InvalidBool | .InvalidTaggedFields => true
+        _ => false
+    }
+}
+
+priv fn delv2_fuzz_create_req(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = CreateDelegationTokenRequest.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !delv2_known_error(kind) } }
+    !bad
+}
+
+priv fn delv2_fuzz_create_resp(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = CreateDelegationTokenResponse.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !delv2_known_error(kind) } }
+    !bad
+}
+
+priv fn delv2_fuzz_renew_req(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = RenewDelegationTokenRequest.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !delv2_known_error(kind) } }
+    !bad
+}
+
+priv fn delv2_fuzz_renew_resp(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = RenewDelegationTokenResponse.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !delv2_known_error(kind) } }
+    !bad
+}
+
+priv fn delv2_fuzz_expire_req(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = ExpireDelegationTokenRequest.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !delv2_known_error(kind) } }
+    !bad
+}
+
+priv fn delv2_fuzz_expire_resp(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = ExpireDelegationTokenResponse.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !delv2_known_error(kind) } }
+    !bad
+}
+
+priv fn delv2_fuzz_describe_req(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = DescribeDelegationTokenRequest.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !delv2_known_error(kind) } }
+    !bad
+}
+
+priv fn delv2_fuzz_describe_resp(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = DescribeDelegationTokenResponse.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !delv2_known_error(kind) } }
+    !bad
+}
+
+priv fn delv2_fuzz_list_metrics_req(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = ListClientMetricsResourcesRequest.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !delv2_known_error(kind) } }
+    !bad
+}
+
+priv fn delv2_fuzz_list_metrics_resp(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = ListClientMetricsResourcesResponse.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !delv2_known_error(kind) } }
+    !bad
+}
+
+priv fn delv2_fuzz_share_offsets_req(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = DescribeShareGroupOffsetsRequest.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !delv2_known_error(kind) } }
+    !bad
+}
+
+priv fn delv2_fuzz_share_offsets_resp(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = DescribeShareGroupOffsetsResponse.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !delv2_known_error(kind) } }
+    !bad
+}
+
+@budget(max_heap_allocs: 0)
+priv fn delv2_bomb_create_req(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .TrailingBytes
+    try { let _ = CreateDelegationTokenRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn delv2_bomb_create_resp(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .TrailingBytes
+    try { let _ = CreateDelegationTokenResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn delv2_bomb_renew_req(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .TrailingBytes
+    try { let _ = RenewDelegationTokenRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn delv2_bomb_renew_resp(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .TrailingBytes
+    try { let _ = RenewDelegationTokenResponse.decode(mut r, 2)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn delv2_bomb_expire_req(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .TrailingBytes
+    try { let _ = ExpireDelegationTokenRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn delv2_bomb_expire_resp(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .TrailingBytes
+    try { let _ = ExpireDelegationTokenResponse.decode(mut r, 2)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn delv2_bomb_describe_req(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeDelegationTokenRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn delv2_bomb_describe_resp(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeDelegationTokenResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn delv2_bomb_list_metrics_req(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .TrailingBytes
+    try { let _ = ListClientMetricsResourcesRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn delv2_bomb_list_metrics_resp(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .TrailingBytes
+    try { let _ = ListClientMetricsResourcesResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn delv2_bomb_share_offsets_req(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeShareGroupOffsetsRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn delv2_bomb_share_offsets_resp(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeShareGroupOffsetsResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+priv fn delv2_prefix_zeros(n: u32, tail: [u8]) -> Vec<u8> {
+    let w = WireWriter.with_capacity(n.to_u64() + tail.len())
+    let i: u32 = 0
+    while i < n {
+        w.write_u8(0)
+        i += 1
+    }
+    w.write_raw(tail)
+    w.into_vec()
+}
+
+test "delegation v2 api keys and flexible headers" {
+    assert API_CREATE_DELEGATION_TOKEN == 38
+    assert API_RENEW_DELEGATION_TOKEN == 39
+    assert API_EXPIRE_DELEGATION_TOKEN == 40
+    assert API_DESCRIBE_DELEGATION_TOKEN == 41
+    assert API_LIST_CLIENT_METRICS_RESOURCES == 74
+    assert API_DESCRIBE_SHARE_GROUP_OFFSETS == 90
+
+    let old_delegation: Vec<i16> = []
+    old_delegation.push(0)
+    old_delegation.push(1)
+    for v in old_delegation {
+        assert !is_flexible_version(API_CREATE_DELEGATION_TOKEN, v)
+        assert request_header_version(API_CREATE_DELEGATION_TOKEN, v) == 1
+        assert response_header_version(API_CREATE_DELEGATION_TOKEN, v) == 0
+        assert !is_flexible_version(API_DESCRIBE_DELEGATION_TOKEN, v)
+        assert request_header_version(API_DESCRIBE_DELEGATION_TOKEN, v) == 1
+        assert response_header_version(API_DESCRIBE_DELEGATION_TOKEN, v) == 0
+    }
+
+    let new_delegation: Vec<i16> = []
+    new_delegation.push(2)
+    new_delegation.push(3)
+    for v in new_delegation {
+        assert is_flexible_version(API_CREATE_DELEGATION_TOKEN, v)
+        assert request_header_version(API_CREATE_DELEGATION_TOKEN, v) == 2
+        assert response_header_version(API_CREATE_DELEGATION_TOKEN, v) == 1
+        assert is_flexible_version(API_DESCRIBE_DELEGATION_TOKEN, v)
+        assert request_header_version(API_DESCRIBE_DELEGATION_TOKEN, v) == 2
+        assert response_header_version(API_DESCRIBE_DELEGATION_TOKEN, v) == 1
+    }
+
+    let renew_versions: Vec<i16> = []
+    renew_versions.push(0)
+    renew_versions.push(1)
+    renew_versions.push(2)
+    for v in renew_versions {
+        let flex: bool = v >= 2
+        assert is_flexible_version(API_RENEW_DELEGATION_TOKEN, v) == flex
+        assert is_flexible_version(API_EXPIRE_DELEGATION_TOKEN, v) == flex
+        assert request_header_version(API_RENEW_DELEGATION_TOKEN, v) == if flex { 2 } else { 1 }
+        assert response_header_version(API_RENEW_DELEGATION_TOKEN, v) == if flex { 1 } else { 0 }
+        assert request_header_version(API_EXPIRE_DELEGATION_TOKEN, v) == if flex { 2 } else { 1 }
+        assert response_header_version(API_EXPIRE_DELEGATION_TOKEN, v) == if flex { 1 } else { 0 }
+    }
+
+    assert is_flexible_version(API_LIST_CLIENT_METRICS_RESOURCES, 0)
+    assert request_header_version(API_LIST_CLIENT_METRICS_RESOURCES, 0) == 2
+    assert response_header_version(API_LIST_CLIENT_METRICS_RESOURCES, 0) == 1
+    assert is_flexible_version(API_DESCRIBE_SHARE_GROUP_OFFSETS, 0)
+    assert request_header_version(API_DESCRIBE_SHARE_GROUP_OFFSETS, 0) == 2
+    assert response_header_version(API_DESCRIBE_SHARE_GROUP_OFFSETS, 0) == 1
+    assert !is_flexible_version(100, 0)
+}
+
+test "create delegation token all versions roundtrip" {
+    let req = delv2_create_req_sample()
+    let req_versions: Vec<i16> = []
+    req_versions.push(0)
+    req_versions.push(1)
+    req_versions.push(2)
+    req_versions.push(3)
+    for v in req_versions {
+        assert delv2_create_req_roundtrip(req, v)?
+    }
+    let req_empty = CreateDelegationTokenRequest {
+        owner_principal_type: .None
+        owner_principal_name: .None
+        renewers: []
+        max_lifetime_ms: -1
+    }
+    for v in req_versions {
+        assert delv2_create_req_roundtrip(req_empty, v)?
+    }
+    let owner_req = delv2_create_req_owner_sample()
+    assert delv2_create_req_roundtrip(owner_req, 3)?
+    let null_type_req = CreateDelegationTokenRequest {
+        owner_principal_type: .None
+        owner_principal_name: .Some("alice")
+        renewers: []
+        max_lifetime_ms: 0
+    }
+    assert delv2_create_req_roundtrip(null_type_req, 3)?
+    let null_name_req = CreateDelegationTokenRequest {
+        owner_principal_type: .Some("User")
+        owner_principal_name: .None
+        renewers: []
+        max_lifetime_ms: 9223372036854775807
+    }
+    assert delv2_create_req_roundtrip(null_name_req, 3)?
+
+    let resp = delv2_create_resp_sample("", "")
+    let resp_versions: Vec<i16> = []
+    resp_versions.push(0)
+    resp_versions.push(1)
+    resp_versions.push(2)
+    resp_versions.push(3)
+    for v in resp_versions {
+        assert delv2_create_resp_roundtrip(resp, v)?
+    }
+    let rich = delv2_create_resp_sample("User", "bob")
+    assert delv2_create_resp_roundtrip(rich, 3)?
+    let empty = CreateDelegationTokenResponse {
+        error_code: 42
+        principal_type: ""
+        principal_name: ""
+        token_requester_principal_type: ""
+        token_requester_principal_name: ""
+        issue_timestamp_ms: -1
+        expiry_timestamp_ms: -1
+        max_timestamp_ms: -1
+        token_id: ""
+        hmac: []
+        throttle_time_ms: -1
+    }
+    for v in resp_versions {
+        assert delv2_create_resp_roundtrip(empty, v)?
+    }
+    let empty_v3 = CreateDelegationTokenResponse {
+        error_code: 42
+        principal_type: ""
+        principal_name: ""
+        token_requester_principal_type: ""
+        token_requester_principal_name: "anonymous"
+        issue_timestamp_ms: -1
+        expiry_timestamp_ms: -1
+        max_timestamp_ms: -1
+        token_id: ""
+        hmac: []
+        throttle_time_ms: -1
+    }
+    assert delv2_create_resp_roundtrip(empty_v3, 3)?
+}
+
+test "renew and expire delegation token all versions roundtrip" {
+    let renew_req = delv2_renew_req_sample()
+    let renew_versions: Vec<i16> = []
+    renew_versions.push(0)
+    renew_versions.push(1)
+    renew_versions.push(2)
+    for v in renew_versions {
+        assert delv2_renew_req_roundtrip(renew_req, v)?
+    }
+    let renew_req_empty = RenewDelegationTokenRequest { hmac: [], renew_period_ms: -1 }
+    for v in renew_versions {
+        assert delv2_renew_req_roundtrip(renew_req_empty, v)?
+    }
+    let renew_resp = delv2_renew_resp_sample()
+    for v in renew_versions {
+        assert delv2_renew_resp_roundtrip(renew_resp, v)?
+    }
+    let renew_resp_err = RenewDelegationTokenResponse { error_code: 44, expiry_timestamp_ms: -1, throttle_time_ms: 99 }
+    for v in renew_versions {
+        assert delv2_renew_resp_roundtrip(renew_resp_err, v)?
+    }
+
+    let expire_req = delv2_expire_req_sample()
+    let expire_versions: Vec<i16> = []
+    expire_versions.push(0)
+    expire_versions.push(1)
+    expire_versions.push(2)
+    for v in expire_versions {
+        assert delv2_expire_req_roundtrip(expire_req, v)?
+    }
+    let expire_req_empty = ExpireDelegationTokenRequest { hmac: [], expiry_time_period_ms: -1 }
+    for v in expire_versions {
+        assert delv2_expire_req_roundtrip(expire_req_empty, v)?
+    }
+    let expire_resp = delv2_expire_resp_sample()
+    for v in expire_versions {
+        assert delv2_expire_resp_roundtrip(expire_resp, v)?
+    }
+    let expire_resp_err = ExpireDelegationTokenResponse { error_code: 0, expiry_timestamp_ms: 9223372036854775807, throttle_time_ms: 0 }
+    for v in expire_versions {
+        assert delv2_expire_resp_roundtrip(expire_resp_err, v)?
+    }
+}
+
+test "describe delegation token all versions roundtrip" {
+    let req = delv2_describe_req_sample()
+    let req_versions: Vec<i16> = []
+    req_versions.push(0)
+    req_versions.push(1)
+    req_versions.push(2)
+    req_versions.push(3)
+    for v in req_versions {
+        assert delv2_describe_req_roundtrip(req, v)?
+    }
+    let req_null = DescribeDelegationTokenRequest { owners: .None }
+    for v in req_versions {
+        assert delv2_describe_req_roundtrip(req_null, v)?
+    }
+    let req_empty = DescribeDelegationTokenRequest { owners: .Some([]) }
+    for v in req_versions {
+        assert delv2_describe_req_roundtrip(req_empty, v)?
+    }
+    let one_owner: Vec<DescribeDelegationTokenOwner> = []
+    one_owner.push(DescribeDelegationTokenOwner { principal_type: "", principal_name: "" })
+    let req_one = DescribeDelegationTokenRequest { owners: .Some(one_owner) }
+    for v in req_versions {
+        assert delv2_describe_req_roundtrip(req_one, v)?
+    }
+
+    let resp = delv2_describe_resp_sample("", "")
+    let resp_versions: Vec<i16> = []
+    resp_versions.push(0)
+    resp_versions.push(1)
+    resp_versions.push(2)
+    resp_versions.push(3)
+    for v in resp_versions {
+        assert delv2_describe_resp_roundtrip(resp, v)?
+    }
+    let rich = delv2_describe_resp_sample("User", "bob")
+    assert delv2_describe_resp_roundtrip(rich, 3)?
+    let resp_empty = DescribeDelegationTokenResponse { error_code: 42, tokens: [], throttle_time_ms: -1 }
+    for v in resp_versions {
+        assert delv2_describe_resp_roundtrip(resp_empty, v)?
+    }
+    let tokens: Vec<DescribedDelegationToken> = []
+    tokens.push(DescribedDelegationToken {
+        principal_type: ""
+        principal_name: ""
+        token_requester_principal_type: ""
+        token_requester_principal_name: ""
+        issue_timestamp: 0
+        expiry_timestamp: 0
+        max_timestamp: 0
+        token_id: ""
+        hmac: []
+        renewers: []
+    })
+    let resp_min = DescribeDelegationTokenResponse { error_code: 0, tokens, throttle_time_ms: 0 }
+    for v in resp_versions {
+        assert delv2_describe_resp_roundtrip(resp_min, v)?
+    }
+    let tokens_v3: Vec<DescribedDelegationToken> = []
+    let renewers_v3: Vec<DescribedDelegationTokenRenewer> = []
+    renewers_v3.push(DescribedDelegationTokenRenewer { principal_type: "User", principal_name: "carol" })
+    renewers_v3.push(DescribedDelegationTokenRenewer { principal_type: "", principal_name: "" })
+    tokens_v3.push(DescribedDelegationToken {
+        principal_type: "User"
+        principal_name: "alice"
+        token_requester_principal_type: "User"
+        token_requester_principal_name: "bob"
+        issue_timestamp: -5
+        expiry_timestamp: 5
+        max_timestamp: 10
+        token_id: "token-2"
+        hmac: b"\x00\x01\x02"
+        renewers: renewers_v3
+    })
+    let resp_v3 = DescribeDelegationTokenResponse { error_code: 33, tokens: tokens_v3, throttle_time_ms: 17 }
+    assert delv2_describe_resp_roundtrip(resp_v3, 3)?
+}
+
+test "list client metrics resources v0 roundtrip" {
+    let req = delv2_list_metrics_req_sample()
+    assert delv2_list_metrics_req_roundtrip(req, 0)?
+    let resp = delv2_list_metrics_resp_sample()
+    assert delv2_list_metrics_resp_roundtrip(resp, 0)?
+    let empty = ListClientMetricsResourcesResponse {
+        throttle_time_ms: 0
+        error_code: 0
+        client_metrics_resources: []
+    }
+    assert delv2_list_metrics_resp_roundtrip(empty, 0)?
+    let err = ListClientMetricsResourcesResponse {
+        throttle_time_ms: -1
+        error_code: 42
+        client_metrics_resources: []
+    }
+    assert delv2_list_metrics_resp_roundtrip(err, 0)?
+    let resources: Vec<ClientMetricsResource> = []
+    resources.push(ClientMetricsResource { name: "" })
+    resources.push(ClientMetricsResource { name: "client-metrics" })
+    let rich = ListClientMetricsResourcesResponse {
+        throttle_time_ms: 2147483647
+        error_code: -1
+        client_metrics_resources: resources
+    }
+    assert delv2_list_metrics_resp_roundtrip(rich, 0)?
+}
+
+test "describe share group offsets v0 roundtrip" {
+    let req = delv2_share_offsets_req_sample()
+    assert delv2_share_offsets_req_roundtrip(req, 0)?
+    let req_empty = DescribeShareGroupOffsetsRequest { groups: [] }
+    assert delv2_share_offsets_req_roundtrip(req_empty, 0)?
+    let groups: Vec<DescribeShareGroupOffsetsRequestGroup> = []
+    let topics: Vec<DescribeShareGroupOffsetsRequestTopic> = []
+    topics.push(DescribeShareGroupOffsetsRequestTopic { topic_name: "", partitions: [] })
+    groups.push(DescribeShareGroupOffsetsRequestGroup { group_id: "", topics })
+    let req_edge = DescribeShareGroupOffsetsRequest { groups }
+    assert delv2_share_offsets_req_roundtrip(req_edge, 0)?
+
+    let resp = delv2_share_offsets_resp_sample()
+    assert delv2_share_offsets_resp_roundtrip(resp, 0)?
+    let resp_empty = DescribeShareGroupOffsetsResponse { throttle_time_ms: 0, groups: [] }
+    assert delv2_share_offsets_resp_roundtrip(resp_empty, 0)?
+    let resp_err = DescribeShareGroupOffsetsResponse { throttle_time_ms: -1, groups: [] }
+    assert delv2_share_offsets_resp_roundtrip(resp_err, 0)?
+    let parts: Vec<DescribeShareGroupOffsetsResponsePartition> = []
+    parts.push(DescribeShareGroupOffsetsResponsePartition {
+        partition_index: -1
+        start_offset: -1
+        leader_epoch: -1
+        error_code: 0
+        error_message: .Some("")
+    })
+    let responses: Vec<DescribeShareGroupOffsetsResponseTopic> = []
+    responses.push(DescribeShareGroupOffsetsResponseTopic {
+        topic_name: ""
+        topic_id: Uuid.zero()
+        partitions: parts
+    })
+    let resp_groups: Vec<DescribeShareGroupOffsetsResponseGroup> = []
+    resp_groups.push(DescribeShareGroupOffsetsResponseGroup { group_id: "", responses })
+    let resp_edge = DescribeShareGroupOffsetsResponse { throttle_time_ms: 2147483647, groups: resp_groups }
+    assert delv2_share_offsets_resp_roundtrip(resp_edge, 0)?
+}
+
+test "delegation v2 exact wire bytes" {
+    let renewers: Vec<CreatableRenewer> = []
+    renewers.push(CreatableRenewer { principal_type: "User", principal_name: "alice" })
+    let create_req_v0 = CreateDelegationTokenRequest {
+        owner_principal_type: .None
+        owner_principal_name: .None
+        renewers
+        max_lifetime_ms: 1000
+    }
+    let cw0 = WireWriter.new()
+    create_req_v0.encode(mut cw0, 0)
+    assert cw0.into_vec() == b"\x00\x00\x00\x01\x00\x04User\x00\x05alice\x00\x00\x00\x00\x00\x00\x03\xe8"
+
+    let renewers_v3: Vec<CreatableRenewer> = []
+    renewers_v3.push(CreatableRenewer { principal_type: "User", principal_name: "alice" })
+    let create_req_v3 = CreateDelegationTokenRequest {
+        owner_principal_type: .Some("User")
+        owner_principal_name: .Some("bob")
+        renewers: renewers_v3
+        max_lifetime_ms: 0
+    }
+    let cw3 = WireWriter.new()
+    create_req_v3.encode(mut cw3, 3)
+    assert cw3.into_vec() == b"\x05User\x04bob\x02\x05User\x06alice\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+
+    let create_resp_v0 = CreateDelegationTokenResponse {
+        error_code: 0
+        principal_type: "U"
+        principal_name: "P"
+        token_requester_principal_type: ""
+        token_requester_principal_name: ""
+        issue_timestamp_ms: 100
+        expiry_timestamp_ms: 200
+        max_timestamp_ms: 300
+        token_id: "tid"
+        hmac: b"\xaa\xbb"
+        throttle_time_ms: 5
+    }
+    let cr0 = WireWriter.new()
+    create_resp_v0.encode(mut cr0, 0)
+    assert cr0.into_vec() == b"\x00\x00\x00\x01U\x00\x01P\x00\x00\x00\x00\x00\x00\x00d\x00\x00\x00\x00\x00\x00\x00\xc8\x00\x00\x00\x00\x00\x00\x01,\x00\x03tid\x00\x00\x00\x02\xaa\xbb\x00\x00\x00\x05"
+
+    let cr2 = WireWriter.new()
+    create_resp_v0.encode(mut cr2, 2)
+    assert cr2.into_vec() == b"\x00\x00\x02U\x02P\x00\x00\x00\x00\x00\x00\x00d\x00\x00\x00\x00\x00\x00\x00\xc8\x00\x00\x00\x00\x00\x00\x01,\x04tid\x03\xaa\xbb\x00\x00\x00\x05\x00"
+
+    let create_resp_v3 = CreateDelegationTokenResponse {
+        error_code: 0
+        principal_type: "U"
+        principal_name: "P"
+        token_requester_principal_type: "User"
+        token_requester_principal_name: "bob"
+        issue_timestamp_ms: 100
+        expiry_timestamp_ms: 200
+        max_timestamp_ms: 300
+        token_id: "tid"
+        hmac: b"\xaa\xbb"
+        throttle_time_ms: 5
+    }
+    let cr3 = WireWriter.new()
+    create_resp_v3.encode(mut cr3, 3)
+    assert cr3.into_vec() == b"\x00\x00\x02U\x02P\x05User\x04bob\x00\x00\x00\x00\x00\x00\x00d\x00\x00\x00\x00\x00\x00\x00\xc8\x00\x00\x00\x00\x00\x00\x01,\x04tid\x03\xaa\xbb\x00\x00\x00\x05\x00"
+
+    let renew_req = RenewDelegationTokenRequest { hmac: b"\x01\x02", renew_period_ms: 500 }
+    let rw0 = WireWriter.new()
+    renew_req.encode(mut rw0, 0)
+    assert rw0.into_vec() == b"\x00\x00\x00\x02\x01\x02\x00\x00\x00\x00\x00\x00\x01\xf4"
+    let rw2 = WireWriter.new()
+    renew_req.encode(mut rw2, 2)
+    assert rw2.into_vec() == b"\x03\x01\x02\x00\x00\x00\x00\x00\x00\x01\xf4\x00"
+
+    let renew_resp = RenewDelegationTokenResponse { error_code: 0, expiry_timestamp_ms: 500, throttle_time_ms: 10 }
+    let rr0 = WireWriter.new()
+    renew_resp.encode(mut rr0, 0)
+    assert rr0.into_vec() == b"\x00\x00\x00\x00\x00\x00\x00\x00\x01\xf4\x00\x00\x00\x0a"
+    let rr2 = WireWriter.new()
+    renew_resp.encode(mut rr2, 2)
+    assert rr2.into_vec() == b"\x00\x00\x00\x00\x00\x00\x00\x00\x01\xf4\x00\x00\x00\x0a\x00"
+
+    let expire_req = ExpireDelegationTokenRequest { hmac: b"\xaa\xbb", expiry_time_period_ms: 250 }
+    let ew0 = WireWriter.new()
+    expire_req.encode(mut ew0, 0)
+    assert ew0.into_vec() == b"\x00\x00\x00\x02\xaa\xbb\x00\x00\x00\x00\x00\x00\x00\xfa"
+    let ew2 = WireWriter.new()
+    expire_req.encode(mut ew2, 2)
+    assert ew2.into_vec() == b"\x03\xaa\xbb\x00\x00\x00\x00\x00\x00\x00\xfa\x00"
+
+    let expire_resp = ExpireDelegationTokenResponse { error_code: 7, expiry_timestamp_ms: 999, throttle_time_ms: 3 }
+    let er0 = WireWriter.new()
+    expire_resp.encode(mut er0, 0)
+    assert er0.into_vec() == b"\x00\x07\x00\x00\x00\x00\x00\x00\x03\xe7\x00\x00\x00\x03"
+    let er2 = WireWriter.new()
+    expire_resp.encode(mut er2, 2)
+    assert er2.into_vec() == b"\x00\x07\x00\x00\x00\x00\x00\x00\x03\xe7\x00\x00\x00\x03\x00"
+
+    let owners: Vec<DescribeDelegationTokenOwner> = []
+    owners.push(DescribeDelegationTokenOwner { principal_type: "User", principal_name: "alice" })
+    let describe_req = DescribeDelegationTokenRequest { owners: .Some(owners) }
+    let dw0 = WireWriter.new()
+    describe_req.encode(mut dw0, 0)
+    assert dw0.into_vec() == b"\x00\x00\x00\x01\x00\x04User\x00\x05alice"
+    let dw2 = WireWriter.new()
+    describe_req.encode(mut dw2, 2)
+    assert dw2.into_vec() == b"\x02\x05User\x06alice\x00\x00"
+
+    let describe_null = DescribeDelegationTokenRequest { owners: .None }
+    let dn0 = WireWriter.new()
+    describe_null.encode(mut dn0, 0)
+    assert dn0.into_vec() == b"\xff\xff\xff\xff"
+    let dn2 = WireWriter.new()
+    describe_null.encode(mut dn2, 2)
+    assert dn2.into_vec() == b"\x00\x00"
+
+    let token_renewers: Vec<DescribedDelegationTokenRenewer> = []
+    token_renewers.push(DescribedDelegationTokenRenewer { principal_type: "User", principal_name: "bob" })
+    let tokens: Vec<DescribedDelegationToken> = []
+    tokens.push(DescribedDelegationToken {
+        principal_type: "U"
+        principal_name: "P"
+        token_requester_principal_type: ""
+        token_requester_principal_name: ""
+        issue_timestamp: 100
+        expiry_timestamp: 200
+        max_timestamp: 300
+        token_id: "tid"
+        hmac: b"\xaa\xbb"
+        renewers: token_renewers
+    })
+    let describe_resp_v0 = DescribeDelegationTokenResponse { error_code: 0, tokens, throttle_time_ms: 5 }
+    let dr0 = WireWriter.new()
+    describe_resp_v0.encode(mut dr0, 0)
+    assert dr0.into_vec() == b"\x00\x00\x00\x00\x00\x01\x00\x01U\x00\x01P\x00\x00\x00\x00\x00\x00\x00d\x00\x00\x00\x00\x00\x00\x00\xc8\x00\x00\x00\x00\x00\x00\x01,\x00\x03tid\x00\x00\x00\x02\xaa\xbb\x00\x00\x00\x01\x00\x04User\x00\x03bob\x00\x00\x00\x05"
+    let dr2 = WireWriter.new()
+    describe_resp_v0.encode(mut dr2, 2)
+    assert dr2.into_vec() == b"\x00\x00\x02\x02U\x02P\x00\x00\x00\x00\x00\x00\x00d\x00\x00\x00\x00\x00\x00\x00\xc8\x00\x00\x00\x00\x00\x00\x01,\x04tid\x03\xaa\xbb\x02\x05User\x04bob\x00\x00\x00\x00\x00\x05\x00"
+
+    let token_renewers_v3: Vec<DescribedDelegationTokenRenewer> = []
+    token_renewers_v3.push(DescribedDelegationTokenRenewer { principal_type: "User", principal_name: "bob" })
+    let tokens_v3: Vec<DescribedDelegationToken> = []
+    tokens_v3.push(DescribedDelegationToken {
+        principal_type: "U"
+        principal_name: "P"
+        token_requester_principal_type: "User"
+        token_requester_principal_name: "bob"
+        issue_timestamp: 100
+        expiry_timestamp: 200
+        max_timestamp: 300
+        token_id: "tid"
+        hmac: b"\xaa\xbb"
+        renewers: token_renewers_v3
+    })
+    let describe_resp_v3 = DescribeDelegationTokenResponse { error_code: 0, tokens: tokens_v3, throttle_time_ms: 5 }
+    let dr3 = WireWriter.new()
+    describe_resp_v3.encode(mut dr3, 3)
+    assert dr3.into_vec() == b"\x00\x00\x02\x02U\x02P\x05User\x04bob\x00\x00\x00\x00\x00\x00\x00d\x00\x00\x00\x00\x00\x00\x00\xc8\x00\x00\x00\x00\x00\x00\x01,\x04tid\x03\xaa\xbb\x02\x05User\x04bob\x00\x00\x00\x00\x00\x05\x00"
+
+    let list_req = ListClientMetricsResourcesRequest {}
+    let lw0 = WireWriter.new()
+    list_req.encode(mut lw0, 0)
+    assert lw0.into_vec() == b"\x00"
+
+    let resources: Vec<ClientMetricsResource> = []
+    resources.push(ClientMetricsResource { name: "r1" })
+    resources.push(ClientMetricsResource { name: "r2" })
+    let list_resp = ListClientMetricsResourcesResponse {
+        throttle_time_ms: 7
+        error_code: 0
+        client_metrics_resources: resources
+    }
+    let lr0 = WireWriter.new()
+    list_resp.encode(mut lr0, 0)
+    assert lr0.into_vec() == b"\x00\x00\x00\x07\x00\x00\x03\x03r1\x00\x03r2\x00\x00"
+
+    let req_topics: Vec<DescribeShareGroupOffsetsRequestTopic> = []
+    req_topics.push(DescribeShareGroupOffsetsRequestTopic { topic_name: "t", partitions: i32s2(0, 1) })
+    let req_groups: Vec<DescribeShareGroupOffsetsRequestGroup> = []
+    req_groups.push(DescribeShareGroupOffsetsRequestGroup { group_id: "g1", topics: req_topics })
+    let share_req = DescribeShareGroupOffsetsRequest { groups: req_groups }
+    let srw = WireWriter.new()
+    share_req.encode(mut srw, 0)
+    assert srw.into_vec() == b"\x02\x03g1\x02\x02t\x03\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00"
+
+    let share_parts: Vec<DescribeShareGroupOffsetsResponsePartition> = []
+    share_parts.push(DescribeShareGroupOffsetsResponsePartition {
+        partition_index: 0
+        start_offset: 100
+        leader_epoch: 3
+        error_code: 0
+        error_message: .None
+    })
+    let share_responses: Vec<DescribeShareGroupOffsetsResponseTopic> = []
+    share_responses.push(DescribeShareGroupOffsetsResponseTopic {
+        topic_name: "t"
+        topic_id: sample_uuid()
+        partitions: share_parts
+    })
+    let share_groups: Vec<DescribeShareGroupOffsetsResponseGroup> = []
+    share_groups.push(DescribeShareGroupOffsetsResponseGroup { group_id: "g1", responses: share_responses })
+    let share_resp = DescribeShareGroupOffsetsResponse { throttle_time_ms: 7, groups: share_groups }
+    let srsp = WireWriter.new()
+    share_resp.encode(mut srsp, 0)
+    assert srsp.into_vec() == b"\x00\x00\x00\x07\x02\x03g1\x02\x02t\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00d\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00"
+
+    let err_parts: Vec<DescribeShareGroupOffsetsResponsePartition> = []
+    err_parts.push(DescribeShareGroupOffsetsResponsePartition {
+        partition_index: 0
+        start_offset: 100
+        leader_epoch: 3
+        error_code: 1
+        error_message: .Some("err")
+    })
+    let err_responses: Vec<DescribeShareGroupOffsetsResponseTopic> = []
+    err_responses.push(DescribeShareGroupOffsetsResponseTopic {
+        topic_name: "t"
+        topic_id: sample_uuid()
+        partitions: err_parts
+    })
+    let err_groups: Vec<DescribeShareGroupOffsetsResponseGroup> = []
+    err_groups.push(DescribeShareGroupOffsetsResponseGroup { group_id: "g1", responses: err_responses })
+    let share_err = DescribeShareGroupOffsetsResponse { throttle_time_ms: 7, groups: err_groups }
+    let serr = WireWriter.new()
+    share_err.encode(mut serr, 0)
+    assert serr.into_vec() == b"\x00\x00\x00\x07\x02\x03g1\x02\x02t\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00d\x00\x00\x00\x03\x00\x01\x04err\x00\x00\x00\x00"
+}
+
+test "delegation v2 malformed wire errors" {
+    let r0 = WireReader.new(b"\xff\xff\xff\xff")
+    let tailbird: ProtoErrorKind = .TrailingBytes
+    try { let _ = CreateDelegationTokenRequest.decode(mut r0, 0)? } catch { ProtoError { kind, .. } => { tailbird = kind } }
+    assert tailbird == .InvalidLength
+
+    let r1 = WireReader.new(b"\x02\xff")
+    let k1: ProtoErrorKind = .TrailingBytes
+    try { let _ = CreateDelegationTokenRequest.decode(mut r1, 3)? } catch { ProtoError { kind, .. } => { k1 = kind } }
+    assert k1 == .InvalidUtf8
+
+    let r2 = WireReader.new(b"\x00\x00\x00\x01\xff")
+    let k2: ProtoErrorKind = .TrailingBytes
+    try { let _ = CreateDelegationTokenResponse.decode(mut r2, 0)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .InvalidUtf8
+
+    let r3 = WireReader.new(b"\xff\xff\xff\xff")
+    let k3: ProtoErrorKind = .TrailingBytes
+    try { let _ = RenewDelegationTokenRequest.decode(mut r3, 0)? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .InvalidLength
+
+    let r4 = WireReader.new(delv2_prefix_zeros(14, b"\x02\x01\x00\x01\x00"))
+    let k4: ProtoErrorKind = .TrailingBytes
+    try { let _ = RenewDelegationTokenResponse.decode(mut r4, 2)? } catch { ProtoError { kind, .. } => { k4 = kind } }
+    assert k4 == .InvalidTaggedFields
+
+    let r5 = WireReader.new(b"\xff\xff\xff\xff\xff")
+    let k5: ProtoErrorKind = .TrailingBytes
+    try { let _ = ExpireDelegationTokenRequest.decode(mut r5, 2)? } catch { ProtoError { kind, .. } => { k5 = kind } }
+    assert k5 == .InvalidVarint
+
+    let r6 = WireReader.new(b"\x00\x00")
+    let k6: ProtoErrorKind = .TrailingBytes
+    try { let _ = ExpireDelegationTokenResponse.decode(mut r6, 0)? } catch { ProtoError { kind, .. } => { k6 = kind } }
+    assert k6 == .Truncated
+
+    let r7 = WireReader.new(b"\xff\xff\xff\xfe")
+    let k7: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeDelegationTokenRequest.decode(mut r7, 0)? } catch { ProtoError { kind, .. } => { k7 = kind } }
+    assert k7 == .InvalidLength
+
+    let r8 = WireReader.new(b"\x00\x00\xff\xff\xff\xff")
+    let k8: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeDelegationTokenResponse.decode(mut r8, 0)? } catch { ProtoError { kind, .. } => { k8 = kind } }
+    assert k8 == .InvalidLength
+
+    let r9 = WireReader.new(b"\x02\x01\x00\x01\x00")
+    let k9: ProtoErrorKind = .TrailingBytes
+    try { let _ = ListClientMetricsResourcesRequest.decode(mut r9, 0)? } catch { ProtoError { kind, .. } => { k9 = kind } }
+    assert k9 == .InvalidTaggedFields
+
+    let r10 = WireReader.new(b"\x00\x00\x00\x00\x00\x00\x02\x02\xff")
+    let k10: ProtoErrorKind = .TrailingBytes
+    try { let _ = ListClientMetricsResourcesResponse.decode(mut r10, 0)? } catch { ProtoError { kind, .. } => { k10 = kind } }
+    assert k10 == .InvalidUtf8
+
+    let r11 = WireReader.new(b"\xff\xff\xff\xff\x0f")
+    let k11: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeShareGroupOffsetsRequest.decode(mut r11, 0)? } catch { ProtoError { kind, .. } => { k11 = kind } }
+    assert k11 == .InvalidLength
+
+    let r12 = WireReader.new(b"\x00\x00\x00\x00\x00")
+    let k12: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeShareGroupOffsetsResponse.decode(mut r12, 0)? } catch { ProtoError { kind, .. } => { k12 = kind } }
+    assert k12 == .InvalidLength
+
+    let r13 = WireReader.new(b"\x00\x00\x00\x00\x00\x00\x00")
+    let k13: ProtoErrorKind = .TrailingBytes
+    try { let _ = RenewDelegationTokenResponse.decode(mut r13, 2)? } catch { ProtoError { kind, .. } => { k13 = kind } }
+    assert k13 == .Truncated
+}
+
+test "delegation v2 truncated prefixes for all decoders" {
+    let create_req = delv2_create_req_sample()
+    assert create_req.renewers.len() == 2
+    let create_req_versions: Vec<i16> = []
+    create_req_versions.push(0)
+    create_req_versions.push(1)
+    create_req_versions.push(2)
+    create_req_versions.push(3)
+    for v in create_req_versions {
+        let w = WireWriter.with_capacity(128)
+        create_req.encode(mut w, v)
+        let data: Vec<u8> = w.into_vec()
+        let cut: u64 = 0
+        while cut < data.len() {
+            let prefix: Vec<u8> = std.slice.to_vec(data[0..cut])
+            let r = WireReader.new(prefix)
+            let k: ProtoErrorKind = .UnsupportedApi
+            try { let _ = CreateDelegationTokenRequest.decode(mut r, v)? } catch { ProtoError { kind, .. } => { k = kind } }
+            assert k != .UnsupportedApi && k != .TrailingBytes
+            cut += 1
+        }
+    }
+    let create_req_owner = delv2_create_req_owner_sample()
+    let cw_owner = WireWriter.with_capacity(128)
+    create_req_owner.encode(mut cw_owner, 3)
+    let owner_data: Vec<u8> = cw_owner.into_vec()
+    let ocut: u64 = 0
+    while ocut < owner_data.len() {
+        let prefix: Vec<u8> = std.slice.to_vec(owner_data[0..ocut])
+        let r = WireReader.new(prefix)
+        let k: ProtoErrorKind = .UnsupportedApi
+        try { let _ = CreateDelegationTokenRequest.decode(mut r, 3)? } catch { ProtoError { kind, .. } => { k = kind } }
+        assert k != .UnsupportedApi && k != .TrailingBytes
+        ocut += 1
+    }
+
+    let create_resp = delv2_create_resp_sample("", "")
+    let resp_versions: Vec<i16> = []
+    resp_versions.push(0)
+    resp_versions.push(1)
+    resp_versions.push(2)
+    resp_versions.push(3)
+    for v in resp_versions {
+        let w = WireWriter.with_capacity(128)
+        create_resp.encode(mut w, v)
+        let data: Vec<u8> = w.into_vec()
+        let cut: u64 = 0
+        while cut < data.len() {
+            let prefix: Vec<u8> = std.slice.to_vec(data[0..cut])
+            let r = WireReader.new(prefix)
+            let k: ProtoErrorKind = .UnsupportedApi
+            try { let _ = CreateDelegationTokenResponse.decode(mut r, v)? } catch { ProtoError { kind, .. } => { k = kind } }
+            assert k != .UnsupportedApi && k != .TrailingBytes
+            cut += 1
+        }
+    }
+    let create_resp_rich = delv2_create_resp_sample("User", "bob")
+    let crw = WireWriter.with_capacity(128)
+    create_resp_rich.encode(mut crw, 3)
+    let cr_data: Vec<u8> = crw.into_vec()
+    let crcut: u64 = 0
+    while crcut < cr_data.len() {
+        let prefix: Vec<u8> = std.slice.to_vec(cr_data[0..crcut])
+        let r = WireReader.new(prefix)
+        let k: ProtoErrorKind = .UnsupportedApi
+        try { let _ = CreateDelegationTokenResponse.decode(mut r, 3)? } catch { ProtoError { kind, .. } => { k = kind } }
+        assert k != .UnsupportedApi && k != .TrailingBytes
+        crcut += 1
+    }
+
+    let small_versions: Vec<i16> = []
+    small_versions.push(0)
+    small_versions.push(1)
+    small_versions.push(2)
+    let renew_req = delv2_renew_req_sample()
+    for v in small_versions {
+        let w = WireWriter.with_capacity(64)
+        renew_req.encode(mut w, v)
+        let data: Vec<u8> = w.into_vec()
+        let cut: u64 = 0
+        while cut < data.len() {
+            let prefix: Vec<u8> = std.slice.to_vec(data[0..cut])
+            let r = WireReader.new(prefix)
+            let k: ProtoErrorKind = .UnsupportedApi
+            try { let _ = RenewDelegationTokenRequest.decode(mut r, v)? } catch { ProtoError { kind, .. } => { k = kind } }
+            assert k != .UnsupportedApi && k != .TrailingBytes
+            cut += 1
+        }
+    }
+    let renew_resp = delv2_renew_resp_sample()
+    for v in small_versions {
+        let w = WireWriter.with_capacity(32)
+        renew_resp.encode(mut w, v)
+        let data: Vec<u8> = w.into_vec()
+        let cut: u64 = 0
+        while cut < data.len() {
+            let prefix: Vec<u8> = std.slice.to_vec(data[0..cut])
+            let r = WireReader.new(prefix)
+            let k: ProtoErrorKind = .UnsupportedApi
+            try { let _ = RenewDelegationTokenResponse.decode(mut r, v)? } catch { ProtoError { kind, .. } => { k = kind } }
+            assert k != .UnsupportedApi && k != .TrailingBytes
+            cut += 1
+        }
+    }
+    let expire_req = delv2_expire_req_sample()
+    for v in small_versions {
+        let w = WireWriter.with_capacity(64)
+        expire_req.encode(mut w, v)
+        let data: Vec<u8> = w.into_vec()
+        let cut: u64 = 0
+        while cut < data.len() {
+            let prefix: Vec<u8> = std.slice.to_vec(data[0..cut])
+            let r = WireReader.new(prefix)
+            let k: ProtoErrorKind = .UnsupportedApi
+            try { let _ = ExpireDelegationTokenRequest.decode(mut r, v)? } catch { ProtoError { kind, .. } => { k = kind } }
+            assert k != .UnsupportedApi && k != .TrailingBytes
+            cut += 1
+        }
+    }
+    let expire_resp = delv2_expire_resp_sample()
+    for v in small_versions {
+        let w = WireWriter.with_capacity(32)
+        expire_resp.encode(mut w, v)
+        let data: Vec<u8> = w.into_vec()
+        let cut: u64 = 0
+        while cut < data.len() {
+            let prefix: Vec<u8> = std.slice.to_vec(data[0..cut])
+            let r = WireReader.new(prefix)
+            let k: ProtoErrorKind = .UnsupportedApi
+            try { let _ = ExpireDelegationTokenResponse.decode(mut r, v)? } catch { ProtoError { kind, .. } => { k = kind } }
+            assert k != .UnsupportedApi && k != .TrailingBytes
+            cut += 1
+        }
+    }
+
+    let describe_req = delv2_describe_req_sample()
+    for v in create_req_versions {
+        let w = WireWriter.with_capacity(128)
+        describe_req.encode(mut w, v)
+        let data: Vec<u8> = w.into_vec()
+        let cut: u64 = 0
+        while cut < data.len() {
+            let prefix: Vec<u8> = std.slice.to_vec(data[0..cut])
+            let r = WireReader.new(prefix)
+            let k: ProtoErrorKind = .UnsupportedApi
+            try { let _ = DescribeDelegationTokenRequest.decode(mut r, v)? } catch { ProtoError { kind, .. } => { k = kind } }
+            assert k != .UnsupportedApi && k != .TrailingBytes
+            cut += 1
+        }
+    }
+    let describe_resp = delv2_describe_resp_sample("", "")
+    for v in create_req_versions {
+        let w = WireWriter.with_capacity(256)
+        describe_resp.encode(mut w, v)
+        let data: Vec<u8> = w.into_vec()
+        let cut: u64 = 0
+        while cut < data.len() {
+            let prefix: Vec<u8> = std.slice.to_vec(data[0..cut])
+            let r = WireReader.new(prefix)
+            let k: ProtoErrorKind = .UnsupportedApi
+            try { let _ = DescribeDelegationTokenResponse.decode(mut r, v)? } catch { ProtoError { kind, .. } => { k = kind } }
+            assert k != .UnsupportedApi && k != .TrailingBytes
+            cut += 1
+        }
+    }
+
+    let list_req = delv2_list_metrics_req_sample()
+    let lrw = WireWriter.with_capacity(16)
+    list_req.encode(mut lrw, 0)
+    let list_req_data: Vec<u8> = lrw.into_vec()
+    let lrcut: u64 = 0
+    while lrcut < list_req_data.len() {
+        let prefix: Vec<u8> = std.slice.to_vec(list_req_data[0..lrcut])
+        let r = WireReader.new(prefix)
+        let k: ProtoErrorKind = .UnsupportedApi
+        try { let _ = ListClientMetricsResourcesRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+        assert k != .UnsupportedApi && k != .TrailingBytes
+        lrcut += 1
+    }
+
+    let list_resp = delv2_list_metrics_resp_sample()
+    let lpw = WireWriter.with_capacity(128)
+    list_resp.encode(mut lpw, 0)
+    let list_resp_data: Vec<u8> = lpw.into_vec()
+    let lp_cut: u64 = 0
+    while lp_cut < list_resp_data.len() {
+        let prefix: Vec<u8> = std.slice.to_vec(list_resp_data[0..lp_cut])
+        let r = WireReader.new(prefix)
+        let k: ProtoErrorKind = .UnsupportedApi
+        try { let _ = ListClientMetricsResourcesResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+        assert k != .UnsupportedApi && k != .TrailingBytes
+        lp_cut += 1
+    }
+
+    let share_req = delv2_share_offsets_req_sample()
+    let srw = WireWriter.with_capacity(128)
+    share_req.encode(mut srw, 0)
+    let share_req_data: Vec<u8> = srw.into_vec()
+    let srcut: u64 = 0
+    while srcut < share_req_data.len() {
+        let prefix: Vec<u8> = std.slice.to_vec(share_req_data[0..srcut])
+        let r = WireReader.new(prefix)
+        let k: ProtoErrorKind = .UnsupportedApi
+        try { let _ = DescribeShareGroupOffsetsRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+        assert k != .UnsupportedApi && k != .TrailingBytes
+        srcut += 1
+    }
+
+    let share_resp = delv2_share_offsets_resp_sample()
+    let srp = WireWriter.with_capacity(256)
+    share_resp.encode(mut srp, 0)
+    let share_resp_data: Vec<u8> = srp.into_vec()
+    let srcut2: u64 = 0
+    while srcut2 < share_resp_data.len() {
+        let prefix: Vec<u8> = std.slice.to_vec(share_resp_data[0..srcut2])
+        let r = WireReader.new(prefix)
+        let k: ProtoErrorKind = .UnsupportedApi
+        try { let _ = DescribeShareGroupOffsetsResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+        assert k != .UnsupportedApi && k != .TrailingBytes
+        srcut2 += 1
+    }
+}
+
+test "delegation v2 byte mutation fuzz" {
+    let create_req_owner = delv2_create_req_owner_sample()
+    assert create_req_owner.renewers.len() == 1
+    let cqw = WireWriter.with_capacity(128)
+    create_req_owner.encode(mut cqw, 3)
+    let cq_data: Vec<u8> = cqw.into_vec()
+    let cqi: u64 = 0
+    while cqi < cq_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(cq_data)
+        m0[cqi] = 0x00
+        assert delv2_fuzz_create_req(m0, 3)
+        let m1: Vec<u8> = std.slice.to_vec(cq_data)
+        m1[cqi] = 0xff
+        assert delv2_fuzz_create_req(m1, 3)
+        cqi += 1
+    }
+
+    let create_resp = delv2_create_resp_sample("User", "bob")
+    let crw = WireWriter.with_capacity(128)
+    create_resp.encode(mut crw, 3)
+    let cr_data: Vec<u8> = crw.into_vec()
+    let cri: u64 = 0
+    while cri < cr_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(cr_data)
+        m0[cri] = 0x00
+        assert delv2_fuzz_create_resp(m0, 3)
+        let m1: Vec<u8> = std.slice.to_vec(cr_data)
+        m1[cri] = 0xff
+        assert delv2_fuzz_create_resp(m1, 3)
+        cri += 1
+    }
+
+    let renew_req = delv2_renew_req_sample()
+    let rrw = WireWriter.with_capacity(64)
+    renew_req.encode(mut rrw, 2)
+    let rr_data: Vec<u8> = rrw.into_vec()
+    let rri: u64 = 0
+    while rri < rr_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(rr_data)
+        m0[rri] = 0x00
+        assert delv2_fuzz_renew_req(m0, 2)
+        let m1: Vec<u8> = std.slice.to_vec(rr_data)
+        m1[rri] = 0xff
+        assert delv2_fuzz_renew_req(m1, 2)
+        rri += 1
+    }
+
+    let renew_resp = delv2_renew_resp_sample()
+    let rpw = WireWriter.with_capacity(32)
+    renew_resp.encode(mut rpw, 2)
+    let rp_data: Vec<u8> = rpw.into_vec()
+    let rpi: u64 = 0
+    while rpi < rp_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(rp_data)
+        m0[rpi] = 0x00
+        assert delv2_fuzz_renew_resp(m0, 2)
+        let m1: Vec<u8> = std.slice.to_vec(rp_data)
+        m1[rpi] = 0xff
+        assert delv2_fuzz_renew_resp(m1, 2)
+        rpi += 1
+    }
+
+    let expire_req = delv2_expire_req_sample()
+    let erw = WireWriter.with_capacity(64)
+    expire_req.encode(mut erw, 2)
+    let er_data: Vec<u8> = erw.into_vec()
+    let eri: u64 = 0
+    while eri < er_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(er_data)
+        m0[eri] = 0x00
+        assert delv2_fuzz_expire_req(m0, 2)
+        let m1: Vec<u8> = std.slice.to_vec(er_data)
+        m1[eri] = 0xff
+        assert delv2_fuzz_expire_req(m1, 2)
+        eri += 1
+    }
+
+    let expire_resp = delv2_expire_resp_sample()
+    let epw = WireWriter.with_capacity(32)
+    expire_resp.encode(mut epw, 2)
+    let ep_data: Vec<u8> = epw.into_vec()
+    let epi: u64 = 0
+    while epi < ep_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(ep_data)
+        m0[epi] = 0x00
+        assert delv2_fuzz_expire_resp(m0, 2)
+        let m1: Vec<u8> = std.slice.to_vec(ep_data)
+        m1[epi] = 0xff
+        assert delv2_fuzz_expire_resp(m1, 2)
+        epi += 1
+    }
+
+    let describe_req = delv2_describe_req_sample()
+    let dqw = WireWriter.with_capacity(128)
+    describe_req.encode(mut dqw, 3)
+    let dq_data: Vec<u8> = dqw.into_vec()
+    let dqi: u64 = 0
+    while dqi < dq_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(dq_data)
+        m0[dqi] = 0x00
+        assert delv2_fuzz_describe_req(m0, 3)
+        let m1: Vec<u8> = std.slice.to_vec(dq_data)
+        m1[dqi] = 0xff
+        assert delv2_fuzz_describe_req(m1, 3)
+        dqi += 1
+    }
+
+    let describe_resp = delv2_describe_resp_sample("User", "bob")
+    let dpw = WireWriter.with_capacity(256)
+    describe_resp.encode(mut dpw, 3)
+    let dp_data: Vec<u8> = dpw.into_vec()
+    let dpi: u64 = 0
+    while dpi < dp_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(dp_data)
+        m0[dpi] = 0x00
+        assert delv2_fuzz_describe_resp(m0, 3)
+        let m1: Vec<u8> = std.slice.to_vec(dp_data)
+        m1[dpi] = 0xff
+        assert delv2_fuzz_describe_resp(m1, 3)
+        dpi += 1
+    }
+
+    let list_req = delv2_list_metrics_req_sample()
+    let lrw = WireWriter.with_capacity(16)
+    list_req.encode(mut lrw, 0)
+    let lr_data: Vec<u8> = lrw.into_vec()
+    let lri: u64 = 0
+    while lri < lr_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(lr_data)
+        m0[lri] = 0x00
+        assert delv2_fuzz_list_metrics_req(m0, 0)
+        let m1: Vec<u8> = std.slice.to_vec(lr_data)
+        m1[lri] = 0xff
+        assert delv2_fuzz_list_metrics_req(m1, 0)
+        lri += 1
+    }
+
+    let list_resp = delv2_list_metrics_resp_sample()
+    let lpw = WireWriter.with_capacity(128)
+    list_resp.encode(mut lpw, 0)
+    let lp_data: Vec<u8> = lpw.into_vec()
+    let lpi: u64 = 0
+    while lpi < lp_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(lp_data)
+        m0[lpi] = 0x00
+        assert delv2_fuzz_list_metrics_resp(m0, 0)
+        let m1: Vec<u8> = std.slice.to_vec(lp_data)
+        m1[lpi] = 0xff
+        assert delv2_fuzz_list_metrics_resp(m1, 0)
+        lpi += 1
+    }
+
+    let share_req = delv2_share_offsets_req_sample()
+    let srw = WireWriter.with_capacity(128)
+    share_req.encode(mut srw, 0)
+    let sr_data: Vec<u8> = srw.into_vec()
+    let sri: u64 = 0
+    while sri < sr_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(sr_data)
+        m0[sri] = 0x00
+        assert delv2_fuzz_share_offsets_req(m0, 0)
+        let m1: Vec<u8> = std.slice.to_vec(sr_data)
+        m1[sri] = 0xff
+        assert delv2_fuzz_share_offsets_req(m1, 0)
+        sri += 1
+    }
+
+    let share_resp = delv2_share_offsets_resp_sample()
+    let spw = WireWriter.with_capacity(256)
+    share_resp.encode(mut spw, 0)
+    let sp_data: Vec<u8> = spw.into_vec()
+    let spi: u64 = 0
+    while spi < sp_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(sp_data)
+        m0[spi] = 0x00
+        assert delv2_fuzz_share_offsets_resp(m0, 0)
+        let m1: Vec<u8> = std.slice.to_vec(sp_data)
+        m1[spi] = 0xff
+        assert delv2_fuzz_share_offsets_resp(m1, 0)
+        spi += 1
+    }
+}
+
+test "delegation v2 absurd lengths fail without allocation" {
+    let hw = WireWriter.new()
+    hw.write_i32(2147483647)
+    let huge_i32: Vec<u8> = hw.into_vec()
+    let cw = WireWriter.new()
+    cw.write_uvarint32(4294967295)
+    let compact_bomb: Vec<u8> = cw.into_vec()
+
+    assert delv2_bomb_create_req(huge_i32.clone()) == .InvalidLength
+    assert delv2_bomb_create_resp(delv2_prefix_zeros(32, huge_i32.clone())) == .Truncated
+    assert delv2_bomb_renew_req(huge_i32.clone()) == .Truncated
+    assert delv2_bomb_renew_resp(delv2_prefix_zeros(14, compact_bomb.clone())) == .Truncated
+    assert delv2_bomb_expire_req(huge_i32.clone()) == .Truncated
+    assert delv2_bomb_expire_resp(delv2_prefix_zeros(14, compact_bomb.clone())) == .Truncated
+    assert delv2_bomb_describe_req(huge_i32.clone()) == .InvalidLength
+    assert delv2_bomb_describe_resp(delv2_prefix_zeros(2, huge_i32.clone())) == .InvalidLength
+    assert delv2_bomb_list_metrics_req(compact_bomb.clone()) == .Truncated
+    assert delv2_bomb_list_metrics_resp(delv2_prefix_zeros(6, compact_bomb.clone())) == .InvalidLength
+    assert delv2_bomb_share_offsets_req(compact_bomb.clone()) == .InvalidLength
+    assert delv2_bomb_share_offsets_resp(delv2_prefix_zeros(4, compact_bomb)) == .InvalidLength
+}

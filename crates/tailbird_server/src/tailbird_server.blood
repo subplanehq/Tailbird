@@ -1,0 +1,871 @@
+namespace tailbird_server
+
+pub struct ScramPending {
+    pub username: str
+    pub client_first_bare: str
+    pub server_first: str
+}
+
+pub struct DurableLog {
+    pub cfg: tailbird_wal.WalConfig
+    pub next_lsn: u64
+    pub next_index: u64
+}
+
+pub struct ServerState {
+    pub config: tailbird_types.ClusterConfig
+    pub broker: tailbird_broker.BrokerEngine
+    pub raft: tailbird_raft.MultiRaft
+    pub wal_pending: tailbird_wal.WalPending
+    pub wal_ring: tailbird_wal.WalRing
+    pub wal_disk: Option<DurableLog>
+    pub journal_pending: Vec<Vec<u8>>
+    pub l0_buf: tailbird_storage.L0Buffer
+    pub obj_store: tailbird_storage.MemoryObjectStore
+    pub admin: tailbird_features.AdminApi
+    pub topic_ids: Map<tailbird_proto.Uuid, str>
+    pub member_metadata: Map<str, Vec<u8>>
+    pub scram_pending: Map<str, ScramPending>
+    pub require_auth: bool = false
+}
+
+pub fn ServerState.new(config: tailbird_types.ClusterConfig) -> ServerState {
+    let cfg = config.clone()
+    let broker = tailbird_broker.BrokerEngine.with_config(cfg)
+    let raft = tailbird_raft.MultiRaft.new(cfg.node_id.to_u32())
+    raft.create_group(0, tailbird_raft.RaftConfig {
+        node_id: cfg.node_id.to_u32()
+        peers: []
+        election_timeout_ticks: 1
+        heartbeat_interval_ticks: 1
+    })
+    let _ = raft.tick()
+    let wal_ring = tailbird_wal.WalRing.new(tailbird_wal.WalConfig {
+        extent_size: 131072
+        num_extents: 16
+        dir: cfg.data_dir.clone()
+    })
+    let wal_pending = tailbird_wal.WalPending.new(0, 131072, 131072)
+    let l0_buf = tailbird_storage.L0Buffer.new(
+        1,
+        cfg.l0_flush_bytes,
+        cfg.l0_flush_ms.to_i64(),
+    )
+    let obj_store = tailbird_storage.MemoryObjectStore.new()
+    let admin = tailbird_features.AdminApi.new()
+    admin.cluster = tailbird_features.ClusterInfo {
+        cluster_id: cfg.cluster_id.clone()
+        node_id: cfg.node_id
+        host: cfg.host.clone()
+        kafka_port: cfg.kafka_port
+        http_port: cfg.http_port
+        status: "ok"
+        version: version().clone()
+    }
+    ServerState {
+        config: cfg
+        broker: broker
+        raft: raft
+        wal_pending: wal_pending
+        wal_ring: wal_ring
+        wal_disk: .None
+        journal_pending: []
+        l0_buf: l0_buf
+        obj_store: obj_store
+        admin: admin
+        topic_ids: Map.new()
+        member_metadata: Map.new()
+        scram_pending: Map.new()
+        require_auth: false
+    }
+}
+
+pub const JOURNAL_MAGIC: [u8; 4] = b"TBJ1"
+pub const WAL_EXTENT_SIZE: u64 = 131072
+pub const WAL_NUM_EXTENTS: u64 = 16
+
+priv fn journal_write_topic_config(mut w: tailbird_proto.WireWriter, cfg: tailbird_types.TopicConfig) {
+    w.write_string(cfg.name)
+    let kind_tag: u8 = match cfg.kind {
+        .Object => 0
+        .Replicated => 1
+    }
+    w.write_u8(kind_tag)
+    w.write_i32(cfg.partitions)
+    w.write_i16(cfg.replication_factor)
+    let policy_tag: u8 = match cfg.cleanup_policy {
+        .Delete => 0
+        .Compact => 1
+        .CompactDelete => 2
+    }
+    w.write_u8(policy_tag)
+    w.write_i64(cfg.retention_ms)
+    w.write_i64(cfg.retention_bytes)
+    w.write_i32(cfg.max_message_bytes)
+}
+
+priv fn journal_read_topic_config(mut r: tailbird_proto.WireReader) -> tailbird_types.TopicConfig fails { tailbird_proto.ProtoError } {
+    let name = r.read_string()?
+    let kind_tag = r.read_u8()?
+    let kind: tailbird_types.TopicKind = if kind_tag == 0 { .Object } else { .Replicated }
+    let partitions = r.read_i32()?
+    let replication_factor = r.read_i16()?
+    let policy_tag = r.read_u8()?
+    let cleanup_policy: tailbird_types.CleanupPolicy = if policy_tag == 0 {
+        .Delete
+    } else if policy_tag == 1 {
+        .Compact
+    } else {
+        .CompactDelete
+    }
+    let retention_ms = r.read_i64()?
+    let retention_bytes = r.read_i64()?
+    let max_message_bytes = r.read_i32()?
+    tailbird_types.TopicConfig {
+        name: name
+        kind: kind
+        partitions: partitions
+        replication_factor: replication_factor
+        cleanup_policy: cleanup_policy
+        retention_ms: retention_ms
+        retention_bytes: retention_bytes
+        max_message_bytes: max_message_bytes
+    }
+}
+
+priv fn journal_header(tag: u8, cap: u64) -> tailbird_proto.WireWriter {
+    let w = tailbird_proto.WireWriter.with_capacity(cap)
+    w.write_raw(JOURNAL_MAGIC)
+    w.write_u8(tag)
+    w
+}
+
+fn journal_create_topic_payload(cfg: tailbird_types.TopicConfig) -> Vec<u8> {
+    let w = journal_header(1, 64 + cfg.name.len())
+    journal_write_topic_config(mut w, cfg)
+    w.into_vec()
+}
+
+fn journal_delete_topic_payload(name: str) -> Vec<u8> {
+    let w = journal_header(2, 16 + name.len())
+    w.write_string(name)
+    w.into_vec()
+}
+
+fn journal_create_partitions_payload(name: str, count: i32) -> Vec<u8> {
+    let w = journal_header(3, 16 + name.len())
+    w.write_string(name)
+    w.write_i32(count)
+    w.into_vec()
+}
+
+fn journal_alter_configs_payload(cfg: tailbird_types.TopicConfig) -> Vec<u8> {
+    let w = journal_header(4, 64 + cfg.name.len())
+    journal_write_topic_config(mut w, cfg)
+    w.into_vec()
+}
+
+fn journal_produce_payload(
+    topic: str,
+    partition: i32,
+    record_count: u32,
+    producer_id: i64,
+    producer_epoch: i16,
+    base_sequence: i32,
+    base_timestamp: i64,
+    max_timestamp: i64,
+    is_txn: bool,
+    records_data: [u8],
+) -> Vec<u8> {
+    let w = journal_header(5, 80 + topic.len() + records_data.len())
+    w.write_string(topic)
+    w.write_i32(partition)
+    w.write_bool(is_txn)
+    w.write_u32(record_count)
+    w.write_i64(producer_id)
+    w.write_i16(producer_epoch)
+    w.write_i32(base_sequence)
+    w.write_i64(base_timestamp)
+    w.write_i64(max_timestamp)
+    w.write_bytes(records_data)
+    w.into_vec()
+}
+
+fn journal_offset_commit_payload(
+    group_id: str,
+    topic: str,
+    partition: i32,
+    offset: i64,
+    metadata: str,
+) -> Vec<u8> {
+    let w = journal_header(6, 64 + group_id.len() + topic.len() + metadata.len())
+    w.write_string(group_id)
+    w.write_string(topic)
+    w.write_i32(partition)
+    w.write_i64(offset)
+    w.write_string(metadata)
+    w.into_vec()
+}
+
+fn journal_offset_delete_payload(group_id: str, topic: str, partition: i32) -> Vec<u8> {
+    let w = journal_header(7, 32 + group_id.len() + topic.len())
+    w.write_string(group_id)
+    w.write_string(topic)
+    w.write_i32(partition)
+    w.into_vec()
+}
+
+fn journal_delete_group_payload(group_id: str) -> Vec<u8> {
+    let w = journal_header(8, 16 + group_id.len())
+    w.write_string(group_id)
+    w.into_vec()
+}
+
+fn journal_delete_records_payload(topic: str, partition: i32, offset: i64) -> Vec<u8> {
+    let w = journal_header(9, 24 + topic.len())
+    w.write_string(topic)
+    w.write_i32(partition)
+    w.write_i64(offset)
+    w.into_vec()
+}
+
+fn journal_create_acl_payload(
+    resource_type: str,
+    resource_name: str,
+    pattern_type: i8,
+    principal: str,
+    host: str,
+    operation: str,
+    allow: bool,
+) -> Vec<u8> {
+    let cap: u64 = 32
+        + resource_type.len()
+        + resource_name.len()
+        + principal.len()
+        + host.len()
+        + operation.len()
+    let w = journal_header(10, cap)
+    w.write_string(resource_type)
+    w.write_string(resource_name)
+    w.write_i8(pattern_type)
+    w.write_string(principal)
+    w.write_string(host)
+    w.write_string(operation)
+    w.write_bool(allow)
+    w.into_vec()
+}
+
+fn journal_delete_acls_payload(
+    resource_type_filter: Option<str>,
+    resource_name_filter: Option<str>,
+    pattern_type_filter: i8,
+    principal_filter: Option<str>,
+    host_filter: Option<str>,
+    operation_filter: Option<str>,
+    permission_type: i8,
+) -> Vec<u8> {
+    let w = journal_header(11, 64)
+    w.write_nullable_string(resource_type_filter)
+    w.write_nullable_string(resource_name_filter)
+    w.write_i8(pattern_type_filter)
+    w.write_nullable_string(principal_filter)
+    w.write_nullable_string(host_filter)
+    w.write_nullable_string(operation_filter)
+    w.write_i8(permission_type)
+    w.into_vec()
+}
+
+@inline(never)
+fn journal_alter_user_scram_upsert_payload(
+    user: str,
+    salt: [u8],
+    iterations: i32,
+    stored_key: [u8],
+    server_key: [u8],
+    password_digest: [u8],
+) -> Vec<u8> {
+    let cap: u64 = 32
+        + user.len()
+        + salt.len()
+        + stored_key.len()
+        + server_key.len()
+        + password_digest.len()
+    let w = journal_header(12, cap)
+    w.write_string(user)
+    w.write_bytes(salt)
+    w.write_i32(iterations)
+    w.write_bytes(stored_key)
+    w.write_bytes(server_key)
+    w.write_bytes(password_digest)
+    w.into_vec()
+}
+
+@inline(never)
+fn journal_alter_user_scram_delete_payload(user: str) -> Vec<u8> {
+    let w = journal_header(13, 16 + user.len())
+    w.write_string(user)
+    w.into_vec()
+}
+
+@inline(never)
+fn journal_alter_client_quota_payload(
+    entity_type: str,
+    entity_name: Option<str>,
+    key: str,
+    value: f64,
+    remove: bool,
+) -> Vec<u8> {
+    let name_len: u64 = if entity_name is .Some(n) { n.len() + 2 } else { 2 }
+    let w = journal_header(14, 40 + entity_type.len() + name_len + key.len())
+    w.write_string(entity_type)
+    w.write_nullable_string(entity_name)
+    w.write_string(key)
+    w.write_u64(std.f64.to_bits(value))
+    w.write_bool(remove)
+    w.into_vec()
+}
+
+@inline(never)
+fn journal_create_delegation_token_payload(spec: tailbird_broker.DelegationTokenCreate) -> Vec<u8> {
+    let cap: u64 = 96
+        + spec.owner_principal_type.len()
+        + spec.owner_principal_name.len()
+        + spec.requester_principal_type.len()
+        + spec.requester_principal_name.len()
+        + spec.renewers.len() * 16
+    let w = journal_header(15, cap)
+    w.write_string(spec.owner_principal_type)
+    w.write_string(spec.owner_principal_name)
+    w.write_string(spec.requester_principal_type)
+    w.write_string(spec.requester_principal_name)
+    w.write_u32(spec.renewers.len().to_u32())
+    for i in 0..spec.renewers.len() {
+        w.write_string(spec.renewers[i].0)
+        w.write_string(spec.renewers[i].1)
+    }
+    w.write_i64(spec.max_lifetime_ms)
+    w.write_i64(spec.now_ms)
+    w.into_vec()
+}
+
+@inline(never)
+fn journal_renew_delegation_token_payload(hmac: [u8], renew_period_ms: i64, now_ms: i64) -> Vec<u8> {
+    let w = journal_header(16, 32 + hmac.len())
+    w.write_bytes(hmac)
+    w.write_i64(renew_period_ms)
+    w.write_i64(now_ms)
+    w.into_vec()
+}
+
+@inline(never)
+fn journal_expire_delegation_token_payload(hmac: [u8], expiry_time_period_ms: i64, now_ms: i64) -> Vec<u8> {
+    let w = journal_header(17, 32 + hmac.len())
+    w.write_bytes(hmac)
+    w.write_i64(expiry_time_period_ms)
+    w.write_i64(now_ms)
+    w.into_vec()
+}
+
+pub fn journal_persist(mut state: ServerState, payload: Vec<u8>) {
+    if state.wal_disk is .None {
+        return
+    }
+    if payload.len() > tailbird_wal.MAX_PAYLOAD_LEN {
+        return
+    }
+    state.journal_pending.push(payload.clone())
+}
+
+pub fn ServerState.flush_journal(mut state: ServerState) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if state.journal_pending.len() == 0 {
+        return
+    }
+    let meta: Option<(tailbird_wal.WalConfig, u64, u64)> = if state.wal_disk is .Some(w) {
+        .Some((
+            tailbird_wal.WalConfig {
+                extent_size: w.cfg.extent_size
+                num_extents: w.cfg.num_extents
+                dir: w.cfg.dir.clone()
+            },
+            w.next_lsn
+            w.next_index
+        ))
+    } else {
+        .None
+    }
+    let .Some(extracted) = meta else {
+        state.journal_pending.clear()
+        return
+    }
+    let cfg = extracted.0
+    let base = extracted.1
+    let start_idx = extracted.2
+    let pending = tailbird_wal.WalPending.new(base, cfg.extent_size, 262144)
+    let idx = start_idx
+    for payload in state.journal_pending {
+        let _ = tailbird_wal.WalPending.append(mut pending, 1, 1, idx, payload)
+        idx += 1
+    }
+    let batch = tailbird_wal.WalPending.take_batch(mut pending, 0)
+    let disk = tailbird_wal.WalDisk.open(cfg)?
+    defer tailbird_wal.WalDisk.close(move disk)
+    let end = tailbird_wal.WalDisk.write_batch(disk, batch)?
+    state.journal_pending.clear()
+    state.wal_disk = .Some(DurableLog {
+        cfg: cfg
+        next_lsn: end
+        next_index: idx
+    })
+}
+
+priv fn journal_refresh_produced_topic(mut state: ServerState, topic: str) {
+    if !state.admin.topics.contains_str(topic) {
+        let _ = register_topic_id(mut state, topic)
+        refresh_admin_topic(mut state, topic)
+    }
+}
+
+@inline(never)
+priv fn replay_journal_payload(mut state: ServerState, payload: [u8]) -> bool fails { tailbird_proto.ProtoError } {
+    let r = tailbird_proto.WireReader.new(payload)
+    let magic = r.read_raw_vec(4)?
+    if !std.bytes.eq(magic, JOURNAL_MAGIC) {
+        return false
+    }
+    let tag = r.read_u8()?
+    if tag == 1 {
+        let cfg = journal_read_topic_config(mut r)?
+        let name = cfg.name.clone()
+        let err = state.broker.create_topic(cfg)
+        if err == tailbird_types.ERR_NONE {
+            let _ = register_topic_id(mut state, name)
+            refresh_admin_topic(mut state, name)
+        }
+    } else if tag == 2 {
+        let name = r.read_string()?
+        let err = state.broker.delete_topic(name)
+        if err == tailbird_types.ERR_NONE {
+            let _ = state.admin.delete_topic(name)
+            unregister_topic_id(mut state, name)
+        }
+    } else if tag == 3 {
+        let name = r.read_string()?
+        let count = r.read_i32()?
+        let err = state.broker.create_partitions(name, count, false)
+        if err == tailbird_types.ERR_NONE {
+            refresh_admin_topic(mut state, name)
+        }
+    } else if tag == 4 {
+        let cfg = journal_read_topic_config(mut r)?
+        let name = cfg.name.clone()
+        let err = state.broker.alter_configs(name, cfg)
+        if err == tailbird_types.ERR_NONE {
+            refresh_admin_topic(mut state, name)
+        }
+    } else if tag == 5 {
+        let topic = r.read_string()?
+        let partition = r.read_i32()?
+        let is_txn = r.read_bool()?
+        let record_count = r.read_u32()?
+        let producer_id = r.read_i64()?
+        let producer_epoch = r.read_i16()?
+        let base_sequence = r.read_i32()?
+        let base_timestamp = r.read_i64()?
+        let max_timestamp = r.read_i64()?
+        let records_data = r.read_bytes()?
+        let res = state.broker.produce(
+            topic,
+            partition,
+            records_data,
+            record_count,
+            producer_id,
+            producer_epoch,
+            base_sequence,
+            base_timestamp,
+            max_timestamp,
+            is_txn,
+        )
+        if res.error_code == tailbird_types.ERR_NONE {
+            journal_refresh_produced_topic(mut state, topic)
+        }
+    } else if tag == 6 {
+        let group_id = r.read_string()?
+        let topic = r.read_string()?
+        let partition = r.read_i32()?
+        let offset = r.read_i64()?
+        let metadata = r.read_string()?
+        let err = state.broker.offset_commit(group_id, topic, partition, offset, metadata)
+        if err == tailbird_types.ERR_NONE && !group_id.trim().is_empty() && !state.admin.groups.contains_str(group_id) {
+            upsert_group(mut state.admin, group_id, "Empty", 0, [])
+        }
+    } else if tag == 7 {
+        let group_id = r.read_string()?
+        let topic = r.read_string()?
+        let partition = r.read_i32()?
+        let _ = state.broker.delete_offset(group_id, topic, partition)
+    } else if tag == 8 {
+        let group_id = r.read_string()?
+        let err = state.broker.delete_group(group_id)
+        if err == tailbird_types.ERR_NONE {
+            cleanup_deleted_group(mut state, group_id)
+        }
+    } else if tag == 9 {
+        let topic = r.read_string()?
+        let partition = r.read_i32()?
+        let offset = r.read_i64()?
+        let _ = state.broker.delete_records(topic, partition, offset)
+    } else if tag == 10 {
+        let resource_type = r.read_string()?
+        let resource_name = r.read_string()?
+        let pattern_type = r.read_i8()?
+        let principal = r.read_string()?
+        let host = r.read_string()?
+        let operation = r.read_string()?
+        let allow = r.read_bool()?
+        let _ = state.broker.create_acl(
+            resource_type,
+            resource_name,
+            pattern_type,
+            principal,
+            host,
+            operation,
+            allow,
+        )
+    } else if tag == 11 {
+        let resource_type_filter = r.read_nullable_string()?
+        let resource_name_filter = r.read_nullable_string()?
+        let pattern_type_filter = r.read_i8()?
+        let principal_filter = r.read_nullable_string()?
+        let host_filter = r.read_nullable_string()?
+        let operation_filter = r.read_nullable_string()?
+        let permission_type = r.read_i8()?
+        let _ = state.broker.delete_acls(
+            resource_type_filter,
+            resource_name_filter,
+            pattern_type_filter,
+            principal_filter,
+            host_filter,
+            operation_filter,
+            permission_type,
+        )
+    } else if tag == 12 {
+        let user = r.read_string()?
+        let salt = r.read_bytes()?
+        let iterations = r.read_i32()?
+        let stored_key = r.read_bytes()?
+        let server_key = r.read_bytes()?
+        let password_digest = r.read_bytes()?
+        let iters: u32 = iterations.to_u32()
+        let _ = state.broker.sasl.add_scram_user(user, "", salt, iters)
+        if state.broker.sasl.credentials.get_cloned_str(user) is .Some(cred) {
+            cred.stored_key = stored_key
+            cred.server_key = server_key
+            cred.password_digest = password_digest
+            cred.iterations = iters
+            state.broker.sasl.credentials.insert(user.clone(), move cred)
+        }
+    } else if tag == 13 {
+        let user = r.read_string()?
+        let _ = state.broker.sasl.credentials.remove(user)
+    } else if tag == 14 {
+        let entity_type = r.read_string()?
+        let entity_name = r.read_nullable_string()?
+        let key = r.read_string()?
+        let value = std.f64.from_bits(r.read_u64()?)
+        let remove = r.read_bool()?
+        if entity_type == "client-id" {
+            let _ = state.broker.alter_client_quota(tailbird_broker.ClientQuotaAlter {
+                client_id: entity_name.clone()
+                key: key.clone()
+                value: value
+                remove: remove
+                validate_only: false
+            })
+        } else if entity_type == "default" {
+            let _ = state.broker.alter_client_quota(tailbird_broker.ClientQuotaAlter {
+                client_id: .None
+                key: key.clone()
+                value: value
+                remove: remove
+                validate_only: false
+            })
+        }
+    } else if tag == 15 {
+        let owner_type = r.read_string()?
+        let owner_name = r.read_string()?
+        let requester_type = r.read_string()?
+        let requester_name = r.read_string()?
+        let rn = r.read_u32()?
+        let renewers: Vec<(str, str)> = Vec.with_capacity(rn.to_u64())
+        let ri: u32 = 0
+        while ri < rn {
+            let t = r.read_string()?
+            let n = r.read_string()?
+            renewers.push((t, n))
+            ri += 1
+        }
+        let max_lifetime_ms = r.read_i64()?
+        let now_ms = r.read_i64()?
+        let _ = state.broker.create_delegation_token(tailbird_broker.DelegationTokenCreate {
+            owner_principal_type: owner_type
+            owner_principal_name: owner_name
+            requester_principal_type: requester_type
+            requester_principal_name: requester_name
+            renewers: renewers
+            max_lifetime_ms: max_lifetime_ms
+            now_ms: now_ms
+        })
+    } else if tag == 16 {
+        let hmac = r.read_bytes()?
+        let renew_period_ms = r.read_i64()?
+        let now_ms = r.read_i64()?
+        let _ = state.broker.renew_delegation_token(hmac, renew_period_ms, now_ms)
+    } else if tag == 17 {
+        let hmac = r.read_bytes()?
+        let expiry_time_period_ms = r.read_i64()?
+        let now_ms = r.read_i64()?
+        let _ = state.broker.expire_delegation_token(hmac, expiry_time_period_ms, now_ms)
+    }
+    true
+}
+
+pub fn cleanup_deleted_group(mut state: ServerState, gid: str) {
+    let _ = state.admin.groups.remove(gid)
+    state.admin.recompute_gauges()
+    let prefix = "${gid}:"
+    let stale: Vec<str> = []
+    for k in state.member_metadata.keys_view() {
+        if k.starts_with(prefix) {
+            stale.push(k.clone())
+        }
+    }
+    for k in stale {
+        let _ = state.member_metadata.remove(k)
+    }
+}
+
+pub fn ServerState.open_durable(config: tailbird_types.ClusterConfig) -> ServerState needs { std.sys.Fs } fails { std.sys.IoError } {
+    let wal_cfg = tailbird_wal.WalConfig {
+        extent_size: WAL_EXTENT_SIZE
+        num_extents: WAL_NUM_EXTENTS
+        dir: config.data_dir.clone()
+    }
+    let disk = tailbird_wal.WalDisk.open(wal_cfg)?
+    defer tailbird_wal.WalDisk.close(move disk)
+    let ring = tailbird_wal.WalDisk.load_ring(wal_cfg)?
+    let recovered = tailbird_wal.recover(ring, 0, ring.flushed_lsn)
+    let state = ServerState.new(config)
+    for f in recovered.frames {
+        let _ = try {
+            replay_journal_payload(mut state, f.payload)?
+        } catch {
+            tailbird_proto.ProtoError { .. } => false
+        }
+    }
+    let next_lsn = recovered.valid_end_lsn
+    let next_index = recovered.frame_count
+    ring.write_lsn = next_lsn
+    ring.flushed_lsn = next_lsn
+    state.wal_ring = ring
+    state.wal_pending = tailbird_wal.WalPending.new(next_lsn, WAL_EXTENT_SIZE, WAL_EXTENT_SIZE)
+    state.wal_disk = .Some(DurableLog {
+        cfg: wal_cfg
+        next_lsn: next_lsn
+        next_index: next_index
+    })
+    sync_admin(mut state)
+    state
+}
+
+pub fn register_sasl_user(mut state: ServerState, username: str, password: str) -> bool {
+    if username.is_empty() {
+        return false
+    }
+    let salt_hash = std.crypto.sha256(std.bytes.of_str(username))
+    let salt: Vec<u8> = std.slice.to_vec(salt_hash[0..16])
+    state.broker.sasl.add_scram_user(username, password, salt, 4096)
+}
+
+pub fn version() -> str { "0.1.0" }
+
+pub fn cleanup_policy_name(policy: tailbird_types.CleanupPolicy) -> str {
+    match policy {
+        .Delete => "Delete"
+        .Compact => "Compact"
+        .CompactDelete => "CompactDelete"
+    }
+}
+
+pub fn cleanup_policy_from_str(s: str) -> tailbird_types.CleanupPolicy {
+    let lower = std.text.ascii_lower_str(s.trim())
+    if lower == "compact" { return .Compact }
+    if lower == "compactdelete" || lower == "compact_delete" || lower == "compact,delete" { return .CompactDelete }
+    .Delete
+}
+
+pub fn topic_kind_name(kind: tailbird_types.TopicKind) -> str {
+    match kind {
+        .Object => "Object"
+        .Replicated => "Replicated"
+    }
+}
+
+pub fn topic_kind_from_str(s: str) -> tailbird_types.TopicKind {
+    if std.text.ascii_lower_str(s.trim()) == "object" { return .Object }
+    .Replicated
+}
+
+pub fn topic_uuid(name: str) -> tailbird_proto.Uuid {
+    let digest = std.crypto.sha256(std.bytes.of_str(name))
+    let bytes: [u8; 16] = b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    let i: u64 = 0
+    while i < 16 {
+        bytes[i] = digest[i]
+        i += 1
+    }
+    tailbird_proto.Uuid.from_bytes(bytes)
+}
+
+pub fn register_topic_id(mut state: ServerState, name: str) -> tailbird_proto.Uuid {
+    let id = topic_uuid(name)
+    state.topic_ids.insert(id, name.clone())
+    id
+}
+
+pub fn unregister_topic_id(mut state: ServerState, name: str) {
+    let _ = state.topic_ids.remove(topic_uuid(name))
+}
+
+pub fn find_topic_by_uuid(state: ServerState, id: tailbird_proto.Uuid) -> Option<str> {
+    if state.topic_ids.get_cloned(id) is .Some(name) {
+        return .Some(name)
+    }
+    for t in state.broker.list_topics() {
+        if topic_uuid(t.name) == id {
+            return .Some(t.name.clone())
+        }
+    }
+    .None
+}
+
+pub fn resolve_topic_name(state: ServerState, id: tailbird_proto.Uuid) -> str {
+    if find_topic_by_uuid(state, id) is .Some(name) {
+        return name
+    }
+    ""
+}
+
+pub fn upsert_group(
+    mut admin: tailbird_features.AdminApi,
+    group_id: str,
+    group_state: str,
+    members: u64,
+    topics: Vec<str>,
+) {
+    if group_id.trim().is_empty() { return }
+    let key = group_id.clone()
+    admin.groups.insert(key, tailbird_features.ConsumerGroupInfo {
+        group_id: group_id.clone()
+        state: group_state.clone()
+        members: members
+        lag: 0
+        topics: topics.clone()
+    })
+}
+
+pub fn topic_info_from_config(config: tailbird_types.TopicConfig) -> tailbird_features.TopicInfo {
+    tailbird_features.TopicInfo {
+        name: config.name.clone()
+        partitions: config.partitions.to_u64()
+        replication_factor: config.replication_factor.to_u64()
+        cleanup_policy: cleanup_policy_name(config.cleanup_policy)
+        kind: topic_kind_name(config.kind)
+    }
+}
+
+pub fn refresh_admin_topic(mut state: ServerState, name: str) {
+    let desc = state.broker.describe_configs(name)
+    if desc.error_code == tailbird_types.ERR_NONE {
+        let info = topic_info_from_config(desc.config)
+        state.admin.topics.insert(info.name.clone(), info)
+        state.admin.recompute_gauges()
+    }
+}
+
+pub fn reconcile_admin_topics(mut state: ServerState) {
+    let broker_names: Vec<str> = []
+    for t in state.broker.list_topics() {
+        broker_names.push(t.name.clone())
+    }
+    let admin_names: Vec<str> = []
+    for k in state.admin.topics.keys_view() {
+        admin_names.push(k.clone())
+    }
+    for name in admin_names {
+        if !broker_names.contains(name) {
+            if state.admin.topics.get_cloned_str(name) is .Some(info) {
+                let partitions: i32 = if info.partitions > 2147483647 {
+                    2147483647
+                } else {
+                    info.partitions.to_i32()
+                }
+                let replication_factor: i16 = if info.replication_factor > 32767 {
+                    32767
+                } else {
+                    info.replication_factor.to_i16()
+                }
+                let cfg = tailbird_types.TopicConfig {
+                    name: name.clone()
+                    kind: topic_kind_from_str(info.kind)
+                    partitions: partitions
+                    replication_factor: replication_factor
+                    cleanup_policy: cleanup_policy_from_str(info.cleanup_policy)
+                }
+                if state.broker.create_topic(cfg) == tailbird_types.ERR_NONE {
+                    let _ = register_topic_id(mut state, name)
+                }
+            }
+        }
+    }
+    for t in state.broker.list_topics() {
+        if !state.admin.topics.contains_str(t.name) {
+            if state.broker.delete_topic(t.name) == tailbird_types.ERR_NONE {
+                unregister_topic_id(mut state, t.name)
+            }
+        }
+    }
+}
+
+pub fn sync_admin(mut state: ServerState) {
+    let live_topics = state.broker.list_topics()
+    let live_names: Vec<str> = []
+    for t in live_topics {
+        live_names.push(t.name.clone())
+        let info = topic_info_from_config(t)
+        state.admin.topics.insert(info.name.clone(), info)
+    }
+    let stale: Vec<str> = []
+    for k in state.admin.topics.keys_view() {
+        if !live_names.contains(k) {
+            stale.push(k.clone())
+        }
+    }
+    for name in stale {
+        let _ = state.admin.topics.remove(name)
+    }
+    for g in state.broker.list_groups() {
+        let g_topics: Vec<str> = []
+        for m in g.members {
+            for tp in m.assignment {
+                if !g_topics.contains(tp.topic) {
+                    g_topics.push(tp.topic.clone())
+                }
+            }
+        }
+        upsert_group(mut state.admin, g.group_id, g.state, g.member_count.to_u64(), g_topics)
+    }
+    state.admin.recompute_gauges()
+    if state.raft.current_term_of(0) is .Some(term) {
+        state.admin.metrics.set_raft_term(term)
+    }
+}

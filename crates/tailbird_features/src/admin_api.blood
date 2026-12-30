@@ -1,0 +1,1186 @@
+namespace tailbird_features
+
+@derive(Eq, Show)
+pub struct ClusterInfo {
+    pub cluster_id: str = "tailbird-cluster-1"
+    pub node_id: i32 = 1
+    pub host: str = "127.0.0.1"
+    pub kafka_port: i32 = 9092
+    pub http_port: i32 = 8080
+    pub status: str = "ok"
+    pub version: str = "0.1.0"
+}
+
+pub fn ClusterInfo.new() -> ClusterInfo {
+    ClusterInfo {}
+}
+
+@derive(Eq, Show)
+pub struct TopicInfo {
+    pub name: str
+    pub partitions: u64 = 1
+    pub replication_factor: u64 = 1
+    pub cleanup_policy: str = "Delete"
+    pub kind: str = "Replicated"
+}
+
+@derive(Eq, Show)
+pub struct ConsumerGroupInfo {
+    pub group_id: str
+    pub state: str = "Empty"
+    pub members: u64 = 0
+    pub lag: u64 = 0
+    pub topics: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct MessageView {
+    pub topic: str
+    pub key: str
+    pub value: str
+    pub offset: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct AdminApi {
+    pub cluster: ClusterInfo
+    pub topics: Map<str, TopicInfo>
+    pub groups: Map<str, ConsumerGroupInfo>
+    pub transforms: TransformEngine
+    pub iceberg: IcebergSink
+    pub links: RegionLinkManager
+    pub schemas: SchemaRegistry
+    pub metrics: MetricsRegistry
+    pub recent_messages: Vec<MessageView>
+    pub ready: bool = true
+}
+
+pub fn AdminApi.new() -> AdminApi {
+    AdminApi {
+        cluster: ClusterInfo.new(),
+        topics: Map.new<str, TopicInfo>(),
+        groups: Map.new<str, ConsumerGroupInfo>(),
+        transforms: TransformEngine.new(),
+        iceberg: IcebergSink.new(),
+        links: RegionLinkManager.new(),
+        schemas: SchemaRegistry.new(),
+        metrics: MetricsRegistry.new(),
+        recent_messages: [],
+    }
+}
+
+pub fn AdminApi.set_ready(mut api: AdminApi, ready: bool) {
+    api.ready = ready
+}
+
+pub fn AdminApi.recompute_gauges(mut api: AdminApi) {
+    let parts: u64 = 0
+    for t in api.topics.values_view() { parts += t.partitions }
+    let lag: u64 = 0
+    for g in api.groups.values_view() { lag += g.lag }
+    api.metrics.set_topics(api.topics.len())
+    api.metrics.set_partitions(parts)
+    api.metrics.set_schema_count(api.schemas.schema_count())
+    api.metrics.set_consumer_lag(lag)
+}
+
+pub fn AdminApi.add_topic(mut api: AdminApi, topic: TopicInfo) -> bool {
+    if topic.name.trim().is_empty() || api.topics.contains_str(topic.name) { return false }
+    api.topics.put(topic.name.clone(), topic.clone())
+    api.recompute_gauges()
+    true
+}
+
+pub fn AdminApi.delete_topic(mut api: AdminApi, name: str) -> bool {
+    if api.topics.remove(name) is .Some(_) {
+        api.recompute_gauges()
+        return true
+    }
+    false
+}
+
+pub fn AdminApi.add_group(mut api: AdminApi, group: ConsumerGroupInfo) -> bool {
+    if group.group_id.trim().is_empty() || api.groups.contains_str(group.group_id) { return false }
+    api.groups.put(group.group_id.clone(), group.clone())
+    api.recompute_gauges()
+    true
+}
+
+pub fn AdminApi.record_message(mut api: AdminApi, topic: str, key: str, value: str) {
+    let offset = api.recent_messages.len()
+    api.recent_messages.push(MessageView {
+        topic: topic.clone(),
+        key: key.clone(),
+        value: value.clone(),
+        offset: offset,
+    })
+}
+
+@inline(always)
+priv fn json_reply_owned(status: u16, move body: str) -> HttpReply {
+    HttpReply {
+        status: status,
+        content_type: "application/json",
+        body: body,
+    }
+}
+
+@inline(always)
+priv fn push_cluster_json(mut b: std.bytes.Bytes, api: AdminApi) {
+    b.push_str("{\"cluster_id\":\"")
+    push_json_escaped(mut b, api.cluster.cluster_id)
+    b.push_str("\",\"node_id\":")
+    b.push_i64(api.cluster.node_id.to_i64())
+    b.push_str(",\"host\":\"")
+    push_json_escaped(mut b, api.cluster.host)
+    b.push_str("\",\"kafka_port\":")
+    b.push_i64(api.cluster.kafka_port.to_i64())
+    b.push_str(",\"http_port\":")
+    b.push_i64(api.cluster.http_port.to_i64())
+    b.push_str(",\"status\":\"")
+    push_json_escaped(mut b, api.cluster.status)
+    b.push_str("\",\"version\":\"")
+    push_json_escaped(mut b, api.cluster.version)
+    b.push_str("\",\"ready\":")
+    b.push_str(if api.ready { "true" } else { "false" })
+    b.push_str(",\"topics_count\":")
+    b.push_u64(api.topics.len())
+    b.push_str(",\"groups_count\":")
+    b.push_u64(api.groups.len())
+    b.push_str(",\"schema_count\":")
+    b.push_u64(api.schemas.schema_count())
+    b.push_str(",\"active_connections\":")
+    b.push_u64(api.metrics.active_connections)
+    b.push_str(",\"consumer_lag\":")
+    b.push_u64(api.metrics.consumer_lag)
+    b.push_byte(125)
+}
+
+priv fn cluster_reply(api: AdminApi) -> HttpReply {
+    let cap: u64 = 320 + (api.cluster.cluster_id.len() + api.cluster.host.len() + api.cluster.status.len() + api.cluster.version.len()) * 2
+    let b = std.bytes.Bytes.with_capacity(cap)
+    push_cluster_json(mut b, api)
+    let body = b.into_str_lossy()
+    json_reply_owned(200u16, move body)
+}
+
+priv fn handle_cluster_route(api: AdminApi, method: str) -> HttpReply {
+    if method != "GET" { return method_not_allowed_reply() }
+    cluster_reply(api)
+}
+
+@inline(always)
+priv fn push_topic_json(mut b: std.bytes.Bytes, t: TopicInfo) {
+    b.push_str("{\"name\":\"")
+    push_json_escaped(mut b, t.name)
+    b.push_str("\",\"partitions\":")
+    b.push_u64(t.partitions)
+    b.push_str(",\"replication_factor\":")
+    b.push_u64(t.replication_factor)
+    b.push_str(",\"cleanup_policy\":\"")
+    push_json_escaped(mut b, t.cleanup_policy)
+    b.push_str("\",\"kind\":\"")
+    push_json_escaped(mut b, t.kind)
+    b.push_str("\"}")
+}
+
+priv fn topic_reply(status: u16, t: TopicInfo) -> HttpReply {
+    let b = std.bytes.Bytes.with_capacity(160 + (t.name.len() + t.cleanup_policy.len() + t.kind.len()) * 2)
+    push_topic_json(mut b, t)
+    let body = b.into_str_lossy()
+    json_reply_owned(status, move body)
+}
+
+@inline(always)
+priv fn push_group_json(mut b: std.bytes.Bytes, g: ConsumerGroupInfo) {
+    b.push_str("{\"group_id\":\"")
+    push_json_escaped(mut b, g.group_id)
+    b.push_str("\",\"state\":\"")
+    push_json_escaped(mut b, g.state)
+    b.push_str("\",\"members\":")
+    b.push_u64(g.members)
+    b.push_str(",\"lag\":")
+    b.push_u64(g.lag)
+    b.push_str(",\"topics\":")
+    push_json_str_array(mut b, g.topics)
+    b.push_byte(125)
+}
+
+priv fn group_reply(status: u16, g: ConsumerGroupInfo) -> HttpReply {
+    let cap: u64 = 144 + (g.group_id.len() + g.state.len()) * 2
+    let ti: u64 = 0
+    while ti < g.topics.len() {
+        cap += g.topics[ti].len() * 2 + 4
+        ti += 1
+    }
+    let b = std.bytes.Bytes.with_capacity(cap)
+    push_group_json(mut b, g)
+    let body = b.into_str_lossy()
+    json_reply_owned(status, move body)
+}
+
+@inline
+priv fn push_message_json(mut b: std.bytes.Bytes, m: MessageView) {
+    b.push_str("{\"topic\":\"")
+    push_json_escaped(mut b, m.topic)
+    b.push_str("\",\"key\":\"")
+    push_json_escaped(mut b, m.key)
+    b.push_str("\",\"value\":\"")
+    push_json_escaped(mut b, m.value)
+    b.push_str("\",\"offset\":")
+    b.push_u64(m.offset)
+    b.push_byte(125)
+}
+
+priv fn message_reply(status: u16, m: MessageView) -> HttpReply {
+    let b = std.bytes.Bytes.with_capacity(80 + (m.topic.len() + m.key.len() + m.value.len()) * 2)
+    push_message_json(mut b, m)
+    let body = b.into_str_lossy()
+    json_reply_owned(status, move body)
+}
+
+priv fn push_rule_json(mut b: std.bytes.Bytes, rule: TransformRule) {
+    match rule {
+        .DropIfContains { needle } => {
+            push_json_str_field(mut b, "{\"type\":\"DropIfContains\",\"needle\":", needle)
+        }
+        .DropIfKeyPrefix { prefix } => {
+            push_json_str_field(mut b, "{\"type\":\"DropIfKeyPrefix\",\"prefix\":", prefix)
+        }
+        .MaskField { field } => {
+            push_json_str_field(mut b, "{\"type\":\"MaskField\",\"field\":", field)
+        }
+        .RouteByPrefix { prefix, topic } => {
+            push_json_str_field(mut b, "{\"type\":\"RouteByPrefix\",\"prefix\":", prefix)
+            push_json_str_field(mut b, ",\"topic\":", topic)
+        }
+        .AddHeader { name, value } => {
+            push_json_str_field(mut b, "{\"type\":\"AddHeader\",\"name\":", name)
+            push_json_str_field(mut b, ",\"value\":", value)
+        }
+    }
+    b.push_byte(125)
+}
+
+priv fn push_pipeline_json(mut b: std.bytes.Bytes, p: TransformPipeline) {
+    push_json_str_field(mut b, "{\"name\":", p.name)
+    push_json_str_field(mut b, ",\"source_topic\":", p.source_topic)
+    push_json_str_field(mut b, ",\"target_topic\":", p.target_topic)
+    push_json_str_field(mut b, ",\"dead_letter_topic\":", p.dead_letter_topic)
+    b.push_str(",\"rules\":[")
+    let i = 0
+    while i < p.rules.len() {
+        if i > 0 { b.push_byte(44) }
+        push_rule_json(mut b, p.rules[i])
+        i += 1
+    }
+    b.push_str("]}")
+}
+
+priv fn push_table_json(mut b: std.bytes.Bytes, t: TableMapping) {
+    push_json_str_field(mut b, "{\"topic\":", t.topic)
+    push_json_str_field(mut b, ",\"table\":", t.table)
+    push_json_str_field(mut b, ",\"namespace\":", t.table_namespace)
+    push_json_str_field(mut b, ",\"table_name\":", t.table_name)
+    push_json_str_field(mut b, ",\"table_uuid\":", t.table_uuid)
+    push_json_str_field(mut b, ",\"location\":", t.location)
+    push_json_str_field(mut b, ",\"error_table\":", t.error_table)
+    push_json_i64_field(mut b, ",\"schema_id\":", t.schema_id.to_i64())
+    push_json_i64_field(mut b, ",\"last_sequence_number\":", t.last_sequence_number)
+    push_json_i64_field(mut b, ",\"current_snapshot_id\":", t.current_snapshot_id)
+    push_json_u64_field(mut b, ",\"records_committed\":", t.records_committed)
+    push_json_u64_field(mut b, ",\"bytes_committed\":", t.bytes_committed)
+    push_json_u64_field(mut b, ",\"error_records_routed\":", t.error_records_routed)
+    push_json_u64_field(mut b, ",\"snapshots_count\":", t.snapshots.len())
+    b.push_str(",\"watermarks\":[")
+    let i = 0
+    while i < t.watermarks.len() {
+        if i > 0 { b.push_byte(44) }
+        let w = t.watermarks[i]
+        push_json_i64_field(mut b, "{\"partition\":", w.partition.to_i64())
+        push_json_i64_field(mut b, ",\"committed_offset\":", w.committed_offset)
+        b.push_byte(125)
+        i += 1
+    }
+    b.push_str("]}")
+}
+
+priv fn push_link_json(mut b: std.bytes.Bytes, l: RegionLink) {
+    push_json_str_field(mut b, "{\"name\":", l.name)
+    push_json_str_field(mut b, ",\"source_cluster\":", l.source_cluster)
+    push_json_str_field(mut b, ",\"target_cluster\":", l.target_cluster)
+    b.push_str(",\"topics\":")
+    push_json_str_array(mut b, l.topics)
+    push_json_i64_field(mut b, ",\"last_replicated_offset\":", l.last_replicated_offset)
+    push_json_i64_field(mut b, ",\"source_high_watermark\":", l.source_high_watermark)
+    push_json_i64_field(mut b, ",\"lag\":", l.lag)
+    push_json_str_field(mut b, ",\"state\":", link_state_name(l.state))
+    push_json_bool_field(mut b, ",\"writable\":", l.writable)
+    push_json_u64_field(mut b, ",\"open_transactions\":", l.open_transactions.len())
+    push_json_u64_field(mut b, ",\"aborted_transactions\":", l.aborted_transactions)
+    push_json_u64_field(mut b, ",\"replicated_records\":", l.replicated.len())
+    push_json_u64_field(mut b, ",\"client_writes\":", l.client_writes.len())
+    b.push_byte(125)
+}
+
+priv fn parse_create_topic(body: str) -> Option<TopicInfo> {
+    let .Some(name) = json_str_or_plain(body, "name") else { return .None }
+    let trimmed = name.trim()
+    if trimmed.is_empty() { return .None }
+    let partitions = if json_value_start(body, "partitions") is .Some(_) {
+        let p = json_extract_u64(body, "partitions") ?? 0u64
+        if p == 0 { return .None }
+        p
+    } else if json_value_start(body, "num_partitions") is .Some(_) {
+        let p = json_extract_u64(body, "num_partitions") ?? 0u64
+        if p == 0 { return .None }
+        p
+    } else {
+        1u64
+    }
+    let rf = if json_value_start(body, "replication_factor") is .Some(_) {
+        let r = json_extract_u64(body, "replication_factor") ?? 0u64
+        if r == 0 { return .None }
+        r
+    } else {
+        1u64
+    }
+    let cleanup_policy = if json_value_start(body, "cleanup_policy") is .Some(_) {
+        let .Some(v) = json_extract_string(body, "cleanup_policy") else { return .None }
+        v
+    } else {
+        "Delete"
+    }
+    let kind = if json_value_start(body, "kind") is .Some(_) {
+        let .Some(v) = json_extract_string(body, "kind") else { return .None }
+        v
+    } else {
+        "Replicated"
+    }
+    .Some(TopicInfo {
+        name: trimmed.clone(),
+        partitions: partitions,
+        replication_factor: rf,
+        cleanup_policy: cleanup_policy,
+        kind: kind,
+    })
+}
+
+priv fn parse_json_string_array(body: str, field: str) -> Option<Vec<str>> {
+    let .Some(start) = json_value_start(body, field) else { return .None }
+    let n = body.len()
+    if start >= n || body.byte(start) != 91u8 { return .None }
+    let out: Vec<str> = []
+    let i = skip_ws(body, start + 1)
+    if i >= n { return .None }
+    if body.byte(i) == 93u8 { return .Some(out) }
+    while i < n {
+        if body.byte(i) != 34u8 { return .None }
+        let .Some(pair) = decode_json_string_from(body, i + 1) else { return .None }
+        out.push(pair.0)
+        i = skip_ws(body, pair.1)
+        if i >= n { return .None }
+        let c = body.byte(i)
+        if c == 93u8 { return .Some(out) }
+        if c != 44u8 { return .None }
+        i = skip_ws(body, i + 1)
+        if i >= n || body.byte(i) == 93u8 { return .None }
+    }
+    .None
+}
+
+priv fn parse_create_group(body: str) -> Option<ConsumerGroupInfo> {
+    let gid = if json_value_start(body, "group_id") is .Some(_) {
+        let .Some(g) = json_extract_string(body, "group_id") else { return .None }
+        g
+    } else if json_value_start(body, "id") is .Some(_) {
+        let .Some(g) = json_extract_string(body, "id") else { return .None }
+        g
+    } else {
+        let .Some(g) = json_str_or_plain(body, "id") else { return .None }
+        g
+    }
+    if gid.trim().is_empty() { return .None }
+    let state = if json_value_start(body, "state") is .Some(_) {
+        let .Some(s) = json_extract_string(body, "state") else { return .None }
+        s
+    } else {
+        "Stable"
+    }
+    let members = if json_value_start(body, "members") is .Some(_) {
+        match json_extract_u64(body, "members") {
+            .Some(v) => v,
+            .None => return .None,
+        }
+    } else {
+        0u64
+    }
+    let lag = if json_value_start(body, "lag") is .Some(_) {
+        match json_extract_u64(body, "lag") {
+            .Some(v) => v,
+            .None => return .None,
+        }
+    } else {
+        0u64
+    }
+    let topics = if json_value_start(body, "topics") is .Some(_) {
+        let .Some(ts) = parse_json_string_array(body, "topics") else { return .None }
+        ts
+    } else {
+        []
+    }
+    .Some(ConsumerGroupInfo {
+        group_id: gid.trim().clone(),
+        state: state,
+        members: members,
+        lag: lag,
+        topics: topics,
+    })
+}
+
+@inline(always)
+priv fn topics_list_reply(api: AdminApi) -> HttpReply {
+    let cap: u64 = 8
+    for t in api.topics.values_view() {
+        cap += 160 + (t.name.len() + t.cleanup_policy.len() + t.kind.len()) * 2
+    }
+    let b = std.bytes.Bytes.with_capacity(cap)
+    push_topics_array_json(mut b, api)
+    let body_out = b.into_str_lossy()
+    json_reply_owned(200u16, move body_out)
+}
+
+@inline(always)
+priv fn groups_list_reply(api: AdminApi) -> HttpReply {
+    let cap: u64 = 8
+    for g in api.groups.values_view() {
+        cap += 144 + (g.group_id.len() + g.state.len()) * 2
+        let ti: u64 = 0
+        while ti < g.topics.len() {
+            cap += g.topics[ti].len() * 2 + 4
+            ti += 1
+        }
+    }
+    let b = std.bytes.Bytes.with_capacity(cap)
+    push_groups_array_json(mut b, api)
+    let body_out = b.into_str_lossy()
+    json_reply_owned(200u16, move body_out)
+}
+
+@inline(always)
+priv fn push_topics_array_json(mut b: std.bytes.Bytes, api: AdminApi) {
+    let keys = api.topics.keys_view()
+    let vals = api.topics.values_view()
+    let n = keys.len()
+    if n <= 16u64 {
+        let order: [u64; 16] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64]
+        let i: u64 = 1
+        while i < n {
+            let cur = order[i]
+            let j: u64 = i
+            while j > 0 && std.text.cmp(keys[order[j - 1]], keys[cur]) is .Greater {
+                order[j] = order[j - 1]
+                j -= 1
+            }
+            order[j] = cur
+            i += 1
+        }
+        b.push_byte(91)
+        let oi: u64 = 0
+        while oi < n {
+            if oi > 0 { b.push_byte(44) }
+            push_topic_json(mut b, vals[order[oi]])
+            oi += 1
+        }
+        b.push_byte(93)
+    } else {
+        push_topics_array_large(mut b, api)
+    }
+}
+
+@cold
+priv fn push_topics_array_large(mut b: std.bytes.Bytes, api: AdminApi) {
+    let keys = api.topics.keys_view()
+    let vals = api.topics.values_view()
+    let n = keys.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    let idx: u64 = 0
+    while idx < n {
+        order.push(idx)
+        idx += 1
+    }
+    order.sort_by { a, b => std.text.cmp(keys[a], keys[b]) }
+    b.push_byte(91)
+    let oi: u64 = 0
+    while oi < n {
+        if oi > 0 { b.push_byte(44) }
+        push_topic_json(mut b, vals[order[oi]])
+        oi += 1
+    }
+    b.push_byte(93)
+}
+
+@inline(always)
+priv fn push_groups_array_json(mut b: std.bytes.Bytes, api: AdminApi) {
+    let keys = api.groups.keys_view()
+    let vals = api.groups.values_view()
+    let n = keys.len()
+    if n <= 16u64 {
+        let order: [u64; 16] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64]
+        let i: u64 = 1
+        while i < n {
+            let cur = order[i]
+            let j: u64 = i
+            while j > 0 && std.text.cmp(keys[order[j - 1]], keys[cur]) is .Greater {
+                order[j] = order[j - 1]
+                j -= 1
+            }
+            order[j] = cur
+            i += 1
+        }
+        b.push_byte(91)
+        let oi: u64 = 0
+        while oi < n {
+            if oi > 0 { b.push_byte(44) }
+            push_group_json(mut b, vals[order[oi]])
+            oi += 1
+        }
+        b.push_byte(93)
+    } else {
+        push_groups_array_large(mut b, api)
+    }
+}
+
+@cold
+priv fn push_groups_array_large(mut b: std.bytes.Bytes, api: AdminApi) {
+    let keys = api.groups.keys_view()
+    let vals = api.groups.values_view()
+    let n = keys.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    let idx: u64 = 0
+    while idx < n {
+        order.push(idx)
+        idx += 1
+    }
+    order.sort_by { a, b => std.text.cmp(keys[a], keys[b]) }
+    b.push_byte(91)
+    let oi: u64 = 0
+    while oi < n {
+        if oi > 0 { b.push_byte(44) }
+        push_group_json(mut b, vals[order[oi]])
+        oi += 1
+    }
+    b.push_byte(93)
+}
+
+priv fn messages_array_json(api: AdminApi) -> str {
+    let cap: u64 = 8
+    let ci: u64 = 0
+    while ci < api.recent_messages.len() {
+        let m = api.recent_messages[ci]
+        cap += 96 + (m.topic.len() + m.key.len() + m.value.len()) * 2
+        ci += 1
+    }
+    let b = std.bytes.Bytes.with_capacity(cap)
+    b.push_byte(91)
+    let i = 0
+    while i < api.recent_messages.len() {
+        if i > 0 { b.push_byte(44) }
+        push_message_json(mut b, api.recent_messages[i])
+        i += 1
+    }
+    b.push_byte(93)
+    b.into_str_lossy()
+}
+
+priv fn transforms_array_json(api: AdminApi) -> str {
+    let names = api.transforms.pipeline_names()
+    let cap: u64 = 8
+    let ci: u64 = 0
+    while ci < names.len() {
+        if api.transforms.pipelines.get_view_str(names[ci]) is .Some(p) {
+            cap += 256 + (p.name.len() + p.source_topic.len() + p.target_topic.len() + p.dead_letter_topic.len()) * 2
+            let ri: u64 = 0
+            while ri < p.rules.len() {
+                cap += 128
+                match p.rules[ri] {
+                    .DropIfContains { needle } => { cap += needle.len() * 2 }
+                    .DropIfKeyPrefix { prefix } => { cap += prefix.len() * 2 }
+                    .MaskField { field } => { cap += field.len() * 2 }
+                    .RouteByPrefix { prefix, topic } => { cap += (prefix.len() + topic.len()) * 2 }
+                    .AddHeader { name, value } => { cap += (name.len() + value.len()) * 2 }
+                }
+                ri += 1
+            }
+        }
+        ci += 1
+    }
+    let b = std.bytes.Bytes.with_capacity(cap)
+    b.push_byte(91)
+    let i = 0
+    while i < names.len() {
+        if i > 0 { b.push_byte(44) }
+        if api.transforms.pipelines.get_view_str(names[i]) is .Some(p) { push_pipeline_json(mut b, p) }
+        i += 1
+    }
+    b.push_byte(93)
+    b.into_str_lossy()
+}
+
+priv fn tables_array_json(api: AdminApi) -> str {
+    let names = api.iceberg.topic_names()
+    let cap: u64 = 8
+    let ci: u64 = 0
+    while ci < names.len() {
+        if api.iceberg.tables.get_view_str(names[ci]) is .Some(t) {
+            cap += 448 + (t.topic.len() + t.table.len() + t.table_namespace.len() + t.table_name.len() + t.table_uuid.len() + t.location.len() + t.error_table.len() + t.watermarks.len() * 32) * 2
+        }
+        ci += 1
+    }
+    let b = std.bytes.Bytes.with_capacity(cap)
+    b.push_byte(91)
+    let i = 0
+    while i < names.len() {
+        if i > 0 { b.push_byte(44) }
+        if api.iceberg.tables.get_view_str(names[i]) is .Some(t) { push_table_json(mut b, t) }
+        i += 1
+    }
+    b.push_byte(93)
+    b.into_str_lossy()
+}
+
+priv fn links_array_json(api: AdminApi) -> str {
+    let names = api.links.link_names()
+    let cap: u64 = 8
+    let ci: u64 = 0
+    while ci < names.len() {
+        if api.links.links.get_view_str(names[ci]) is .Some(l) {
+            cap += 384 + (l.name.len() + l.source_cluster.len() + l.target_cluster.len()) * 2
+            let ti: u64 = 0
+            while ti < l.topics.len() {
+                cap += l.topics[ti].len() * 2 + 4
+                ti += 1
+            }
+        }
+        ci += 1
+    }
+    let b = std.bytes.Bytes.with_capacity(cap)
+    b.push_byte(91)
+    let i = 0
+    while i < names.len() {
+        if i > 0 { b.push_byte(44) }
+        if api.links.links.get_view_str(names[i]) is .Some(l) { push_link_json(mut b, l) }
+        i += 1
+    }
+    b.push_byte(93)
+    b.into_str_lossy()
+}
+
+priv fn body_has_malformed_json(body: str) -> bool {
+    let t = body.trim()
+    if t.is_empty() { return false }
+    let c = t.byte(0)
+    if c == 123u8 || c == 91u8 || c == 34u8 {
+        return !is_valid_json(t)
+    }
+    false
+}
+
+priv fn body_is_json_array(body: str) -> bool {
+    let t = body.trim()
+    !t.is_empty() && t.byte(0) == 91u8
+}
+
+priv fn handle_topics_route(mut api: AdminApi, segs: Vec<str>, method: str, body: str) -> HttpReply {
+    if segs.len() == 3 {
+        if method == "GET" {
+            return topics_list_reply(api)
+        }
+        if method == "POST" {
+            if body_has_malformed_json(body) || body_is_json_array(body) {
+                return json_error_reply(400u16, 400, "Invalid topic definition")
+            }
+            let .Some(topic) = parse_create_topic(body) else {
+                return json_error_reply(400u16, 400, "Invalid topic definition")
+            }
+            if api.topics.contains_str(topic.name) {
+                return json_error_reply(409u16, 409, "Topic already exists: ${topic.name}")
+            }
+            if !api.add_topic(topic) {
+                return json_error_reply(400u16, 400, "Invalid topic definition")
+            }
+            return topic_reply(201u16, topic)
+        }
+        return method_not_allowed_reply()
+    }
+    if segs.len() == 4 {
+        let name = percent_decode(segs[3])
+        if method == "GET" {
+            match api.topics.get_view_str(name) {
+                .Some(t) => return topic_reply(200u16, t),
+                .None => return not_found_reply("Topic not found: $name")
+            }
+        }
+        if method == "DELETE" {
+            if api.delete_topic(name) {
+                let b = std.bytes.Bytes.with_capacity(24 + name.len() * 2)
+                b.push_str("{\"deleted\":")
+                push_json_quoted(mut b, name)
+                b.push_byte(125)
+                let body_out = b.into_str_lossy()
+                return json_reply_owned(200u16, move body_out)
+            }
+            return not_found_reply("Topic not found: $name")
+        }
+        return method_not_allowed_reply()
+    }
+    not_found_reply("Not found")
+}
+
+priv fn handle_groups_route(mut api: AdminApi, segs: Vec<str>, method: str, body: str) -> HttpReply {
+    if segs.len() == 3 {
+        if method == "GET" {
+            return groups_list_reply(api)
+        }
+        if method == "POST" {
+            if body_has_malformed_json(body) || body_is_json_array(body) {
+                return json_error_reply(400u16, 400, "Invalid group definition")
+            }
+            let .Some(group) = parse_create_group(body) else {
+                return json_error_reply(400u16, 400, "Invalid group definition")
+            }
+            if api.groups.contains_str(group.group_id) {
+                return json_error_reply(409u16, 409, "Group already exists: ${group.group_id}")
+            }
+            if !api.add_group(group) {
+                return json_error_reply(400u16, 400, "Invalid group definition")
+            }
+            return group_reply(201u16, group)
+        }
+        return method_not_allowed_reply()
+    }
+    if segs.len() == 4 {
+        if method == "GET" {
+            let gid = percent_decode(segs[3])
+            match api.groups.get_view_str(gid) {
+                .Some(g) => return group_reply(200u16, g),
+                .None => return not_found_reply("Group not found: $gid")
+            }
+        }
+        return method_not_allowed_reply()
+    }
+    not_found_reply("Not found")
+}
+
+priv fn handle_messages_route(mut api: AdminApi, segs: Vec<str>, method: str, body: str) -> HttpReply {
+    if segs.len() == 3 {
+        if method == "GET" {
+            let body_out = messages_array_json(api)
+            return json_reply_owned(200u16, move body_out)
+        }
+        if method == "POST" {
+            if body_has_malformed_json(body) || body_is_json_array(body) {
+                return json_error_reply(400u16, 400, "Invalid JSON body")
+            }
+            let .Some(topic) = json_str_or_plain(body, "topic") else {
+                return json_error_reply(400u16, 400, "Message topic is required")
+            }
+            if topic.trim().is_empty() {
+                return json_error_reply(400u16, 400, "Message topic is required")
+            }
+            let key = if json_value_start(body, "key") is .Some(_) {
+                let .Some(k) = json_extract_string(body, "key") else {
+                    return json_error_reply(400u16, 400, "Message key must be a string")
+                }
+                k
+            } else {
+                ""
+            }
+            let value = if json_value_start(body, "value") is .Some(_) {
+                let .Some(v) = json_extract_string(body, "value") else {
+                    return json_error_reply(400u16, 400, "Message value must be a string")
+                }
+                v
+            } else {
+                ""
+            }
+            api.record_message(topic.trim(), key, value)
+            let last = api.recent_messages.len() - 1
+            return message_reply(201u16, api.recent_messages[last])
+        }
+        return method_not_allowed_reply()
+    }
+    not_found_reply("Not found")
+}
+
+pub fn AdminApi.handle_http(mut api: AdminApi, req: HttpRequest) -> HttpReply {
+    if req.method == "GET" {
+        if req.path == "/api/v1/topics" { return topics_list_reply(api) }
+        if req.path == "/api/v1/groups" { return groups_list_reply(api) }
+        if req.path == "/api/v1/cluster" { return cluster_reply(api) }
+        if req.path == "/" { return HttpReply { status: 200u16, content_type: "text/html; charset=utf-8", body: console_html() } }
+    }
+    let method = std.text.ascii_upper_str(req.method.trim())
+    let clean = strip_query(req.path)
+
+    if path_prefix_match(clean, "/subjects") || path_prefix_match(clean, "/schemas") || path_prefix_match(clean, "/config") || path_prefix_match(clean, "/compatibility") {
+        let reply = api.schemas.handle_http(req.method, req.path, req.body)
+        api.recompute_gauges()
+        return reply
+    }
+
+    let segs = split_path_segments(clean)
+
+    if segs.len() == 0 {
+        if method == "GET" {
+            return HttpReply { status: 200u16, content_type: "text/html; charset=utf-8", body: console_html() }
+        }
+        return method_not_allowed_reply()
+    }
+
+    if segs.len() == 1 {
+        let p = segs[0]
+        if p == "health" {
+            if method != "GET" { return method_not_allowed_reply() }
+            return HttpReply.json(200u16, "{\"status\":\"ok\",\"service\":\"tailbird\"}")
+        }
+        if p == "ready" {
+            if method != "GET" { return method_not_allowed_reply() }
+            if api.ready { return HttpReply.json(200u16, "{\"status\":\"ready\"}") }
+            return HttpReply.json(503u16, "{\"status\":\"not_ready\"}")
+        }
+        if p == "metrics" {
+            if method != "GET" { return method_not_allowed_reply() }
+            api.recompute_gauges()
+            let metrics_body = api.metrics.render_prometheus()
+            return HttpReply {
+                status: 200u16,
+                content_type: "text/plain; version=0.0.4",
+                body: metrics_body,
+            }
+        }
+        return not_found_reply("Not found")
+    }
+
+    if segs.len() >= 3 && segs[0] == "api" && segs[1] == "v1" {
+        let resource = segs[2]
+        if resource == "cluster" && segs.len() == 3 {
+            return handle_cluster_route(api, method)
+        }
+        if resource == "topics" {
+            return handle_topics_route(mut api, segs, method, req.body)
+        }
+        if resource == "groups" {
+            return handle_groups_route(mut api, segs, method, req.body)
+        }
+        if resource == "transforms" && segs.len() == 3 {
+            if method != "GET" { return method_not_allowed_reply() }
+            let body_out = transforms_array_json(api)
+            return json_reply_owned(200u16, move body_out)
+        }
+        if resource == "tables" && segs.len() == 3 {
+            if method != "GET" { return method_not_allowed_reply() }
+            let body_out = tables_array_json(api)
+            return json_reply_owned(200u16, move body_out)
+        }
+        if resource == "links" && segs.len() == 3 {
+            if method != "GET" { return method_not_allowed_reply() }
+            let body_out = links_array_json(api)
+            return json_reply_owned(200u16, move body_out)
+        }
+        if resource == "messages" {
+            return handle_messages_route(mut api, segs, method, req.body)
+        }
+    }
+
+    not_found_reply("Not found")
+}
+
+pub fn handle_http(mut api: AdminApi, req: HttpRequest) -> HttpReply {
+    api.handle_http(req)
+}
+
+test "admin api health readiness metrics and console" {
+    let api = AdminApi.new()
+    let health = api.handle_http(HttpRequest.new("GET", "/health", ""))
+    assert health.status == 200
+    assert health.content_type == "application/json"
+    assert health.body.contains("\"status\":\"ok\"")
+
+    let ready = api.handle_http(HttpRequest.new("GET", "/ready", ""))
+    assert ready.status == 200 && ready.body.contains("\"ready\"")
+
+    api.set_ready(false)
+    let not_ready = api.handle_http(HttpRequest.new("GET", "/ready", ""))
+    assert not_ready.status == 503 && not_ready.body.contains("not_ready")
+    api.set_ready(true)
+
+    let metrics = api.handle_http(HttpRequest.new("GET", "/metrics", ""))
+    assert metrics.status == 200
+    assert metrics.content_type == "text/plain; version=0.0.4"
+    assert metrics.body.contains("# HELP tailbird_produce_requests_total")
+    assert metrics.body.contains("# TYPE tailbird_produce_requests_total counter")
+    assert metrics.body.contains("tailbird_topics 0")
+
+    let console = api.handle_http(HttpRequest.new("GET", "/", ""))
+    assert console.status == 200
+    assert console.content_type == "text/html; charset=utf-8"
+    assert console.body.contains("<!DOCTYPE html>")
+    assert console.body.contains("<title>tailbird Console</title>")
+    assert console.body.contains("/api/v1/topics")
+    assert console.body.contains("Cluster Overview")
+    assert console.body.contains("Recent Messages")
+    assert console.body.contains("Consumer Groups")
+    assert console.body.contains("Schemas")
+    assert console.body.contains("Prometheus Metrics")
+    assert console.body.contains("refreshAll()")
+
+    let missing = api.handle_http(HttpRequest.new("GET", "/nope", ""))
+    assert missing.status == 404
+    let wrong = api.handle_http(HttpRequest.new("POST", "/health", ""))
+    assert wrong.status == 405
+}
+
+test "admin api cluster and topic CRUD routes" {
+    let api = AdminApi.new()
+    let cluster = api.handle_http(HttpRequest.new("GET", "/api/v1/cluster", ""))
+    assert cluster.status == 200
+    assert cluster.body.contains("\"cluster_id\":\"tailbird-cluster-1\"")
+    assert cluster.body.contains("\"node_id\":1")
+    assert cluster.body.contains("\"kafka_port\":9092")
+    assert cluster.body.contains("\"http_port\":8080")
+    assert cluster.body.contains("\"ready\":true")
+
+    let empty = api.handle_http(HttpRequest.new("GET", "/api/v1/topics", ""))
+    assert empty.status == 200 && empty.body == "[]"
+
+    let created = api.handle_http(HttpRequest.new("POST", "/api/v1/topics", "{\"name\":\"orders\",\"partitions\":4,\"replication_factor\":3,\"cleanup_policy\":\"Compact\",\"kind\":\"Object\"}"))
+    assert created.status == 201
+    assert created.body.contains("\"name\":\"orders\"")
+    assert created.body.contains("\"partitions\":4")
+    assert created.body.contains("\"replication_factor\":3")
+    assert created.body.contains("\"cleanup_policy\":\"Compact\"")
+    assert created.body.contains("\"kind\":\"Object\"")
+
+    let duplicate = api.handle_http(HttpRequest.new("POST", "/api/v1/topics", "{\"name\":\"orders\"}"))
+    assert duplicate.status == 409
+    let invalid = api.handle_http(HttpRequest.new("POST", "/api/v1/topics", "{\"partitions\":2}"))
+    assert invalid.status == 400
+    let zero_part = api.handle_http(HttpRequest.new("POST", "/api/v1/topics", "{\"name\":\"bad\",\"partitions\":0}"))
+    assert zero_part.status == 400
+    let plain = api.handle_http(HttpRequest.new("POST", "/api/v1/topics", "events"))
+    assert plain.status == 201
+
+    let list = api.handle_http(HttpRequest.new("GET", "/api/v1/topics", ""))
+    assert list.status == 200
+    assert list.body.contains("\"name\":\"orders\"")
+    assert list.body.contains("\"name\":\"events\"")
+    let one = api.handle_http(HttpRequest.new("GET", "/api/v1/topics/orders", ""))
+    assert one.status == 200 && one.body.contains("orders")
+    let no_topic = api.handle_http(HttpRequest.new("GET", "/api/v1/topics/missing", ""))
+    assert no_topic.status == 404
+
+    let metrics = api.handle_http(HttpRequest.new("GET", "/metrics", ""))
+    assert metrics.body.contains("tailbird_topics 2\n")
+    assert metrics.body.contains("tailbird_partitions 5\n")
+
+    let deleted = api.handle_http(HttpRequest.new("DELETE", "/api/v1/topics/orders", ""))
+    assert deleted.status == 200 && deleted.body == "{\"deleted\":\"orders\"}"
+    let deleted_again = api.handle_http(HttpRequest.new("DELETE", "/api/v1/topics/orders", ""))
+    assert deleted_again.status == 404
+    let after = api.handle_http(HttpRequest.new("GET", "/api/v1/topics", ""))
+    assert !after.body.contains("\"orders\"")
+    assert after.body.contains("\"events\"")
+}
+
+test "admin api groups messages transforms tables links routes" {
+    let api = AdminApi.new()
+    let empty_groups = api.handle_http(HttpRequest.new("GET", "/api/v1/groups", ""))
+    assert empty_groups.status == 200 && empty_groups.body == "[]"
+
+    let group = api.handle_http(HttpRequest.new("POST", "/api/v1/groups", "{\"group_id\":\"billing\",\"state\":\"Stable\",\"members\":2,\"lag\":7}"))
+    assert group.status == 201 && group.body.contains("\"group_id\":\"billing\"")
+    let dup_group = api.handle_http(HttpRequest.new("POST", "/api/v1/groups", "{\"group_id\":\"billing\"}"))
+    assert dup_group.status == 409
+    let groups = api.handle_http(HttpRequest.new("GET", "/api/v1/groups", ""))
+    assert groups.status == 200
+    assert groups.body.contains("\"group_id\":\"billing\"")
+    assert groups.body.contains("\"members\":2")
+    assert groups.body.contains("\"lag\":7")
+
+    let msg = api.handle_http(HttpRequest.new("POST", "/api/v1/messages", "{\"topic\":\"orders\",\"key\":\"order-1\",\"value\":\"{\\\"id\\\":1}\"}"))
+    assert msg.status == 201
+    assert msg.body.contains("\"topic\":\"orders\"")
+    assert msg.body.contains("\"offset\":0")
+    let msgs = api.handle_http(HttpRequest.new("GET", "/api/v1/messages", ""))
+    assert msgs.status == 200
+    assert msgs.body.contains("\"order-1\"")
+
+    let pipeline = TransformPipeline.new(TransformPipelineSpec { name: "normalize", source_topic: "raw.orders", target_topic: "orders", dead_letter_topic: "orders.dlq" })
+    pipeline = pipeline.with_rule(.MaskField("card"))
+    pipeline = pipeline.with_rule(.AddHeader { name: "x-source", value: "tailbird" })
+    assert api.transforms.register(pipeline)
+    let transforms = api.handle_http(HttpRequest.new("GET", "/api/v1/transforms", ""))
+    assert transforms.status == 200
+    assert transforms.body.contains("\"name\":\"normalize\"")
+    assert transforms.body.contains("\"source_topic\":\"raw.orders\"")
+    assert transforms.body.contains("\"type\":\"MaskField\"")
+    assert transforms.body.contains("\"type\":\"AddHeader\"")
+    assert transforms.body.contains("\"target_topic\":\"orders\"")
+
+    assert api.iceberg.map_topic("events", "analytics.events", "s3://tailbird/warehouse/analytics/events")
+    assert api.iceberg.commit("events", 0, 0, "k", "{\"id\":1}") is .Committed { .. }
+    let tables = api.handle_http(HttpRequest.new("GET", "/api/v1/tables", ""))
+    assert tables.status == 200
+    assert tables.body.contains("\"topic\":\"events\"")
+    assert tables.body.contains("\"table\":\"analytics.events\"")
+    assert tables.body.contains("\"committed_offset\":0")
+
+    assert api.links.create_link("eu-to-us", "eu-west-1", "us-east-1", ["orders"])
+    let links = api.handle_http(HttpRequest.new("GET", "/api/v1/links", ""))
+    assert links.status == 200
+    assert links.body.contains("\"name\":\"eu-to-us\"")
+    assert links.body.contains("\"state\":\"Active\"")
+    assert links.body.contains("\"writable\":false")
+    assert links.body.contains("\"topics\":[\"orders\"]")
+
+    let cluster = api.handle_http(HttpRequest.new("GET", "/api/v1/cluster", ""))
+    assert cluster.body.contains("\"groups_count\":1")
+    assert cluster.body.contains("\"consumer_lag\":7")
+}
+
+test "admin api delegates schema registry routes and free handle_http mutates state" {
+    let api = AdminApi.new()
+    let s1 = "{\"type\":\"record\",\"name\":\"User\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"}]}"
+    let body = "{\"schema\":${json_quote(s1)},\"schemaType\":\"AVRO\"}"
+    let reg = api.handle_http(HttpRequest.new("POST", "/subjects/users-value/versions", body))
+    assert reg.status == 200 && reg.body == "{\"id\":1}"
+
+    let subjects = api.handle_http(HttpRequest.new("GET", "/subjects", ""))
+    assert subjects.status == 200 && subjects.body == "[\"users-value\"]"
+    let versions = api.handle_http(HttpRequest.new("GET", "/subjects/users-value/versions", ""))
+    assert versions.body == "[1]"
+    let by_id = api.handle_http(HttpRequest.new("GET", "/schemas/ids/1", ""))
+    assert by_id.status == 200 && by_id.body.contains(json_escape(s1))
+    let config = api.handle_http(HttpRequest.new("GET", "/config", ""))
+    assert config.status == 200 && config.body.contains("BACKWARD")
+    let put_cfg = api.handle_http(HttpRequest.new("PUT", "/config/users-value", "{\"compatibility\":\"FULL\"}"))
+    assert put_cfg.status == 200 && put_cfg.body.contains("FULL")
+    let compat = api.handle_http(HttpRequest.new("POST", "/compatibility/subjects/users-value/versions/latest", body))
+    assert compat.status == 200 && compat.body == "{\"is_compatible\":true}"
+    let missing_subj = api.handle_http(HttpRequest.new("GET", "/subjects/nope/versions", ""))
+    assert missing_subj.status == 404
+
+    let api2 = AdminApi.new()
+    let free = handle_http(mut api2, HttpRequest.new("POST", "/api/v1/topics", "{\"name\":\"free-topic\",\"partitions\":2}"))
+    assert free.status == 201
+    let check = api2.handle_http(HttpRequest.new("GET", "/api/v1/topics", ""))
+    assert check.body.contains("free-topic")
+    let cluster = api2.handle_http(HttpRequest.new("GET", "/api/v1/cluster", ""))
+    assert cluster.body.contains("\"topics_count\":1")
+}
+
+test "admin api validates numeric fields and rejects malformed values" {
+    let api = AdminApi.new()
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/topics", "{\"name\":\"a\",\"partitions\":-1}")).status == 400
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/topics", "{\"name\":\"a\",\"partitions\":1.5}")).status == 400
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/topics", "{\"name\":\"a\",\"partitions\":\"2\"}")).status == 400
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/topics", "{\"name\":\"a\",\"partitions\":null}")).status == 400
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/topics", "{\"name\":\"a\",\"replication_factor\":0}")).status == 400
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/topics", "{\"name\":\"a\",\"replication_factor\":-2}")).status == 400
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/topics", "{\"name\":\"a\",\"cleanup_policy\":1}")).status == 400
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/topics", "{\"name\":\"a\",\"kind\":null}")).status == 400
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/topics", "{\"name\":123}")).status == 400
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/topics", "{\"name\":\"a\",\"num_partitions\":0}")).status == 400
+
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/groups", "{\"group_id\":\"g\",\"members\":-1}")).status == 400
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/groups", "{\"group_id\":\"g\",\"lag\":2.5}")).status == 400
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/groups", "{\"group_id\":\"g\",\"state\":1}")).status == 400
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/groups", "{\"id\":123}")).status == 400
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/messages", "{\"topic\":123}")).status == 400
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/messages", "")).status == 400
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/messages", "{\"topic\":\"t\",\"key\":1}")).status == 400
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/messages", "{\"topic\":\"t\",\"value\":{}}")).status == 400
+}
+
+test "admin api routing distinguishes missing resources from wrong methods" {
+    let api = AdminApi.new()
+    assert api.handle_http(HttpRequest.new("GET", "/api/v1/topics/a/extra", "")).status == 404
+    assert api.handle_http(HttpRequest.new("GET", "/api/v1/groups/a/extra", "")).status == 404
+    assert api.handle_http(HttpRequest.new("GET", "/api/v1/messages/extra", "")).status == 404
+    assert api.handle_http(HttpRequest.new("PUT", "/api/v1/topics", "")).status == 405
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/groups/a", "")).status == 405
+    assert api.handle_http(HttpRequest.new("PUT", "/api/v1/messages", "")).status == 405
+    assert api.handle_http(HttpRequest.new("POST", "/subjects", "")).status == 405
+    assert api.handle_http(HttpRequest.new("GET", "/api/v1/unknown", "")).status == 404
+
+    let topic = api.handle_http(HttpRequest.new("POST", "/api/v1/topics", "{\"name\":\"orders value\"}"))
+    assert topic.status == 201
+    assert api.handle_http(HttpRequest.new("GET", "/api/v1/topics/orders%20value", "")).status == 200
+    assert api.handle_http(HttpRequest.new("DELETE", "/api/v1/topics/orders%20value", "")).status == 200
+
+    let escaped = api.handle_http(HttpRequest.new("POST", "/api/v1/topics", r#"{"name":"orders\u002Dvalue"}"#))
+    assert escaped.status == 201
+    assert api.handle_http(HttpRequest.new("GET", "/api/v1/topics/orders-value", "")).status == 200
+
+    let group = api.handle_http(HttpRequest.new("POST", "/api/v1/groups", "{\"group_id\":\"billing team\"}"))
+    assert group.status == 201
+    assert api.handle_http(HttpRequest.new("GET", "/api/v1/groups/billing%20team", "")).status == 200
+    let group_topics = api.handle_http(HttpRequest.new("POST", "/api/v1/groups", "{\"group_id\":\"gt\",\"topics\":[\"orders\",\"events\"]}"))
+    assert group_topics.status == 201 && group_topics.body.contains("\"topics\":[\"orders\",\"events\"]")
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/groups", "{\"group_id\":\"bad\",\"topics\":\"orders\"}")).status == 400
+}
+
+test "admin api rejects malformed json and decodes paths with query strings" {
+    let api = AdminApi.new()
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/topics", "{\"name\":\"a\"")).status == 400
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/topics", "{\"name\":\"a\",}")).status == 400
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/topics", "[]")).status == 400
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/topics", "\"unterminated")).status == 400
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/groups", "{\"group_id\":\"g\",}")).status == 400
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/groups", "{\"group_id\":\"g\",\"topics\":[\"a\",]}")).status == 400
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/messages", "{\"topic\":\"t\"")).status == 400
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/messages", "{\"topic\":\"t\",\"key\":\"k\",}")).status == 400
+
+    let created = api.handle_http(HttpRequest.new("POST", "/api/v1/topics?verbose=true", "{\"name\":\"a b/c\",\"partitions\":2}"))
+    assert created.status == 201
+    assert api.handle_http(HttpRequest.new("GET", "/api/v1/topics/a%20b%2Fc?pretty=1", "")).status == 200
+    assert api.handle_http(HttpRequest.new("GET", "/api/v1/topics?pretty=1", "")).status == 200
+    assert api.handle_http(HttpRequest.new("GET", "/health?x=1", "")).status == 200
+    assert api.handle_http(HttpRequest.new("GET", "/api/v1/topics/a%20b%2Fc/extra", "")).status == 404
+    assert api.handle_http(HttpRequest.new("PATCH", "/api/v1/topics/a%20b%2Fc", "")).status == 405
+    assert api.handle_http(HttpRequest.new("DELETE", "/api/v1/topics/a%20b%2Fc?force=1", "")).status == 200
+
+    let api2 = AdminApi.new()
+    let s = "{\"type\":\"record\",\"name\":\"M\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"}]}"
+    let body = "{\"schema\":${json_quote(s)}}"
+    let reg = api2.handle_http(HttpRequest.new("POST", "/subjects/m-value/versions?normalize=true", body))
+    assert reg.status == 200
+    let metrics = api2.handle_http(HttpRequest.new("GET", "/metrics", ""))
+    assert metrics.body.contains("tailbird_schema_count 1\n")
+    let cluster = api2.handle_http(HttpRequest.new("GET", "/api/v1/cluster", ""))
+    assert cluster.body.contains("\"schema_count\":1")
+    let del = api2.handle_http(HttpRequest.new("DELETE", "/subjects/m-value?permanent=true", ""))
+    assert del.status == 200 && del.body == "[1]"
+    let metrics2 = api2.handle_http(HttpRequest.new("GET", "/metrics", ""))
+    assert metrics2.body.contains("tailbird_schema_count 0\n")
+}
+
+test "admin api supports percent encoded escaped values and all status paths" {
+    let api = AdminApi.new()
+    let escaped = api.handle_http(HttpRequest.new("POST", "/api/v1/topics", r#"{"name":"orders\u002Dvalue","num_partitions":3,"kind":"Object","cleanup_policy":"Compact"}"#))
+    assert escaped.status == 201
+    assert escaped.body.contains("\"partitions\":3")
+    assert api.handle_http(HttpRequest.new("GET", "/api/v1/topics/orders%2Dvalue", "")).status == 200
+    let group = api.handle_http(HttpRequest.new("POST", "/api/v1/groups", "{\"id\":\"g\\u00201\",\"topics\":[\"orders-value\"]}"))
+    assert group.status == 201 && group.body.contains("\"group_id\":\"g 1\"")
+    assert api.handle_http(HttpRequest.new("GET", "/api/v1/groups/g%201", "")).status == 200
+    let msg = api.handle_http(HttpRequest.new("POST", "/api/v1/messages", "{\"topic\":\"orders-value\",\"key\":\"k\",\"value\":\"v\\n\"}"))
+    assert msg.status == 201 && msg.body.contains("\"value\":\"v\\n\"")
+    assert api.handle_http(HttpRequest.new("GET", "/api/v1/messages", "")).body.contains("\"offset\":0")
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/messages", "{\"topic\":\"t\",\"key\":null}")).status == 400
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/groups", "{\"group_id\":\"bad\",\"topics\":[\"a\",1]}")).status == 400
+    assert api.handle_http(HttpRequest.new("PATCH", "/", "")).status == 405
+    assert api.handle_http(HttpRequest.new("POST", "/api/v1/cluster", "")).status == 405
+    assert api.handle_http(HttpRequest.new("GET", "/api/v1/cluster/extra", "")).status == 404
+}

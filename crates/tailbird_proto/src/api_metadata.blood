@@ -1,0 +1,816 @@
+namespace tailbird_proto
+
+@derive(Eq, Show)
+pub struct MetadataRequestTopic {
+    pub topic_id: Uuid
+    pub name: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct MetadataRequest {
+    pub topics: Option<Vec<MetadataRequestTopic>>
+    pub allow_auto_topic_creation: bool = true
+    pub include_cluster_authorized_operations: bool = false
+    pub include_topic_authorized_operations: bool = false
+}
+
+pub fn MetadataRequest.decode(mut r: WireReader, version: i16) -> MetadataRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_METADATA, version)
+    let maybe_n: Option<u32> = if version == 0 {
+        .Some(codec_read_array_len(mut r, flex)?)
+    } else {
+        codec_read_nullable_array_len(mut r, flex)?
+    }
+    let topics: Option<Vec<MetadataRequestTopic>> = .None
+    if maybe_n is .Some(n) {
+        let ts: Vec<MetadataRequestTopic> = Vec.with_capacity(codec_vec_cap(n))
+        let i: u32 = 0
+        while i < n {
+            let topic_id: Uuid = if version >= 10 { r.read_uuid()? } else { Uuid.zero() }
+            let name: Option<str> = codec_read_opt_str(mut r, version >= 10, flex)?
+            codec_skip_tags(mut r, flex)?
+            ts.push(MetadataRequestTopic { topic_id, name })
+            i += 1
+        }
+        topics = .Some(ts)
+    }
+    let allow_auto_topic_creation: bool = if version >= 4 { r.read_bool()? } else { true }
+    let include_cluster_authorized_operations: bool = if version >= 8 && version <= 10 { r.read_bool()? } else { false }
+    let include_topic_authorized_operations: bool = if version >= 8 { r.read_bool()? } else { false }
+    codec_skip_tags(mut r, flex)?
+    MetadataRequest { topics, allow_auto_topic_creation, include_cluster_authorized_operations, include_topic_authorized_operations }
+}
+
+pub fn MetadataRequest.encode(req: MetadataRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_METADATA, version)
+    if req.topics is .Some(ts) {
+        codec_write_array_len(mut w, ts.len(), flex)
+        for t in ts {
+            if version >= 10 { w.write_uuid(t.topic_id) }
+            codec_write_opt_str(mut w, t.name, version >= 10, flex)
+            codec_write_tags(mut w, flex)
+        }
+    } else if version == 0 {
+        codec_write_array_len(mut w, 0, false)
+    } else {
+        codec_write_null_array(mut w, flex)
+    }
+    if version >= 4 { w.write_bool(req.allow_auto_topic_creation) }
+    if version >= 8 && version <= 10 { w.write_bool(req.include_cluster_authorized_operations) }
+    if version >= 8 { w.write_bool(req.include_topic_authorized_operations) }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct MetadataResponseBroker {
+    pub node_id: i32
+    pub host: str
+    pub port: i32
+    pub rack: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct MetadataResponsePartition {
+    pub error_code: i16
+    pub partition_index: i32
+    pub leader_id: i32
+    pub leader_epoch: i32
+    pub replica_nodes: Vec<i32>
+    pub isr_nodes: Vec<i32>
+    pub offline_replicas: Vec<i32>
+}
+
+@derive(Eq, Show)
+pub struct MetadataResponseTopic {
+    pub error_code: i16
+    pub name: Option<str>
+    pub topic_id: Uuid
+    pub is_internal: bool
+    pub partitions: Vec<MetadataResponsePartition>
+    pub topic_authorized_operations: i32
+}
+
+@derive(Eq, Show)
+pub struct MetadataResponse {
+    pub throttle_time_ms: i32 = 0
+    pub brokers: Vec<MetadataResponseBroker>
+    pub cluster_id: Option<str>
+    pub controller_id: i32
+    pub topics: Vec<MetadataResponseTopic>
+    pub cluster_authorized_operations: i32
+    pub error_code: i16 = 0
+}
+
+pub fn MetadataResponse.decode(mut r: WireReader, version: i16) -> MetadataResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_METADATA, version)
+    let throttle_time_ms: i32 = if version >= 3 { r.read_i32()? } else { 0 }
+    let bn: u32 = codec_read_array_len(mut r, flex)?
+    let brokers: Vec<MetadataResponseBroker> = Vec.with_capacity(codec_vec_cap(bn))
+    let bi: u32 = 0
+    while bi < bn {
+        let node_id: i32 = r.read_i32()?
+        let host: str = codec_read_str(mut r, flex)?
+        let port: i32 = r.read_i32()?
+        let rack: Option<str> = if version >= 1 { codec_read_nullable_str(mut r, flex)? } else { .None }
+        codec_skip_tags(mut r, flex)?
+        brokers.push(MetadataResponseBroker { node_id, host, port, rack })
+        bi += 1
+    }
+    let cluster_id: Option<str> = if version >= 2 { codec_read_nullable_str(mut r, flex)? } else { .None }
+    let controller_id: i32 = if version >= 1 { r.read_i32()? } else { -1 }
+    let tn: u32 = codec_read_array_len(mut r, flex)?
+    let topics: Vec<MetadataResponseTopic> = Vec.with_capacity(codec_vec_cap(tn))
+    let ti: u32 = 0
+    while ti < tn {
+        let error_code: i16 = r.read_i16()?
+        let name: Option<str> = codec_read_opt_str(mut r, version >= 12, flex)?
+        let topic_id: Uuid = if version >= 10 { r.read_uuid()? } else { Uuid.zero() }
+        let is_internal: bool = if version >= 1 { r.read_bool()? } else { false }
+        let pn: u32 = codec_read_array_len(mut r, flex)?
+        let partitions: Vec<MetadataResponsePartition> = Vec.with_capacity(codec_vec_cap(pn))
+        let pi: u32 = 0
+        while pi < pn {
+            let perr: i16 = r.read_i16()?
+            let pidx: i32 = r.read_i32()?
+            let leader_id: i32 = r.read_i32()?
+            let leader_epoch: i32 = if version >= 7 { r.read_i32()? } else { -1 }
+            let replica_nodes: Vec<i32> = codec_read_i32_vec(mut r, flex)?
+            let isr_nodes: Vec<i32> = codec_read_i32_vec(mut r, flex)?
+            let offline_replicas: Vec<i32> = if version >= 5 { codec_read_i32_vec(mut r, flex)? } else { [] }
+            codec_skip_tags(mut r, flex)?
+            partitions.push(MetadataResponsePartition {
+                error_code: perr
+                partition_index: pidx
+                leader_id
+                leader_epoch
+                replica_nodes
+                isr_nodes
+                offline_replicas
+            })
+            pi += 1
+        }
+        let topic_authorized_operations: i32 = if version >= 8 { r.read_i32()? } else { -2147483648 }
+        codec_skip_tags(mut r, flex)?
+        topics.push(MetadataResponseTopic { error_code, name, topic_id, is_internal, partitions, topic_authorized_operations })
+        ti += 1
+    }
+    let cluster_authorized_operations: i32 = if version >= 8 && version <= 10 { r.read_i32()? } else { -2147483648 }
+    let error_code: i16 = if version >= 13 { r.read_i16()? } else { 0 }
+    codec_skip_tags(mut r, flex)?
+    MetadataResponse { throttle_time_ms, brokers, cluster_id, controller_id, topics, cluster_authorized_operations, error_code }
+}
+
+pub fn MetadataResponse.encode(resp: MetadataResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_METADATA, version)
+    if version >= 3 { w.write_i32(resp.throttle_time_ms) }
+    codec_write_array_len(mut w, resp.brokers.len(), flex)
+    for b in resp.brokers {
+        w.write_i32(b.node_id)
+        codec_write_str(mut w, b.host, flex)
+        w.write_i32(b.port)
+        if version >= 1 { codec_write_nullable_str(mut w, b.rack, flex) }
+        codec_write_tags(mut w, flex)
+    }
+    if version >= 2 { codec_write_nullable_str(mut w, resp.cluster_id, flex) }
+    if version >= 1 { w.write_i32(resp.controller_id) }
+    codec_write_array_len(mut w, resp.topics.len(), flex)
+    for t in resp.topics {
+        w.write_i16(t.error_code)
+        codec_write_opt_str(mut w, t.name, version >= 12, flex)
+        if version >= 10 { w.write_uuid(t.topic_id) }
+        if version >= 1 { w.write_bool(t.is_internal) }
+        codec_write_array_len(mut w, t.partitions.len(), flex)
+        for p in t.partitions {
+            w.write_i16(p.error_code)
+            w.write_i32(p.partition_index)
+            w.write_i32(p.leader_id)
+            if version >= 7 { w.write_i32(p.leader_epoch) }
+            codec_write_i32_vec(mut w, p.replica_nodes, flex)
+            codec_write_i32_vec(mut w, p.isr_nodes, flex)
+            if version >= 5 { codec_write_i32_vec(mut w, p.offline_replicas, flex) }
+            codec_write_tags(mut w, flex)
+        }
+        if version >= 8 { w.write_i32(t.topic_authorized_operations) }
+        codec_write_tags(mut w, flex)
+    }
+    if version >= 8 && version <= 10 { w.write_i32(resp.cluster_authorized_operations) }
+    if version >= 13 { w.write_i16(resp.error_code) }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct ProducePartitionData {
+    pub index: i32
+    pub records: Option<Vec<u8>>
+}
+
+@derive(Eq, Show)
+pub struct ProduceTopicData {
+    pub name: str
+    pub partitions: Vec<ProducePartitionData>
+}
+
+@derive(Eq, Show)
+pub struct ProduceRequest {
+    pub transactional_id: Option<str>
+    pub acks: i16
+    pub timeout_ms: i32
+    pub topics: Vec<ProduceTopicData>
+}
+
+pub fn ProduceRequest.decode(mut r: WireReader, version: i16) -> ProduceRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_PRODUCE, version)
+    let transactional_id: Option<str> = if version >= 3 { codec_read_nullable_str(mut r, flex)? } else { .None }
+    let acks: i16 = r.read_i16()?
+    let timeout_ms: i32 = r.read_i32()?
+    let tn: u32 = codec_read_array_len(mut r, flex)?
+    let topics: Vec<ProduceTopicData> = Vec.with_capacity(codec_vec_cap(tn))
+    let ti: u32 = 0
+    while ti < tn {
+        let name: str = codec_read_str(mut r, flex)?
+        let pn: u32 = codec_read_array_len(mut r, flex)?
+        let partitions: Vec<ProducePartitionData> = Vec.with_capacity(codec_vec_cap(pn))
+        let pi: u32 = 0
+        while pi < pn {
+            let index: i32 = r.read_i32()?
+            let records: Option<Vec<u8>> = codec_read_nullable_bytes(mut r, flex)?
+            codec_skip_tags(mut r, flex)?
+            partitions.push(ProducePartitionData { index, records })
+            pi += 1
+        }
+        codec_skip_tags(mut r, flex)?
+        topics.push(ProduceTopicData { name, partitions })
+        ti += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    ProduceRequest { transactional_id, acks, timeout_ms, topics }
+}
+
+pub fn ProduceRequest.encode(req: ProduceRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_PRODUCE, version)
+    if version >= 3 { codec_write_nullable_str(mut w, req.transactional_id, flex) }
+    w.write_i16(req.acks)
+    w.write_i32(req.timeout_ms)
+    codec_write_array_len(mut w, req.topics.len(), flex)
+    for t in req.topics {
+        codec_write_str(mut w, t.name, flex)
+        codec_write_array_len(mut w, t.partitions.len(), flex)
+        for p in t.partitions {
+            w.write_i32(p.index)
+            codec_write_nullable_bytes(mut w, p.records, flex)
+            codec_write_tags(mut w, flex)
+        }
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct ProduceRecordError {
+    pub batch_index: i32
+    pub message: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct ProducePartitionResponse {
+    pub index: i32
+    pub error_code: i16
+    pub base_offset: i64
+    pub log_append_time_ms: i64 = -1
+    pub log_start_offset: i64 = -1
+    pub record_errors: Vec<ProduceRecordError> = []
+    pub error_message: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct ProduceTopicResponse {
+    pub name: str
+    pub partitions: Vec<ProducePartitionResponse>
+}
+
+@derive(Eq, Show)
+pub struct ProduceResponse {
+    pub responses: Vec<ProduceTopicResponse>
+    pub throttle_time_ms: i32 = 0
+}
+
+pub fn ProduceResponse.decode(mut r: WireReader, version: i16) -> ProduceResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_PRODUCE, version)
+    let tn: u32 = codec_read_array_len(mut r, flex)?
+    let responses: Vec<ProduceTopicResponse> = Vec.with_capacity(codec_vec_cap(tn))
+    let ti: u32 = 0
+    while ti < tn {
+        let name: str = codec_read_str(mut r, flex)?
+        let pn: u32 = codec_read_array_len(mut r, flex)?
+        let partitions: Vec<ProducePartitionResponse> = Vec.with_capacity(codec_vec_cap(pn))
+        let pi: u32 = 0
+        while pi < pn {
+            let index: i32 = r.read_i32()?
+            let error_code: i16 = r.read_i16()?
+            let base_offset: i64 = r.read_i64()?
+            let log_append_time_ms: i64 = if version >= 2 { r.read_i64()? } else { -1 }
+            let log_start_offset: i64 = if version >= 5 { r.read_i64()? } else { -1 }
+            let record_errors: Vec<ProduceRecordError> = []
+            if version >= 8 {
+                let en: u32 = codec_read_array_len(mut r, flex)?
+                let ei: u32 = 0
+                while ei < en {
+                    let batch_index: i32 = r.read_i32()?
+                    let message: Option<str> = codec_read_nullable_str(mut r, flex)?
+                    codec_skip_tags(mut r, flex)?
+                    record_errors.push(ProduceRecordError { batch_index, message })
+                    ei += 1
+                }
+            }
+            let error_message: Option<str> = if version >= 8 { codec_read_nullable_str(mut r, flex)? } else { .None }
+            codec_skip_tags(mut r, flex)?
+            partitions.push(ProducePartitionResponse { index, error_code, base_offset, log_append_time_ms, log_start_offset, record_errors, error_message })
+            pi += 1
+        }
+        codec_skip_tags(mut r, flex)?
+        responses.push(ProduceTopicResponse { name, partitions })
+        ti += 1
+    }
+    let throttle_time_ms: i32 = if version >= 1 { r.read_i32()? } else { 0 }
+    codec_skip_tags(mut r, flex)?
+    ProduceResponse { responses, throttle_time_ms }
+}
+
+pub fn ProduceResponse.encode(resp: ProduceResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_PRODUCE, version)
+    codec_write_array_len(mut w, resp.responses.len(), flex)
+    for t in resp.responses {
+        codec_write_str(mut w, t.name, flex)
+        codec_write_array_len(mut w, t.partitions.len(), flex)
+        for p in t.partitions {
+            w.write_i32(p.index)
+            w.write_i16(p.error_code)
+            w.write_i64(p.base_offset)
+            if version >= 2 { w.write_i64(p.log_append_time_ms) }
+            if version >= 5 { w.write_i64(p.log_start_offset) }
+            if version >= 8 {
+                codec_write_array_len(mut w, p.record_errors.len(), flex)
+                for e in p.record_errors {
+                    w.write_i32(e.batch_index)
+                    codec_write_nullable_str(mut w, e.message, flex)
+                    codec_write_tags(mut w, flex)
+                }
+                codec_write_nullable_str(mut w, p.error_message, flex)
+            }
+            codec_write_tags(mut w, flex)
+        }
+        codec_write_tags(mut w, flex)
+    }
+    if version >= 1 { w.write_i32(resp.throttle_time_ms) }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Copy, Eq, Show)
+pub struct FetchPartition {
+    pub partition: i32
+    pub current_leader_epoch: i32 = -1
+    pub fetch_offset: i64
+    pub last_fetched_epoch: i32 = -1
+    pub log_start_offset: i64 = -1
+    pub partition_max_bytes: i32
+}
+
+@derive(Eq, Show)
+pub struct FetchTopic {
+    pub topic: str
+    pub topic_id: Uuid
+    pub partitions: Vec<FetchPartition>
+}
+
+@derive(Eq, Show)
+pub struct FetchForgottenTopic {
+    pub topic: str
+    pub topic_id: Uuid
+    pub partitions: Vec<i32>
+}
+
+@derive(Eq, Show)
+pub struct FetchRequest {
+    pub cluster_id: Option<str> = .None
+    pub replica_id: i32 = -1
+    pub max_wait_ms: i32
+    pub min_bytes: i32
+    pub max_bytes: i32
+    pub isolation_level: i8
+    pub session_id: i32 = 0
+    pub session_epoch: i32 = -1
+    pub topics: Vec<FetchTopic>
+    pub forgotten_topics_data: Vec<FetchForgottenTopic> = []
+    pub rack_id: str = ""
+}
+
+priv fn read_fetch_request_tags(mut r: WireReader) -> Option<str> fails { ProtoError } {
+    let count: u32 = r.read_uvarint32()?
+    let cluster_id: Option<str> = .None
+    let prev: u32 = 0
+    let first: bool = true
+    let i: u32 = 0
+    while i < count {
+        let tag_at: u64 = r.pos()
+        let tag: u32 = r.read_uvarint32()?
+        if !first && tag <= prev {
+            fail ProtoError { kind: .InvalidTaggedFields, offset: tag_at }
+        }
+        let size: u32 = r.read_uvarint32()?
+        if tag == 0 {
+            if size == 0 {
+                fail ProtoError { kind: .InvalidTaggedFields, offset: tag_at }
+            }
+            let raw: Vec<u8> = r.read_raw_vec(size.to_u64())?
+            let sr = WireReader.new(raw)
+            cluster_id = sr.read_compact_nullable_string()?
+            if !sr.is_empty() {
+                fail ProtoError { kind: .InvalidTaggedFields, offset: tag_at }
+            }
+        } else {
+            r.skip(size.to_u64())?
+        }
+        prev = tag
+        first = false
+        i += 1
+    }
+    cluster_id
+}
+
+priv fn write_fetch_request_tags(cluster_id: Option<str>, mut w: WireWriter) {
+    if cluster_id is .Some(cid) {
+        let prefix: u64 = cid.len() + 1
+        let size: u64 = uvarint_len(prefix) + cid.len()
+        w.write_uvarint32(1)
+        w.write_uvarint32(0)
+        w.write_uvarint32(size.to_u32())
+        w.write_compact_string(cid)
+    } else {
+        write_empty_tagged_fields(mut w)
+    }
+}
+
+pub fn FetchRequest.decode(mut r: WireReader, version: i16) -> FetchRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_FETCH, version)
+    let cluster_id: Option<str> = .None
+    let replica_id: i32 = if version <= 14 { r.read_i32()? } else { -1 }
+    let max_wait_ms: i32 = r.read_i32()?
+    let min_bytes: i32 = r.read_i32()?
+    let max_bytes: i32 = r.read_i32()?
+    let isolation_level: i8 = r.read_i8()?
+    let session_id: i32 = if version >= 7 { r.read_i32()? } else { 0 }
+    let session_epoch: i32 = if version >= 7 { r.read_i32()? } else { -1 }
+    let tn: u32 = codec_read_array_len(mut r, flex)?
+    let topics: Vec<FetchTopic> = Vec.with_capacity(codec_vec_cap(tn))
+    let ti: u32 = 0
+    while ti < tn {
+        let topic: str = if version <= 12 { codec_read_str(mut r, flex)? } else { "" }
+        let topic_id: Uuid = if version >= 13 { r.read_uuid()? } else { Uuid.zero() }
+        let pn: u32 = codec_read_array_len(mut r, flex)?
+        let partitions: Vec<FetchPartition> = Vec.with_capacity(codec_vec_cap(pn))
+        let pi: u32 = 0
+        while pi < pn {
+            let partition: i32 = r.read_i32()?
+            let current_leader_epoch: i32 = if version >= 9 { r.read_i32()? } else { -1 }
+            let fetch_offset: i64 = r.read_i64()?
+            let last_fetched_epoch: i32 = if version >= 12 { r.read_i32()? } else { -1 }
+            let log_start_offset: i64 = if version >= 5 { r.read_i64()? } else { -1 }
+            let partition_max_bytes: i32 = r.read_i32()?
+            codec_skip_tags(mut r, flex)?
+            partitions.push(FetchPartition { partition, current_leader_epoch, fetch_offset, last_fetched_epoch, log_start_offset, partition_max_bytes })
+            pi += 1
+        }
+        codec_skip_tags(mut r, flex)?
+        topics.push(FetchTopic { topic, topic_id, partitions })
+        ti += 1
+    }
+    let forgotten_topics_data: Vec<FetchForgottenTopic> = []
+    if version >= 7 {
+        let fn_: u32 = codec_read_array_len(mut r, flex)?
+        let fi: u32 = 0
+        while fi < fn_ {
+            let topic: str = if version <= 12 { codec_read_str(mut r, flex)? } else { "" }
+            let topic_id: Uuid = if version >= 13 { r.read_uuid()? } else { Uuid.zero() }
+            let parts: Vec<i32> = codec_read_i32_vec(mut r, flex)?
+            codec_skip_tags(mut r, flex)?
+            forgotten_topics_data.push(FetchForgottenTopic { topic, topic_id, partitions: parts })
+            fi += 1
+        }
+    }
+    let rack_id: str = if version >= 11 { codec_read_str(mut r, flex)? } else { "" }
+    if version >= 12 {
+        cluster_id = read_fetch_request_tags(mut r)?
+    }
+    FetchRequest { cluster_id, replica_id, max_wait_ms, min_bytes, max_bytes, isolation_level, session_id, session_epoch, topics, forgotten_topics_data, rack_id }
+}
+
+pub fn FetchRequest.encode(req: FetchRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_FETCH, version)
+    if version <= 14 { w.write_i32(req.replica_id) }
+    w.write_i32(req.max_wait_ms)
+    w.write_i32(req.min_bytes)
+    w.write_i32(req.max_bytes)
+    w.write_i8(req.isolation_level)
+    if version >= 7 {
+        w.write_i32(req.session_id)
+        w.write_i32(req.session_epoch)
+    }
+    codec_write_array_len(mut w, req.topics.len(), flex)
+    for t in req.topics {
+        if version <= 12 { codec_write_str(mut w, t.topic, flex) }
+        if version >= 13 { w.write_uuid(t.topic_id) }
+        codec_write_array_len(mut w, t.partitions.len(), flex)
+        for p in t.partitions {
+            w.write_i32(p.partition)
+            if version >= 9 { w.write_i32(p.current_leader_epoch) }
+            w.write_i64(p.fetch_offset)
+            if version >= 12 { w.write_i32(p.last_fetched_epoch) }
+            if version >= 5 { w.write_i64(p.log_start_offset) }
+            w.write_i32(p.partition_max_bytes)
+            codec_write_tags(mut w, flex)
+        }
+        codec_write_tags(mut w, flex)
+    }
+    if version >= 7 {
+        codec_write_array_len(mut w, req.forgotten_topics_data.len(), flex)
+        for f in req.forgotten_topics_data {
+            if version <= 12 { codec_write_str(mut w, f.topic, flex) }
+            if version >= 13 { w.write_uuid(f.topic_id) }
+            codec_write_i32_vec(mut w, f.partitions, flex)
+            codec_write_tags(mut w, flex)
+        }
+    }
+    if version >= 11 { codec_write_str(mut w, req.rack_id, flex) }
+    if version >= 12 {
+        write_fetch_request_tags(req.cluster_id, mut w)
+    } else {
+        codec_write_tags(mut w, flex)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct FetchAbortedTransaction {
+    pub producer_id: i64
+    pub first_offset: i64
+}
+
+@derive(Eq, Show)
+pub struct FetchPartitionResponse {
+    pub partition_index: i32
+    pub error_code: i16
+    pub high_watermark: i64
+    pub last_stable_offset: i64 = -1
+    pub log_start_offset: i64 = -1
+    pub aborted_transactions: Option<Vec<FetchAbortedTransaction>> = .None
+    pub preferred_read_replica: i32 = -1
+    pub records: Option<Vec<u8>> = .None
+}
+
+@derive(Eq, Show)
+pub struct FetchTopicResponse {
+    pub topic: str
+    pub topic_id: Uuid
+    pub partitions: Vec<FetchPartitionResponse>
+}
+
+@derive(Eq, Show)
+pub struct FetchResponse {
+    pub throttle_time_ms: i32 = 0
+    pub error_code: i16 = 0
+    pub session_id: i32 = 0
+    pub responses: Vec<FetchTopicResponse>
+}
+
+pub fn FetchResponse.decode(mut r: WireReader, version: i16) -> FetchResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_FETCH, version)
+    let throttle_time_ms: i32 = if version >= 1 { r.read_i32()? } else { 0 }
+    let error_code: i16 = if version >= 7 { r.read_i16()? } else { 0 }
+    let session_id: i32 = if version >= 7 { r.read_i32()? } else { 0 }
+    let tn: u32 = codec_read_array_len(mut r, flex)?
+    let responses: Vec<FetchTopicResponse> = Vec.with_capacity(codec_vec_cap(tn))
+    let ti: u32 = 0
+    while ti < tn {
+        let topic: str = if version <= 12 { codec_read_str(mut r, flex)? } else { "" }
+        let topic_id: Uuid = if version >= 13 { r.read_uuid()? } else { Uuid.zero() }
+        let pn: u32 = codec_read_array_len(mut r, flex)?
+        let partitions: Vec<FetchPartitionResponse> = Vec.with_capacity(codec_vec_cap(pn))
+        let pi: u32 = 0
+        while pi < pn {
+            let partition_index: i32 = r.read_i32()?
+            let error_code_p: i16 = r.read_i16()?
+            let high_watermark: i64 = r.read_i64()?
+            let last_stable_offset: i64 = if version >= 4 { r.read_i64()? } else { -1 }
+            let log_start_offset: i64 = if version >= 5 { r.read_i64()? } else { -1 }
+            let aborted_transactions: Option<Vec<FetchAbortedTransaction>> = .None
+            if version >= 4 {
+                let maybe_n: Option<u32> = codec_read_nullable_array_len(mut r, flex)?
+                if maybe_n is .Some(an) {
+                    let ats: Vec<FetchAbortedTransaction> = Vec.with_capacity(codec_vec_cap(an))
+                    let ai: u32 = 0
+                    while ai < an {
+                        let producer_id: i64 = r.read_i64()?
+                        let first_offset: i64 = r.read_i64()?
+                        codec_skip_tags(mut r, flex)?
+                        ats.push(FetchAbortedTransaction { producer_id, first_offset })
+                        ai += 1
+                    }
+                    aborted_transactions = .Some(ats)
+                }
+            }
+            let preferred_read_replica: i32 = if version >= 11 { r.read_i32()? } else { -1 }
+            let records: Option<Vec<u8>> = codec_read_nullable_bytes(mut r, flex)?
+            codec_skip_tags(mut r, flex)?
+            partitions.push(FetchPartitionResponse { partition_index, error_code: error_code_p, high_watermark, last_stable_offset, log_start_offset, aborted_transactions, preferred_read_replica, records })
+            pi += 1
+        }
+        codec_skip_tags(mut r, flex)?
+        responses.push(FetchTopicResponse { topic, topic_id, partitions })
+        ti += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    FetchResponse { throttle_time_ms, error_code, session_id, responses }
+}
+
+pub fn FetchResponse.encode(resp: FetchResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_FETCH, version)
+    if version >= 1 { w.write_i32(resp.throttle_time_ms) }
+    if version >= 7 {
+        w.write_i16(resp.error_code)
+        w.write_i32(resp.session_id)
+    }
+    codec_write_array_len(mut w, resp.responses.len(), flex)
+    for t in resp.responses {
+        if version <= 12 { codec_write_str(mut w, t.topic, flex) }
+        if version >= 13 { w.write_uuid(t.topic_id) }
+        codec_write_array_len(mut w, t.partitions.len(), flex)
+        for p in t.partitions {
+            w.write_i32(p.partition_index)
+            w.write_i16(p.error_code)
+            w.write_i64(p.high_watermark)
+            if version >= 4 { w.write_i64(p.last_stable_offset) }
+            if version >= 5 { w.write_i64(p.log_start_offset) }
+            if version >= 4 {
+                if p.aborted_transactions is .Some(ats) {
+                    codec_write_array_len(mut w, ats.len(), flex)
+                    for a in ats {
+                        w.write_i64(a.producer_id)
+                        w.write_i64(a.first_offset)
+                        codec_write_tags(mut w, flex)
+                    }
+                } else {
+                    codec_write_null_array(mut w, flex)
+                }
+            }
+            if version >= 11 { w.write_i32(p.preferred_read_replica) }
+            codec_write_nullable_bytes(mut w, p.records, flex)
+            codec_write_tags(mut w, flex)
+        }
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Copy, Eq, Show)
+pub struct ListOffsetsPartition {
+    pub partition_index: i32
+    pub current_leader_epoch: i32 = -1
+    pub timestamp: i64
+    pub max_num_offsets: i32 = 1
+}
+
+@derive(Eq, Show)
+pub struct ListOffsetsTopic {
+    pub name: str
+    pub partitions: Vec<ListOffsetsPartition>
+}
+
+@derive(Eq, Show)
+pub struct ListOffsetsRequest {
+    pub replica_id: i32 = -1
+    pub isolation_level: i8 = 0
+    pub topics: Vec<ListOffsetsTopic>
+    pub timeout_ms: i32 = 0
+}
+
+pub fn ListOffsetsRequest.decode(mut r: WireReader, version: i16) -> ListOffsetsRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_LIST_OFFSETS, version)
+    let replica_id: i32 = r.read_i32()?
+    let isolation_level: i8 = if version >= 2 { r.read_i8()? } else { 0 }
+    let tn: u32 = codec_read_array_len(mut r, flex)?
+    let topics: Vec<ListOffsetsTopic> = Vec.with_capacity(codec_vec_cap(tn))
+    let ti: u32 = 0
+    while ti < tn {
+        let name: str = codec_read_str(mut r, flex)?
+        let pn: u32 = codec_read_array_len(mut r, flex)?
+        let partitions: Vec<ListOffsetsPartition> = Vec.with_capacity(codec_vec_cap(pn))
+        let pi: u32 = 0
+        while pi < pn {
+            let partition_index: i32 = r.read_i32()?
+            let current_leader_epoch: i32 = if version >= 4 { r.read_i32()? } else { -1 }
+            let timestamp: i64 = r.read_i64()?
+            let max_num_offsets: i32 = if version == 0 { r.read_i32()? } else { 1 }
+            codec_skip_tags(mut r, flex)?
+            partitions.push(ListOffsetsPartition { partition_index, current_leader_epoch, timestamp, max_num_offsets })
+            pi += 1
+        }
+        codec_skip_tags(mut r, flex)?
+        topics.push(ListOffsetsTopic { name, partitions })
+        ti += 1
+    }
+    let timeout_ms: i32 = if version >= 10 { r.read_i32()? } else { 0 }
+    codec_skip_tags(mut r, flex)?
+    ListOffsetsRequest { replica_id, isolation_level, topics, timeout_ms }
+}
+
+pub fn ListOffsetsRequest.encode(req: ListOffsetsRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_LIST_OFFSETS, version)
+    w.write_i32(req.replica_id)
+    if version >= 2 { w.write_i8(req.isolation_level) }
+    codec_write_array_len(mut w, req.topics.len(), flex)
+    for t in req.topics {
+        codec_write_str(mut w, t.name, flex)
+        codec_write_array_len(mut w, t.partitions.len(), flex)
+        for p in t.partitions {
+            w.write_i32(p.partition_index)
+            if version >= 4 { w.write_i32(p.current_leader_epoch) }
+            w.write_i64(p.timestamp)
+            if version == 0 { w.write_i32(p.max_num_offsets) }
+            codec_write_tags(mut w, flex)
+        }
+        codec_write_tags(mut w, flex)
+    }
+    if version >= 10 { w.write_i32(req.timeout_ms) }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Copy, Eq, Show)
+pub struct ListOffsetsPartitionResponse {
+    pub partition_index: i32
+    pub error_code: i16
+    pub timestamp: i64 = -1
+    pub offset: i64 = -1
+    pub leader_epoch: i32 = -1
+}
+
+@derive(Eq, Show)
+pub struct ListOffsetsTopicResponse {
+    pub name: str
+    pub partitions: Vec<ListOffsetsPartitionResponse>
+}
+
+@derive(Eq, Show)
+pub struct ListOffsetsResponse {
+    pub throttle_time_ms: i32 = 0
+    pub topics: Vec<ListOffsetsTopicResponse>
+}
+
+pub fn ListOffsetsResponse.decode(mut r: WireReader, version: i16) -> ListOffsetsResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_LIST_OFFSETS, version)
+    let throttle_time_ms: i32 = if version >= 2 { r.read_i32()? } else { 0 }
+    let tn: u32 = codec_read_array_len(mut r, flex)?
+    let topics: Vec<ListOffsetsTopicResponse> = Vec.with_capacity(codec_vec_cap(tn))
+    let ti: u32 = 0
+    while ti < tn {
+        let name: str = codec_read_str(mut r, flex)?
+        let pn: u32 = codec_read_array_len(mut r, flex)?
+        let partitions: Vec<ListOffsetsPartitionResponse> = Vec.with_capacity(codec_vec_cap(pn))
+        let pi: u32 = 0
+        while pi < pn {
+            let partition_index: i32 = r.read_i32()?
+            let error_code: i16 = r.read_i16()?
+            let timestamp: i64 = if version >= 1 { r.read_i64()? } else { -1 }
+            let offset: i64 = if version >= 1 { r.read_i64()? } else { -1 }
+            let leader_epoch: i32 = if version >= 4 { r.read_i32()? } else { -1 }
+            codec_skip_tags(mut r, flex)?
+            partitions.push(ListOffsetsPartitionResponse { partition_index, error_code, timestamp, offset, leader_epoch })
+            pi += 1
+        }
+        codec_skip_tags(mut r, flex)?
+        topics.push(ListOffsetsTopicResponse { name, partitions })
+        ti += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    ListOffsetsResponse { throttle_time_ms, topics }
+}
+
+pub fn ListOffsetsResponse.encode(resp: ListOffsetsResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_LIST_OFFSETS, version)
+    if version >= 2 { w.write_i32(resp.throttle_time_ms) }
+    codec_write_array_len(mut w, resp.topics.len(), flex)
+    for t in resp.topics {
+        codec_write_str(mut w, t.name, flex)
+        codec_write_array_len(mut w, t.partitions.len(), flex)
+        for p in t.partitions {
+            w.write_i32(p.partition_index)
+            w.write_i16(p.error_code)
+            if version >= 1 {
+                w.write_i64(p.timestamp)
+                w.write_i64(p.offset)
+            }
+            if version >= 4 { w.write_i32(p.leader_epoch) }
+            codec_write_tags(mut w, flex)
+        }
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}

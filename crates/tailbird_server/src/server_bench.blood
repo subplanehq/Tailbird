@@ -1,0 +1,117 @@
+namespace tailbird_server
+
+priv fn bench_kafka_batch() -> Vec<u8> {
+    let recs: Vec<tailbird_proto.Record> = []
+    let i: u32 = 0
+    while i < 4 {
+        recs.push(tailbird_proto.Record.new(
+            .Some(std.bytes.of_str("key-${i}")),
+            .Some(std.bytes.of_str("value-${i}")),
+            0,
+            i.to_i32(),
+        ))
+        i += 1
+    }
+    tailbird_proto.build_record_batch(0, 1000, 1000, -1, -1, -1, recs)
+}
+
+pub fn bench_kafka_produce_frame(mut b: std.perf.Bencher) -> u64 {
+    let state = ServerState.new(tailbird_types.ClusterConfig {})
+    let _ = state.broker.create_topic(tailbird_types.TopicConfig {
+        name: "bench-produce"
+        partitions: 1
+    })
+    let _ = register_topic_id(mut state, "bench-produce")
+    refresh_admin_topic(mut state, "bench-produce")
+    let batch = bench_kafka_batch()
+    let payload = tailbird_proto.encode_request_payload(tailbird_proto.KafkaRequest {
+        header: tailbird_proto.RequestHeader {
+            api_key: tailbird_proto.API_PRODUCE
+            api_version: 3
+            correlation_id: 1
+            client_id: .Some("bench")
+        }
+        body: .Produce(tailbird_proto.ProduceRequest {
+            transactional_id: .None
+            acks: 1
+            timeout_ms: 5000
+            topics: [tailbird_proto.ProduceTopicData {
+                name: "bench-produce"
+                partitions: [tailbird_proto.ProducePartitionData {
+                    index: 0
+                    records: .Some(batch)
+                }]
+            }]
+        })
+    })
+    let tx = std.bytes.Bytes.with_capacity(65536)
+    let acc: u64 = 0
+    while b.step() {
+        let prepared = prepare_kafka_frame(payload)
+        let resp = execute_prepared_kafka_frame(mut state, move prepared)
+        encode_prepared_kafka_response_into(resp, mut tx)
+        acc = acc.wrapping_add(tx.len())
+        tx.clear()
+        acc = acc.wrapping_add(state.wal_ring.write_lsn)
+    }
+    acc
+}
+
+pub fn bench_kafka_fetch_frame(mut b: std.perf.Bencher) -> u64 {
+    let state = ServerState.new(tailbird_types.ClusterConfig {})
+    let _ = state.broker.create_topic(tailbird_types.TopicConfig {
+        name: "bench-fetch"
+        partitions: 1
+    })
+    let batch = bench_kafka_batch()
+    let i: i64 = 0
+    while i < 32 {
+        let _ = state.broker.produce(
+            "bench-fetch",
+            0,
+            batch,
+            4,
+            -1,
+            -1,
+            -1,
+            1000 + i,
+            1000 + i,
+            false,
+        )
+        i += 1
+    }
+    let payload = tailbird_proto.encode_request_payload(tailbird_proto.KafkaRequest {
+        header: tailbird_proto.RequestHeader {
+            api_key: tailbird_proto.API_FETCH
+            api_version: 4
+            correlation_id: 2
+            client_id: .Some("bench")
+        }
+        body: .Fetch(tailbird_proto.FetchRequest {
+            max_wait_ms: 0
+            min_bytes: 0
+            max_bytes: 1048576
+            isolation_level: 0
+            topics: [tailbird_proto.FetchTopic {
+                topic: "bench-fetch"
+                topic_id: tailbird_proto.Uuid.zero()
+                partitions: [tailbird_proto.FetchPartition {
+                    partition: 0
+                    fetch_offset: 0
+                    partition_max_bytes: 1048576
+                }]
+            }]
+        })
+    })
+    let tx = std.bytes.Bytes.with_capacity(65536)
+    let acc: u64 = 0
+    while b.step() {
+        let prepared = prepare_kafka_frame(payload)
+        let resp = execute_prepared_kafka_frame(mut state, move prepared)
+        encode_prepared_kafka_response_into(resp, mut tx)
+        acc = acc.wrapping_add(tx.len())
+        tx.clear()
+        acc = acc.wrapping_add(1)
+    }
+    acc
+}

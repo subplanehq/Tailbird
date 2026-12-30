@@ -1,0 +1,1899 @@
+namespace tailbird_wal
+
+priv fn make_payload(len: u64, seed: u8) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(len)
+    let i: u64 = 0
+    while i < len {
+        v.push(((seed.to_u64() + i) % 256).to_u8())
+        i += 1
+    }
+    v
+}
+
+priv fn parse_batch_frames(batch: WalBatch, ext: u64) -> Vec<WalFrame> {
+    let out: Vec<WalFrame> = []
+    let data = batch.data.view_of()
+    let pos: u64 = 0
+    while pos < data.len() {
+        let abs = batch.base_lsn + pos
+        let left = ext - abs % ext
+        if left < HDR_LEN {
+            pos += std.num.min(left, data.len() - pos)
+            continue
+        }
+        if pos + HDR_LEN > data.len() { break }
+        let len = std.bytes.load_u32_le(data, pos).to_u64()
+        let end = pos + HDR_LEN + len
+        if end > data.len() { break }
+        if std.bytes.load_u32_le(data, pos + 12) != PAD_GROUP {
+            if decode_frame(data[pos..end]) is .Some(f) {
+                out.push(f)
+            }
+        }
+        pos = end
+    }
+    out
+}
+
+priv fn expect_clean(end: RecoveryEnd) -> u64 {
+    if end is .Clean(x) { return x }
+    assert false
+    0
+}
+
+priv fn expect_corrupt(end: RecoveryEnd) -> (u64, u64) {
+    if end is .Corrupt { at: x, proof: p } { return (x, p) }
+    assert false
+    (0, 0)
+}
+
+test "frame header and payload crc roundtrip" {
+    let payload: Vec<u8> = b"hello wal"
+    let f = WalFrame { group: 7, term: 3, index: 42, lsn: 12345, flushed: 9999, payload }
+    let enc = encode_frame(f)
+    assert enc.len() == HDR_LEN + 9
+    assert std.bytes.load_u32_le(enc, 0) == 9
+    assert std.bytes.load_u32_le(enc, 12) == 7
+    assert std.bytes.load_u64_le(enc, 16) == 3
+    assert std.bytes.load_u64_le(enc, 24) == 42
+    assert std.bytes.load_u64_le(enc, 32) == 12345
+    assert std.bytes.load_u64_le(enc, 40) == 9999
+    let h = enc[0..HDR_LEN]
+    assert std.bytes.load_u32_le(h, 4) == header_crc(h)
+    assert std.bytes.load_u32_le(h, 8) == std.hash.crc32c(b"hello wal")
+    let .Some(got) = decode_frame(enc) else { assert false; return }
+    assert got == f
+    assert decode_frame(enc[0..20]) is .None
+    assert decode_frame(enc[0..HDR_LEN + 4]) is .None
+    let copy = enc.clone()
+    let bad = std.bytes.Bytes.from_vec(move copy)
+    bad.set(4, bad.byte(4) ^ 1)
+    assert decode_frame(bad) is .None
+    bad.set(4, bad.byte(4) ^ 1)
+    bad.set(HDR_LEN, bad.byte(HDR_LEN) ^ 1)
+    assert decode_frame(bad) is .None
+}
+
+test "pending stamps flush header and pads extents" {
+    let ext: u64 = 128
+    let p = WalPending.new(0, ext, 4096)
+    let l1 = p.append(1, 5, 10, b"aaaa")
+    assert l1 == HDR_LEN
+    let l2 = p.append(2, 5, 11, b"bbbbbb")
+    assert l2 == 128
+    let b1 = p.take_batch(0)
+    assert b1.base_lsn == 0
+    assert b1.frame_count == 2
+    let .Some(hdr) = decode_frame(b1.data.view_range(0, HDR_LEN)) else { assert false; return }
+    assert hdr.group == PAD_GROUP && hdr.flushed == 0 && hdr.lsn == 0
+    let frames1 = parse_batch_frames(b1, ext)
+    assert frames1.len() == 2
+    assert frames1[0].lsn == l1 && frames1[0].group == 1 && frames1[0].index == 10
+    assert frames1[1].lsn == l2 && frames1[1].group == 2 && frames1[1].index == 11
+    assert p.base == 182
+    assert p.flushed == 0
+
+    let l3 = p.append(3, 5, 12, b"cc")
+    assert l3 == 256
+    let b2 = p.take_batch(182)
+    assert b2.base_lsn == 182
+    let .Some(hdr2) = decode_frame(b2.data.view_range(0, HDR_LEN)) else { assert false; return }
+    assert hdr2.flushed == 182 && hdr2.lsn == 182
+    let frames2 = parse_batch_frames(b2, ext)
+    assert frames2.len() == 1
+    assert frames2[0].lsn == l3
+    assert frames2[0].flushed == 0
+    assert p.flushed == 182
+
+    let pz = WalPending.new(100, ext, 1024)
+    let lz = pz.append(4, 5, 13, b"z")
+    assert lz == 176
+    let bz = pz.take_batch(0)
+    let dataz = bz.data.view_of()
+    assert dataz.len() >= 28
+    let zero_ok = true
+    for i in 0..28 {
+        if dataz[i] != 0 { zero_ok = false }
+    }
+    assert zero_ok
+    let .Some(hz) = decode_frame(dataz[28..28 + HDR_LEN]) else { assert false; return }
+    assert hz.lsn == 128 && hz.group == PAD_GROUP
+}
+
+test "pending aligns to 4k" {
+    let p = WalPending.new(0, 8192, 16384)
+    let l = p.append(1, 1, 1, b"abc")
+    assert l == HDR_LEN
+    p.align_4k()
+    let b = p.take_batch(0)
+    assert b.data.len() == 4096
+    assert b.frame_count == 1
+    let frames = parse_batch_frames(b, 8192)
+    assert frames.len() == 1
+    assert frames[0].payload.len() == 3
+}
+
+test "ring roundtrip across groups and laps" {
+    let ext: u64 = 256
+    let cfg = WalConfig { extent_size: ext, num_extents: 8, dir: "" }
+    let ring = WalRing.new(cfg)
+    let pending = WalPending.new(0, ext, 4096)
+    let expected: Vec<WalFrame> = []
+    let index: u64 = 0
+    while ring.write_lsn < ring.size * 2 + ext {
+        for _ in 0..3 {
+            index += 1
+            let g = (index % 4).to_u32()
+            let plen = 12 + (index * 7) % 90
+            let payload = make_payload(plen, (index % 251).to_u8())
+            let _ = pending.append(g, 9, index, payload)
+        }
+        let batch = pending.take_batch(ring.flushed_lsn)
+        assert batch.base_lsn == ring.write_lsn
+        let end = ring.write_batch(batch)
+        assert end == pending.base
+        assert ring.flushed_lsn == end
+        let frames = parse_batch_frames(batch, ext)
+        for f in move frames {
+            expected.push(f)
+        }
+    }
+    let total_written = ring.write_lsn
+    assert total_written >= ring.size * 2 + ext
+    let start = ((total_written - ring.size) / ext + 1) * ext
+    assert start > total_written - ring.size
+    assert start <= total_written
+    let res = recover(ring, start, ring.flushed_lsn)
+    assert expect_clean(res.end) == total_written
+    assert res.valid_end_lsn == total_written
+    assert res.frame_count == res.frames.len()
+    let want: Vec<WalFrame> = []
+    for f in move expected {
+        if f.lsn >= start && f.lsn < total_written {
+            want.push(f)
+        }
+    }
+    assert want.len() > 0
+    assert res.frames == want
+    ring.checkpoint_lsn = start
+    let entries = ring.read_group_entries(1, 0)
+    let want_group1: Vec<WalFrame> = []
+    for f in move want {
+        if f.group == 1 {
+            want_group1.push(f)
+        }
+    }
+    assert want_group1.len() > 0
+    assert entries == want_group1
+}
+
+test "torn unflushed tail recovers cleanly" {
+    let ext: u64 = 256
+    let cfg = WalConfig { extent_size: ext, num_extents: 8, dir: "" }
+    let ring = WalRing.new(cfg)
+    let p = WalPending.new(0, ext, 4096)
+    let expected: Vec<WalFrame> = []
+    for b in 0..3 {
+        let _ = p.append(1, 4, b * 2 + 1, b"first flushed payload")
+        let _ = p.append(2, 4, b * 2 + 2, b"second flushed payload")
+        let batch = p.take_batch(ring.flushed_lsn)
+        let _ = ring.write_batch(batch)
+        let frames = parse_batch_frames(batch, ext)
+        for f in move frames {
+            expected.push(f)
+        }
+    }
+    let flushed = ring.flushed_lsn
+    assert expected.len() == 6
+
+    let _ = p.append(3, 4, 100, b"unflushed payload keeps going")
+    let batch = p.take_batch(flushed)
+    assert batch.base_lsn == flushed
+    let all = batch.data.view_of()
+    let n = all.len() - 5
+    let i: u64 = 0
+    while i < n {
+        ring.img.set((flushed + i) % ring.size, all[i])
+        i += 1
+    }
+    let res = recover(ring, 0, flushed)
+    assert expect_clean(res.end) <= flushed + n
+    assert res.frames.len() == expected.len()
+    assert res.frames == expected
+    assert res.frame_count == expected.len()
+}
+
+test "corruption before flushed is detected" {
+    let ext: u64 = 256
+    let cfg = WalConfig { extent_size: ext, num_extents: 8, dir: "" }
+    let ring = WalRing.new(cfg)
+    let p = WalPending.new(0, ext, 4096)
+    let expected: Vec<WalFrame> = []
+    for b in 0..2 {
+        let _ = p.append(1, 6, b * 2 + 1, b"alpha payload")
+        let _ = p.append(2, 6, b * 2 + 2, b"beta payload")
+        let batch = p.take_batch(ring.flushed_lsn)
+        let _ = ring.write_batch(batch)
+        let frames = parse_batch_frames(batch, ext)
+        for f in move frames {
+            expected.push(f)
+        }
+    }
+    let corrupt_pos = expected[1].lsn
+    let off = corrupt_pos % ring.size + HDR_LEN
+    ring.img.set(off, ring.img.byte(off) ^ 0x40)
+    let res = recover(ring, 0, 0)
+    let (bad_at, bad_proof) = expect_corrupt(res.end)
+    assert bad_at == corrupt_pos
+    assert bad_proof > bad_at
+    assert res.frame_count == 1
+    assert res.frames.len() == 1
+    assert res.frames[0] == expected[0]
+    assert res.valid_end_lsn == corrupt_pos
+
+    let ring2 = WalRing.new(cfg)
+    let p2 = WalPending.new(0, ext, 4096)
+    let e1 = p2.append(1, 6, 1, b"first frame ok")
+    let e2 = p2.append(3, 6, 2, b"second frame corrupt")
+    assert e1 == HDR_LEN
+    let b2 = p2.take_batch(0)
+    let flushed2 = ring2.write_batch(b2)
+    let off2 = e2 % ring2.size + HDR_LEN
+    ring2.img.set(off2, ring2.img.byte(off2) ^ 0x80)
+    let res_alone = recover(ring2, 0, 0)
+    assert expect_clean(res_alone.end) == e2
+    assert res_alone.frame_count == 1
+    let res_known = recover(ring2, 0, flushed2)
+    let (known_at, known_proof) = expect_corrupt(res_known.end)
+    assert known_at == e2
+    assert known_proof == flushed2
+}
+
+test "stale frame from previous lap rejected by lsn" {
+    let ext: u64 = 512
+    let cfg = WalConfig { extent_size: ext, num_extents: 2, dir: "" }
+    let ring = WalRing.new(cfg)
+    assert ring.size == 1024
+    let p0 = WalPending.new(0, ext, 4096)
+    let a1 = p0.append(1, 3, 1, b"0123456789")
+    let a2 = p0.append(1, 3, 2, b"abcdefghij")
+    assert a1 == HDR_LEN
+    assert a2 == HDR_LEN + HDR_LEN + 10
+    let b0 = p0.take_batch(0)
+    let _ = ring.write_batch(b0)
+
+    let p1 = WalPending.new(ring.size, ext, 4096)
+    let b1_lsn = p1.append(2, 3, 1, b"0123456789")
+    assert b1_lsn == ring.size + HDR_LEN
+    let b1 = p1.take_batch(0)
+    assert b1.data.len() == HDR_LEN + HDR_LEN + 10
+    let _ = ring.write_batch(b1)
+    let res = recover(ring, ring.size, 0)
+    assert expect_clean(res.end) == ring.size + HDR_LEN + HDR_LEN + 10
+    assert res.frame_count == 1
+    assert res.frames.len() == 1
+    assert res.frames[0].group == 2
+    assert res.frames[0].index == 1
+}
+
+test "checkpoint copy-forward for pinned slow group" {
+    let ext: u64 = 512
+    let cfg = WalConfig { extent_size: ext, num_extents: 8, dir: "" }
+    let ring = WalRing.new(cfg)
+    let p = WalPending.new(0, ext, 4096)
+    let _ = p.append(1, 5, 1, b"11111111111111111111111111111111")
+    let _ = p.append(2, 5, 1, b"22222222222222222222222222222222")
+    let _ = p.append(1, 5, 2, b"33333333333333333333333333333333")
+    let _ = p.append(2, 5, 2, b"44444444444444444444444444444444")
+    let b0 = p.take_batch(0)
+    let _ = ring.write_batch(b0)
+    assert ring.write_lsn == 368
+
+    let idx: u64 = 0
+    while ring.write_lsn < ext * 2 + 100 {
+        idx += 1
+        let _ = p.append(3, 5, idx, b"group-three-payload-012345678901234567890")
+        let batch = p.take_batch(ring.flushed_lsn)
+        let _ = ring.write_batch(batch)
+    }
+    assert ring.write_lsn > ext * 2
+    assert ring.write_lsn < ring.size
+
+    let before = ring.read_group_entries(2, 1)
+    assert before.len() == 2
+    assert before[0].index == 1 && before[1].index == 2
+    assert before[0].lsn < ext && before[1].lsn < ext
+
+    let pending = WalPending.new(ring.write_lsn, ext, 4096)
+    let live_groups: Vec<u32> = [2]
+    let copied = ring.copy_forward_live_entries(0, ext, live_groups, mut pending)
+    assert copied.len() == 2
+    assert copied[0].group == 2 && copied[0].index == 1
+    assert copied[1].group == 2 && copied[1].index == 2
+    assert std.bytes.eq(copied[0].payload, before[0].payload)
+    assert std.bytes.eq(copied[1].payload, before[1].payload)
+    assert copied[0].lsn >= ext
+    let cb = pending.take_batch(ring.flushed_lsn)
+    let _ = ring.write_batch(cb)
+
+    let freed = ring.advance_checkpoint(ext)
+    assert freed == 1
+    assert ring.checkpoint_lsn == ext
+    assert ring.advance_checkpoint(ext) == 0
+    let after = ring.read_group_entries(2, 1)
+    assert after.len() == 2
+    assert after[0].index == 1 && after[1].index == 2
+    assert std.bytes.eq(after[0].payload, before[0].payload)
+    assert std.bytes.eq(after[1].payload, before[1].payload)
+    assert after[0].lsn >= ext && after[1].lsn >= ext
+}
+
+test "read_group_entries filters group and index" {
+    let ext: u64 = 512
+    let cfg = WalConfig { extent_size: ext, num_extents: 8, dir: "" }
+    let ring = WalRing.new(cfg)
+    let p = WalPending.new(0, ext, 4096)
+    for i in 1..=4 {
+        let _ = p.append(1, 2, i, b"one")
+        let _ = p.append(2, 2, i + 10, b"two")
+    }
+    let batch = p.take_batch(0)
+    let _ = ring.write_batch(batch)
+    let g1 = ring.read_group_entries(1, 3)
+    assert g1.len() == 2
+    assert g1[0].group == 1 && g1[0].index == 3
+    assert g1[1].group == 1 && g1[1].index == 4
+    let g1_all = ring.read_group_entries(1, 0)
+    assert g1_all.len() == 4
+    assert g1_all[0].index == 1 && g1_all[3].index == 4
+    let g2 = ring.read_group_entries(2, 12)
+    assert g2.len() == 3
+    assert g2[0].index == 12 && g2[2].index == 14
+    let none = ring.read_group_entries(99, 0)
+    assert none.len() == 0
+    let empty = ring.read_group_entries(1, 99)
+    assert empty.len() == 0
+}
+
+test "disk persistence reloads and recovers" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tailbirdwal")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cfg = WalConfig { extent_size: 256, num_extents: 8, dir: td.path() }
+        let run = try {
+            let disk = WalDisk.open(cfg)?
+            defer WalDisk.close(move disk)
+            let p = WalPending.new(0, cfg.extent_size, 65536)
+            let lsn1 = p.append(1, 7, 10, b"alpha")
+            let lsn2 = p.append(2, 7, 20, b"beta")
+            let b1 = p.take_batch(0)
+            let flush1 = disk.write_batch(b1)?
+            assert flush1 == b1.base_lsn + b1.data.len()
+            let lsn3 = p.append(1, 7, 11, b"gamma")
+            let lsn4 = p.append(2, 7, 21, b"delta")
+            let b2 = p.take_batch(flush1)
+            let flush2 = disk.write_batch(b2)?
+            assert flush2 == p.base
+            (lsn1, lsn2, lsn3, lsn4, flush2)
+        } catch {
+            err => { fail err }
+        }
+        let lsn1 = run.0
+        let lsn2 = run.1
+        let lsn3 = run.2
+        let lsn4 = run.3
+        let flush2 = run.4
+
+        let ring = WalDisk.load_ring(cfg)?
+        assert ring.size == cfg.extent_size * cfg.num_extents
+        assert ring.img.len() == ring.size
+        let res = recover(ring, 0, flush2)
+        assert expect_clean(res.end) == flush2
+        assert res.frame_count == 4
+        assert res.frames.len() == 4
+        assert res.frames[0].group == 1 && res.frames[0].index == 10
+        assert res.frames[0].lsn == lsn1
+        assert res.frames[0].term == 7
+        assert std.bytes.eq(res.frames[0].payload, b"alpha")
+        assert res.frames[1].group == 2 && res.frames[1].index == 20
+        assert res.frames[1].lsn == lsn2
+        assert std.bytes.eq(res.frames[1].payload, b"beta")
+        assert res.frames[2].group == 1 && res.frames[2].index == 11
+        assert res.frames[2].lsn == lsn3
+        assert std.bytes.eq(res.frames[2].payload, b"gamma")
+        assert res.frames[3].group == 2 && res.frames[3].index == 21
+        assert res.frames[3].lsn == lsn4
+        assert std.bytes.eq(res.frames[3].payload, b"delta")
+    }
+}
+
+test "load_ring zero fills short extent files" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tailbirdwalshort")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cfg = WalConfig { extent_size: 256, num_extents: 2, dir: td.path() }
+        let disk = WalDisk.open(cfg)?
+        WalDisk.close(move disk)
+        let ext0 = std.path.join(cfg.dir, "ext0")
+        let ext1 = std.path.join(cfg.dir, "ext1")
+        let short0: Vec<u8> = b"abc"
+        std.sys.Fs.write(ext0, short0)?
+        let fd0 = std.sys.Fs.open(ext0, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd0)
+        std.sys.Fs.truncate(fd0, 3)?
+        let fd1 = std.sys.Fs.open(ext1, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd1)
+        std.sys.Fs.truncate(fd1, 0)?
+        let ring = WalDisk.load_ring(cfg)?
+        assert ring.img.len() == 512
+        assert ring.img.byte(0) == 'a'
+        assert ring.img.byte(1) == 'b'
+        assert ring.img.byte(2) == 'c'
+        assert ring.img.byte(3) == 0
+        assert ring.img.byte(255) == 0
+        assert ring.img.byte(256) == 0
+        assert ring.img.byte(511) == 0
+        let res = recover(ring, 0, 0)
+        assert res.frame_count == 0
+    }
+}
+
+test "pending exact extent fit without crossing" {
+    let ext: u64 = 128
+    let p = WalPending.new(0, ext, 1024)
+    let payload = make_payload(32, 5)
+    let l1 = p.append(1, 9, 1, payload)
+    let l2 = p.append(2, 9, 2, b"")
+    assert l1 == HDR_LEN
+    assert l2 == 128
+    let b = p.take_batch(0)
+    assert b.frame_count == 2
+    assert b.data.len() == 176
+    let frames = parse_batch_frames(b, ext)
+    assert frames.len() == 2
+    assert frames[0].lsn == l1 && frames[0].payload.len() == 32
+    assert frames[1].lsn == l2 && frames[1].payload.len() == 0
+}
+
+test "empty take_batch preserves base and next marker stamped" {
+    let p = WalPending.new(512, 128, 1024)
+    let empty = p.take_batch(600)
+    assert empty.base_lsn == 512
+    assert empty.data.len() == 0
+    assert empty.frame_count == 0
+    assert p.base == 512
+    assert p.flushed == 600
+    assert p.head == 0
+    let l = p.append(1, 3, 4, b"x")
+    assert l == 560
+    let b = p.take_batch(700)
+    assert b.base_lsn == 512
+    assert b.frame_count == 1
+    let .Some(hdr) = decode_frame(b.data.view_range(0, HDR_LEN)) else { assert false; return }
+    assert hdr.lsn == 512 && hdr.flushed == 700 && hdr.group == PAD_GROUP
+    let frames = parse_batch_frames(b, 128)
+    assert frames.len() == 1
+    assert frames[0].lsn == 560 && frames[0].flushed == 600
+}
+
+test "4k alignment spans extents with valid pads" {
+    let ext: u64 = 256
+    let cfg = WalConfig { extent_size: ext, num_extents: 64, dir: "" }
+    let ring = WalRing.new(cfg)
+    let p = WalPending.new(0, ext, 16384)
+    let payload = make_payload(200, 11)
+    let l = p.append(7, 1, 1, payload)
+    assert l == 256
+    p.align_4k()
+    let b = p.take_batch(0)
+    assert b.data.len() == 4096
+    assert b.frame_count == 1
+    let end = ring.write_batch(b)
+    assert end == 4096
+    let res = recover(ring, 0, 4096)
+    assert expect_clean(res.end) == 4096
+    assert res.valid_end_lsn == 4096
+    assert res.frame_count == 1
+    assert res.frames[0].payload == payload
+}
+
+test "align empty pending and continue next batch" {
+    let p = WalPending.new(100, 512, 16384)
+    p.align_4k()
+    let b = p.take_batch(0)
+    assert b.base_lsn == 100
+    assert b.data.len() == 3996
+    assert b.frame_count == 0
+    let .Some(hdr) = decode_frame(b.data.view_range(0, HDR_LEN)) else { assert false; return }
+    assert hdr.group == PAD_GROUP && hdr.lsn == 100 && hdr.payload.len() == 0
+    assert p.base == 4096
+    let l = p.append(1, 2, 3, b"x")
+    assert l == 4144
+}
+
+test "align extends target past short header gap" {
+    let ext: u64 = 8192
+    let p = WalPending.new(0, ext, 16384)
+    let payload = make_payload(3964, 3)
+    let l = p.append(1, 1, 1, payload)
+    assert l == HDR_LEN
+    p.align_4k()
+    let b = p.take_batch(0)
+    assert b.data.len() == 8192
+    assert b.frame_count == 1
+    let cfg = WalConfig { extent_size: ext, num_extents: 4, dir: "" }
+    let ring = WalRing.new(cfg)
+    let _ = ring.write_batch(b)
+    let res = recover(ring, 0, 0)
+    assert expect_clean(res.end) == 8192
+    assert res.valid_end_lsn == 8192
+    assert res.frame_count == 1
+    assert res.frames[0].payload == payload
+}
+
+test "align uses zero tail at extent boundary" {
+    let ext: u64 = 4096
+    let p = WalPending.new(0, ext, 16384)
+    let payload = make_payload(3964, 4)
+    let l = p.append(1, 1, 1, payload)
+    assert l == HDR_LEN
+    p.align_4k()
+    let b = p.take_batch(0)
+    assert b.data.len() == 4096
+    let cfg = WalConfig { extent_size: ext, num_extents: 2, dir: "" }
+    let ring = WalRing.new(cfg)
+    let _ = ring.write_batch(b)
+    let res = recover(ring, 0, 0)
+    assert expect_clean(res.end) == 4096
+    assert res.valid_end_lsn == 4096
+    assert res.frame_count == 1
+    assert res.frames[0].payload == payload
+}
+
+test "same batch corruption proof finds later frame" {
+    let ext: u64 = 256
+    let cfg = WalConfig { extent_size: ext, num_extents: 8, dir: "" }
+    let ring = WalRing.new(cfg)
+    let p = WalPending.new(0, ext, 4096)
+    let _ = p.append(1, 2, 1, b"first")
+    let l2 = p.append(2, 2, 2, b"second")
+    let l3 = p.append(3, 2, 3, b"third")
+    assert l3 > l2
+    let b = p.take_batch(0)
+    let _ = ring.write_batch(b)
+    let off = l2 % ring.size + HDR_LEN
+    ring.img.set(off, ring.img.byte(off) ^ 0x40)
+    let res = recover(ring, 0, 0)
+    let (bad, proof) = expect_corrupt(res.end)
+    assert bad == l2
+    assert proof == l3
+    assert res.valid_end_lsn == l2
+    assert res.frame_count == 1
+    assert res.frames.len() == 1
+    assert res.frames[0].index == 1
+}
+
+test "torn unflushed header recovers at frame start" {
+    let ext: u64 = 256
+    let cfg = WalConfig { extent_size: ext, num_extents: 8, dir: "" }
+    let ring = WalRing.new(cfg)
+    let p = WalPending.new(0, ext, 4096)
+    let expected: Vec<WalFrame> = []
+    for b in 0..2 {
+        let _ = p.append(1, 4, b * 2 + 1, b"flushed alpha payload")
+        let _ = p.append(2, 4, b * 2 + 2, b"flushed beta payload")
+        let batch = p.take_batch(ring.flushed_lsn)
+        let _ = ring.write_batch(batch)
+        let frames = parse_batch_frames(batch, ext)
+        for f in move frames {
+            expected.push(f)
+        }
+    }
+    let flushed = ring.flushed_lsn
+    let _ = p.append(9, 4, 99, b"unflushed body payload")
+    let batch = p.take_batch(flushed)
+    let all = batch.data.view_of()
+    let n: u64 = HDR_LEN + 20
+    let i: u64 = 0
+    while i < n {
+        ring.img.set((flushed + i) % ring.size, all[i])
+        i += 1
+    }
+    let res = recover(ring, 0, flushed)
+    assert expect_clean(res.end) == flushed + HDR_LEN
+    assert res.valid_end_lsn == flushed + HDR_LEN
+    assert res.frames == expected
+    assert res.frame_count == expected.len()
+}
+
+test "recover high lsn window does not overflow" {
+    let cfg = WalConfig { extent_size: 128, num_extents: 4, dir: "" }
+    let ring = WalRing.new(cfg)
+    let start = std.u64.MAX - 1000
+    let res = recover(ring, start, 0)
+    assert expect_clean(res.end) == start
+    assert res.valid_end_lsn == start
+    assert res.frame_count == 0
+}
+
+test "copy_forward no live groups leaves pending untouched" {
+    let ext: u64 = 256
+    let cfg = WalConfig { extent_size: ext, num_extents: 4, dir: "" }
+    let ring = WalRing.new(cfg)
+    let p = WalPending.new(0, ext, 4096)
+    let _ = p.append(1, 1, 1, b"one")
+    let batch = p.take_batch(0)
+    let _ = ring.write_batch(batch)
+    let target = WalPending.new(ring.write_lsn, ext, 4096)
+    let live: Vec<u32> = []
+    let copied = ring.copy_forward_live_entries(0, ring.flushed_lsn, live, mut target)
+    assert copied.len() == 0
+    assert target.base == ring.write_lsn
+    assert target.buf.len() == 0
+    assert target.frame_count == 0
+}
+
+test "advance_checkpoint caps freed extents to ring size" {
+    let cfg = WalConfig { extent_size: 100, num_extents: 4, dir: "" }
+    let ring = WalRing.new(cfg)
+    ring.flushed_lsn = 1000
+    ring.write_lsn = 1000
+    let freed = ring.advance_checkpoint(1000)
+    assert freed == 4
+    assert ring.checkpoint_lsn == 1000
+    assert ring.advance_checkpoint(1000) == 0
+}
+
+test "disk open repairs short and oversized extents" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tailbirdwalrepair")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cfg = WalConfig { extent_size: 256, num_extents: 2, dir: td.path() }
+        std.sys.Fs.make_dir_all(cfg.dir)?
+        let ext0 = std.path.join(cfg.dir, "ext0")
+        let ext1 = std.path.join(cfg.dir, "ext1")
+        let short0: Vec<u8> = b"abc"
+        std.sys.Fs.write(ext0, short0)?
+        std.sys.Fs.write(ext1, make_payload(300, 7))?
+        let disk = WalDisk.open(cfg)?
+        WalDisk.close(move disk)
+        let bytes0 = std.sys.Fs.read(ext0)?
+        assert bytes0.len() == 256
+        assert bytes0[0] == 'a'
+        assert bytes0[1] == 'b'
+        assert bytes0[2] == 'c'
+        assert bytes0[3] == 0
+        assert bytes0[255] == 0
+        let bytes1 = std.sys.Fs.read(ext1)?
+        assert bytes1.len() == 256
+        assert bytes1[0] == 7
+        assert bytes1[255] == 6
+    }
+}
+
+priv fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn assert_same_ring(a: WalRing, b: WalRing) {
+    assert a.size == b.size
+    assert a.write_lsn == b.write_lsn
+    assert a.flushed_lsn == b.flushed_lsn
+    assert a.checkpoint_lsn == b.checkpoint_lsn
+    assert same_bytes(a.img.view_of(), b.img.view_of())
+}
+
+priv fn assert_same_recovery(a: RecoveryResult, b: RecoveryResult) {
+    assert a.end == b.end
+    assert a.valid_end_lsn == b.valid_end_lsn
+    assert a.frame_count == b.frame_count
+    assert a.frames == b.frames
+}
+
+test "write_pending matches take_batch for empty pending" {
+    let ext: u64 = 128
+    let cfg = WalConfig { extent_size: ext, num_extents: 4, dir: "" }
+    let ring_ref = WalRing.new(cfg)
+    let ring_pending = WalRing.new(cfg)
+    let p_ref = WalPending.new(0, ext, 4096)
+    let p_pending = WalPending.new(0, ext, 4096)
+    let batch = p_ref.take_batch(0)
+    let end_ref = ring_ref.write_batch(batch)
+    let end_pending = ring_pending.write_pending(mut p_pending)
+    assert end_ref == end_pending
+    assert p_ref.base == p_pending.base
+    assert p_ref.flushed == p_pending.flushed
+    assert p_pending.buf.len() == 0
+    assert p_pending.frame_count == 0
+    assert p_pending.head == 0
+    assert_same_ring(ring_ref, ring_pending)
+    let rec_ref = recover(ring_ref, 0, 0)
+    let rec_pending = recover(ring_pending, 0, 0)
+    assert_same_recovery(rec_ref, rec_pending)
+
+    ring_ref.flushed_lsn = 512
+    ring_ref.write_lsn = 512
+    ring_pending.flushed_lsn = 512
+    ring_pending.write_lsn = 512
+    let p_ref2 = WalPending.new(512, ext, 4096)
+    let p_pending2 = WalPending.new(512, ext, 4096)
+    let batch2 = p_ref2.take_batch(512)
+    let end_ref2 = ring_ref.write_batch(batch2)
+    let end_pending2 = ring_pending.write_pending(mut p_pending2)
+    assert end_ref2 == 512 && end_pending2 == 512
+    assert p_ref2.flushed == 512 && p_pending2.flushed == 512
+    assert_same_ring(ring_ref, ring_pending)
+}
+
+test "write_pending matches take_batch for multiple frames" {
+    let ext: u64 = 256
+    let cfg = WalConfig { extent_size: ext, num_extents: 8, dir: "" }
+    let ring_ref = WalRing.new(cfg)
+    let ring_pending = WalRing.new(cfg)
+    let p_ref = WalPending.new(0, ext, 4096)
+    let p_pending = WalPending.new(0, ext, 4096)
+    for i in 1..=6 {
+        let payload = make_payload(10 + (i * 13) % 40, (i % 251).to_u8())
+        let g = (i % 3).to_u32() + 1
+        let l_ref = p_ref.append(g, 5, i, payload)
+        let l_pending = p_pending.append(g, 5, i, payload)
+        assert l_ref == l_pending
+        let flushed_before = ring_ref.flushed_lsn
+        let batch = p_ref.take_batch(flushed_before)
+        let end_ref = ring_ref.write_batch(batch)
+        assert p_ref.flushed == flushed_before
+        p_ref.flushed = end_ref
+        let end_pending = ring_pending.write_pending(mut p_pending)
+        assert end_ref == end_pending
+        assert p_ref.base == p_pending.base
+        assert p_ref.flushed == p_pending.flushed
+        assert p_pending.flushed == ring_pending.flushed_lsn
+        assert p_pending.buf.len() == 0
+        assert p_pending.frame_count == 0
+        assert p_pending.head == 0
+        assert_same_ring(ring_ref, ring_pending)
+    }
+    let res_ref = recover(ring_ref, 0, ring_ref.flushed_lsn)
+    let res_pending = recover(ring_pending, 0, ring_pending.flushed_lsn)
+    assert_same_recovery(res_ref, res_pending)
+    assert res_pending.frame_count == 6
+}
+
+test "write_pending matches take_batch with extent boundary padding" {
+    let ext: u64 = 160
+    let cfg = WalConfig { extent_size: ext, num_extents: 8, dir: "" }
+    let ring_ref = WalRing.new(cfg)
+    let ring_pending = WalRing.new(cfg)
+    let p_ref = WalPending.new(0, ext, 4096)
+    let p_pending = WalPending.new(0, ext, 4096)
+    let payload = make_payload(90, 9)
+    let l_ref = p_ref.append(1, 4, 1, payload)
+    let l_pending = p_pending.append(1, 4, 1, payload)
+    assert l_ref == 160 && l_pending == 160
+    let l_ref2 = p_ref.append(2, 4, 2, b"tail")
+    let l_pending2 = p_pending.append(2, 4, 2, b"tail")
+    assert l_ref2 == 320 && l_pending2 == 320
+    let batch = p_ref.take_batch(0)
+    let end_ref = ring_ref.write_batch(batch)
+    let end_pending = ring_pending.write_pending(mut p_pending)
+    assert end_ref == end_pending
+    assert_same_ring(ring_ref, ring_pending)
+    let res_ref = recover(ring_ref, 0, end_ref)
+    let res_pending = recover(ring_pending, 0, end_pending)
+    assert_same_recovery(res_ref, res_pending)
+    assert res_pending.frame_count == 2
+    assert res_pending.frames[0].payload == payload
+}
+
+test "write_pending matches take_batch across ring wrap-around" {
+    let ext: u64 = 256
+    let cfg = WalConfig { extent_size: ext, num_extents: 4, dir: "" }
+    let ring_ref = WalRing.new(cfg)
+    let ring_pending = WalRing.new(cfg)
+    let p_ref = WalPending.new(0, ext, 8192)
+    let p_pending = WalPending.new(0, ext, 8192)
+    let index: u64 = 0
+    while p_pending.base < ring_pending.size * 2 + ext {
+        index += 1
+        let payload = make_payload(20 + (index * 17) % 120, (index % 251).to_u8())
+        let g = (index % 5 + 1).to_u32()
+        let l_ref = p_ref.append(g, 11, index, payload)
+        let l_pending = p_pending.append(g, 11, index, payload)
+        assert l_ref == l_pending
+        let flushed_before = ring_ref.flushed_lsn
+        let batch = p_ref.take_batch(flushed_before)
+        let end_ref = ring_ref.write_batch(batch)
+        assert p_ref.flushed == flushed_before
+        p_ref.flushed = end_ref
+        let end_pending = ring_pending.write_pending(mut p_pending)
+        assert end_ref == end_pending
+        assert p_ref.base == p_pending.base
+        assert p_ref.flushed == p_pending.flushed
+        assert p_pending.flushed == ring_pending.flushed_lsn
+        assert p_pending.buf.len() == 0
+        assert_same_ring(ring_ref, ring_pending)
+    }
+    assert ring_pending.write_lsn > ring_pending.size
+    let total = ring_pending.write_lsn
+    let start = ((total - ring_pending.size) / ext + 1) * ext
+    assert start > total - ring_pending.size
+    let res_ref = recover(ring_ref, start, ring_ref.flushed_lsn)
+    let res_pending = recover(ring_pending, start, ring_pending.flushed_lsn)
+    assert_same_recovery(res_ref, res_pending)
+    assert res_pending.frame_count > 0
+}
+
+test "disk write and reload across ring wrap" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tailbirdwalwrap")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let ext: u64 = 256
+        let cfg = WalConfig { extent_size: ext, num_extents: 4, dir: td.path() }
+        let disk = WalDisk.open(cfg)?
+        defer WalDisk.close(move disk)
+        let p = WalPending.new(0, ext, 65536)
+        let expected: Vec<WalFrame> = []
+        let idx: u64 = 0
+        while p.base < 1400 {
+            idx += 1
+            let payload = make_payload(60 + idx % 40, (idx % 251).to_u8())
+            let _ = p.append((idx % 5 + 1).to_u32(), 6, idx, payload)
+            let batch = p.take_batch(0)
+            let _ = disk.write_batch(batch)?
+            let frames = parse_batch_frames(batch, ext)
+            for f in move frames {
+                expected.push(f)
+            }
+        }
+        let total = p.base
+        assert total > 1024
+        let ring = WalDisk.load_ring(cfg)?
+        let start = ((total - ring.size) / ext + 1) * ext
+        assert start > total - ring.size
+        assert start <= total
+        let res = recover(ring, start, total)
+        assert expect_clean(res.end) == total
+        assert res.valid_end_lsn == total
+        let want: Vec<WalFrame> = []
+        for f in move expected {
+            if f.lsn >= start && f.lsn < total {
+                want.push(f)
+            }
+        }
+        assert want.len() > 0
+        assert res.frames == want
+        assert res.frame_count == want.len()
+    }
+}
+
+priv fn disk_patch(cfg: WalConfig, lsn: u64, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if lsn > std.u64.MAX - bytes.len() {
+        fail std.sys.io(.Invalid, cfg.dir)
+    }
+    let size = cfg.extent_size * cfg.num_extents
+    let at: u64 = 0
+    while at < bytes.len() {
+        let pos = lsn + at
+        let off = pos % size
+        let ext = off / cfg.extent_size
+        let in_ext = off % cfg.extent_size
+        let k = std.num.min(cfg.extent_size - in_ext, bytes.len() - at)
+        let path = std.path.join(cfg.dir, "ext${ext}")
+        let raw = std.sys.Fs.read(path)?
+        if raw.len() != cfg.extent_size {
+            fail std.sys.io(.Other { code: 0 }, path)
+        }
+        let i: u64 = 0
+        while i < k {
+            raw[in_ext + i] = bytes[at + i]
+            i += 1
+        }
+        std.sys.Fs.write(path, raw)?
+        at += k
+    }
+}
+
+priv fn invalid_cfg_fails_open(cfg: WalConfig) -> bool needs { std.sys.Fs } {
+    let failed = false
+    try {
+        let disk = WalDisk.open(cfg)?
+        WalDisk.close(move disk)
+    } catch {
+        std.sys.IoError { .. } => { failed = true }
+    }
+    failed
+}
+
+priv fn invalid_cfg_fails_load(cfg: WalConfig) -> bool needs { std.sys.Fs } {
+    let failed = false
+    try {
+        let _ = WalDisk.load_ring(cfg)?
+    } catch {
+        std.sys.IoError { .. } => { failed = true }
+    }
+    failed
+}
+
+test "disk multi-extent reopen recovers exact frames" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tailbirdwalmulti")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let ext: u64 = 256
+        let cfg = WalConfig { extent_size: ext, num_extents: 4, dir: td.path() }
+        let run = try {
+            let disk = WalDisk.open(cfg)?
+            defer WalDisk.close(move disk)
+            let p = WalPending.new(0, ext, 65536)
+            let expected: Vec<WalFrame> = []
+            let idx: u64 = 0
+            let end: u64 = 0
+            while p.base < 700 {
+                idx += 1
+                let payload = make_payload(40 + idx % 70, (idx % 251).to_u8())
+                let _ = p.append((idx % 4 + 1).to_u32(), 12, idx, payload)
+                let batch = p.take_batch(0)
+                let flushed = disk.write_batch(batch)?
+                let frames = parse_batch_frames(batch, ext)
+                for f in move frames {
+                    expected.push(f)
+                }
+                end = flushed
+            }
+            (expected, end)
+        } catch {
+            err => { fail err }
+        }
+        let (expected, total) = run
+        assert total > ext * 2
+        assert expected.len() >= 5
+        let disk2 = WalDisk.open(cfg)?
+        WalDisk.close(move disk2)
+        let ring = WalDisk.load_ring(cfg)?
+        assert ring.size == ext * 4
+        let res = recover(ring, 0, total)
+        assert expect_clean(res.end) == total
+        assert res.valid_end_lsn == total
+        assert res.frame_count == expected.len()
+        assert res.frames == expected
+    }
+}
+
+test "disk wrap-around reopen recovers exact frames" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tailbirdwalwraprr")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let ext: u64 = 256
+        let cfg = WalConfig { extent_size: ext, num_extents: 4, dir: td.path() }
+        let size = ext * 4
+        let run = try {
+            let disk = WalDisk.open(cfg)?
+            defer WalDisk.close(move disk)
+            let p = WalPending.new(0, ext, 65536)
+            let expected: Vec<WalFrame> = []
+            let idx: u64 = 0
+            let crossed = false
+            let end: u64 = 0
+            while p.base < 1400 {
+                idx += 1
+                let payload = make_payload(82, (idx % 251).to_u8())
+                let _ = p.append((idx % 4 + 1).to_u32(), 13, idx, payload)
+                let batch = p.take_batch(0)
+                let base = batch.base_lsn
+                if base < size && base + batch.data.len() > size {
+                    crossed = true
+                }
+                let flushed = disk.write_batch(batch)?
+                let frames = parse_batch_frames(batch, ext)
+                for f in move frames {
+                    expected.push(f)
+                }
+                end = flushed
+            }
+            (expected, end, crossed)
+        } catch {
+            err => { fail err }
+        }
+        let (expected, total, crossed) = run
+        assert crossed
+        assert total > size
+        let disk2 = WalDisk.open(cfg)?
+        WalDisk.close(move disk2)
+        let ring = WalDisk.load_ring(cfg)?
+        let start = ((total - ring.size) / ext + 1) * ext
+        assert start > total - ring.size
+        assert start <= total
+        let res = recover(ring, start, total)
+        assert expect_clean(res.end) == total
+        assert res.valid_end_lsn == total
+        let want: Vec<WalFrame> = []
+        for f in move expected {
+            if f.lsn >= start && f.lsn < total {
+                want.push(f)
+            }
+        }
+        assert want.len() > 0
+        assert res.frames == want
+        assert res.frame_count == want.len()
+    }
+}
+
+test "disk torn tail recovers exact valid prefix" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tailbirdwaltorn")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let ext: u64 = 256
+        let cfg = WalConfig { extent_size: ext, num_extents: 4, dir: td.path() }
+        let run = try {
+            let disk = WalDisk.open(cfg)?
+            defer WalDisk.close(move disk)
+            let p = WalPending.new(0, ext, 4096)
+            let _ = p.append(1, 4, 1, make_payload(30, 1))
+            let b1 = p.take_batch(0)
+            let expected = parse_batch_frames(b1, ext)
+            let flush1 = disk.write_batch(b1)?
+            let second_payload = make_payload(30, 2)
+            let lsn2 = p.append(2, 4, 2, second_payload)
+            let b2 = p.take_batch(flush1)
+            assert b2.base_lsn == flush1
+            let partial_len: u64 = HDR_LEN + 20
+            let all = b2.data.view_of()
+            let torn = std.slice.to_vec(all[0..partial_len])
+            let torn_lsn = b2.base_lsn
+            (expected, lsn2, flush1, torn_lsn, torn)
+        } catch {
+            err => { fail err }
+        }
+        let (expected, lsn2, flush1, torn_lsn, torn) = run
+        assert expected.len() == 1
+        disk_patch(cfg, torn_lsn, torn)?
+        let disk2 = WalDisk.open(cfg)?
+        WalDisk.close(move disk2)
+        let ring = WalDisk.load_ring(cfg)?
+        let res = recover(ring, 0, flush1)
+        assert expect_clean(res.end) == lsn2
+        assert res.valid_end_lsn == lsn2
+        assert res.frame_count == 1
+        assert res.frames.len() == 1
+        assert res.frames[0] == expected[0]
+    }
+}
+
+test "disk corruption byte recovers proof after reopen" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tailbirdwalcorrupt")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let ext: u64 = 256
+        let cfg = WalConfig { extent_size: ext, num_extents: 4, dir: td.path() }
+        let run = try {
+            let disk = WalDisk.open(cfg)?
+            defer WalDisk.close(move disk)
+            let p = WalPending.new(0, ext, 4096)
+            let _ = p.append(1, 9, 1, make_payload(30, 5))
+            let _ = p.append(2, 9, 2, make_payload(30, 6))
+            let _ = p.append(3, 9, 3, make_payload(30, 7))
+            let b = p.take_batch(0)
+            let expected = parse_batch_frames(b, ext)
+            let flushed = disk.write_batch(b)?
+            (expected, flushed)
+        } catch {
+            err => { fail err }
+        }
+        let (expected, flushed) = run
+        assert expected.len() == 3
+        assert expected[0].lsn < ext
+        assert expected[2].lsn >= ext
+        let bit: u8 = expected[0].payload[0] ^ 0x40
+        let bad_vec: Vec<u8> = [bit]
+        disk_patch(cfg, expected[0].lsn + HDR_LEN, bad_vec)?
+        let disk2 = WalDisk.open(cfg)?
+        WalDisk.close(move disk2)
+        let ring = WalDisk.load_ring(cfg)?
+        let res = recover(ring, 0, 0)
+        let (bad_at, proof) = expect_corrupt(res.end)
+        assert bad_at == expected[0].lsn
+        assert proof == expected[1].lsn
+        assert res.valid_end_lsn == expected[0].lsn
+        assert res.frame_count == 0
+        assert res.frames.len() == 0
+        let known = recover(ring, 0, flushed)
+        let (known_at, known_proof) = expect_corrupt(known.end)
+        assert known_at == expected[0].lsn
+        assert known_proof == flushed
+    }
+}
+
+test "disk reopen repairs truncated extent and recovers prefix" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tailbirdwaltrunc")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let ext: u64 = 256
+        let cfg = WalConfig { extent_size: ext, num_extents: 2, dir: td.path() }
+        let ext1 = std.path.join(cfg.dir, "ext1")
+        let run = try {
+            let disk = WalDisk.open(cfg)?
+            defer WalDisk.close(move disk)
+            let p = WalPending.new(0, ext, 4096)
+            let _ = p.append(1, 21, 1, make_payload(82, 1))
+            let b1 = p.take_batch(0)
+            let lsn1 = disk.write_batch(b1)?
+            let _ = p.append(2, 21, 2, make_payload(82, 2))
+            let b2 = p.take_batch(lsn1)
+            let total = disk.write_batch(b2)?
+            let expected: Vec<WalFrame> = []
+            let f1 = parse_batch_frames(b1, ext)
+            for f in move f1 {
+                expected.push(f)
+            }
+            let f2 = parse_batch_frames(b2, ext)
+            for f in move f2 {
+                expected.push(f)
+            }
+            let original = std.sys.Fs.read(ext1)?
+            assert original.len() == ext
+            assert original[64] != 0
+            (expected, total, original)
+        } catch {
+            err => { fail err }
+        }
+        let (expected, total, original) = run
+        assert expected.len() == 2
+        assert expected[0].lsn < ext
+        assert expected[1].lsn >= ext
+        let fd = std.sys.Fs.open(ext1, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, 3)?
+        std.sys.Fs.sync(fd, .Stable)?
+        let disk2 = WalDisk.open(cfg)?
+        WalDisk.close(move disk2)
+        let repaired = std.sys.Fs.read(ext1)?
+        assert repaired.len() == ext
+        assert repaired[0] == original[0]
+        assert repaired[1] == original[1]
+        assert repaired[2] == original[2]
+        assert repaired[64] == 0
+        assert repaired[255] == 0
+        let ring = WalDisk.load_ring(cfg)?
+        let res = recover(ring, 0, total)
+        let (bad_at, proof) = expect_corrupt(res.end)
+        assert bad_at == expected[1].lsn
+        assert proof == total
+        assert res.valid_end_lsn == expected[1].lsn
+        assert res.frame_count == 1
+        assert res.frames.len() == 1
+        assert res.frames[0] == expected[0]
+        let res_clean = recover(ring, 0, 0)
+        assert expect_clean(res_clean.end) == expected[1].lsn
+        assert res_clean.frames.len() == 1
+        assert res_clean.frames[0] == expected[0]
+    }
+}
+
+test "disk invalid config fails cleanly" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tailbirdwalcfg")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let bad_ext0 = WalConfig { extent_size: 0, num_extents: 4, dir: td.path() }
+        assert invalid_cfg_fails_open(bad_ext0)
+        assert invalid_cfg_fails_load(bad_ext0)
+        let bad_n0 = WalConfig { extent_size: 256, num_extents: 0, dir: td.path() }
+        assert invalid_cfg_fails_open(bad_n0)
+        assert invalid_cfg_fails_load(bad_n0)
+        let bad_overflow = WalConfig { extent_size: std.sys.MAX_FILE_LEN, num_extents: 4, dir: td.path() }
+        assert invalid_cfg_fails_open(bad_overflow)
+        assert invalid_cfg_fails_load(bad_overflow)
+        let bad_big = WalConfig { extent_size: std.sys.MAX_FILE_LEN + 1, num_extents: 1, dir: td.path() }
+        assert invalid_cfg_fails_open(bad_big)
+        assert invalid_cfg_fails_load(bad_big)
+        let ext0_exists = std.sys.Fs.exists(std.path.join(td.path(), "ext0"))?
+        assert !ext0_exists
+    }
+}
+
+test "append_direct matches pending single frame" {
+    let ext: u64 = 256
+    let cfg = WalConfig { extent_size: ext, num_extents: 4, dir: "" }
+    let ring_ref = WalRing.new(cfg)
+    let ring_direct = WalRing.new(cfg)
+    let p = WalPending.new(0, ext, 4096)
+    let payload = make_payload(37, 13)
+    let l_ref = p.append(3, 8, 1, payload)
+    let end_ref = ring_ref.write_pending(mut p)
+    let l_direct = ring_direct.append_direct(3, 8, 1, payload)
+    assert l_ref == l_direct
+    assert l_direct == HDR_LEN
+    assert end_ref == ring_direct.write_lsn
+    assert end_ref == ring_direct.flushed_lsn
+    assert_same_ring(ring_ref, ring_direct)
+    let rec_ref = recover(ring_ref, 0, ring_ref.flushed_lsn)
+    let rec_direct = recover(ring_direct, 0, ring_direct.flushed_lsn)
+    assert_same_recovery(rec_ref, rec_direct)
+    assert rec_direct.frame_count == 1
+    assert rec_direct.frames.len() == 1
+    assert rec_direct.frames[0].group == 3
+    assert rec_direct.frames[0].term == 8
+    assert rec_direct.frames[0].index == 1
+    assert rec_direct.frames[0].payload == payload
+}
+
+test "append_direct matches pending multi frame sequence" {
+    let ext: u64 = 256
+    let cfg = WalConfig { extent_size: ext, num_extents: 8, dir: "" }
+    let ring_ref = WalRing.new(cfg)
+    let ring_direct = WalRing.new(cfg)
+    let p = WalPending.new(0, ext, 8192)
+    for i in 1..=8 {
+        let payload = make_payload(20 + (i * 17) % 90, (i % 251).to_u8())
+        let g = (i % 3 + 1).to_u32()
+        let l_ref = p.append(g, 9, i, payload)
+        let end_ref = ring_ref.write_pending(mut p)
+        let l_direct = ring_direct.append_direct(g, 9, i, payload)
+        assert l_ref == l_direct
+        assert end_ref == ring_direct.write_lsn
+        assert end_ref == ring_direct.flushed_lsn
+        assert_same_ring(ring_ref, ring_direct)
+    }
+    let rec_ref = recover(ring_ref, 0, ring_ref.flushed_lsn)
+    let rec_direct = recover(ring_direct, 0, ring_direct.flushed_lsn)
+    assert_same_recovery(rec_ref, rec_direct)
+    assert rec_direct.frame_count == 8
+    assert rec_direct.frames.len() == 8
+}
+
+test "append_direct matches pending short zero padding" {
+    let ext: u64 = 64
+    let cfg = WalConfig { extent_size: ext, num_extents: 4, dir: "" }
+    let ring_ref = WalRing.new(cfg)
+    let ring_direct = WalRing.new(cfg)
+    let p = WalPending.new(0, ext, 1024)
+    let payload = make_payload(5, 3)
+    let l_ref = p.append(1, 2, 1, payload)
+    let end_ref = ring_ref.write_pending(mut p)
+    let l_direct = ring_direct.append_direct(1, 2, 1, payload)
+    assert l_ref == l_direct
+    assert l_direct == ext
+    assert end_ref == ring_direct.write_lsn
+    assert end_ref == ring_direct.flushed_lsn
+    assert_same_ring(ring_ref, ring_direct)
+    let rec_ref = recover(ring_ref, 0, ring_ref.flushed_lsn)
+    let rec_direct = recover(ring_direct, 0, ring_direct.flushed_lsn)
+    assert_same_recovery(rec_ref, rec_direct)
+    assert rec_direct.frame_count == 1
+    assert rec_direct.frames[0].payload == payload
+
+    let cfg2 = WalConfig { extent_size: 128, num_extents: 4, dir: "" }
+    let ring_ref2 = WalRing.new(cfg2)
+    let ring_direct2 = WalRing.new(cfg2)
+    ring_ref2.write_lsn = 100
+    ring_ref2.flushed_lsn = 100
+    ring_direct2.write_lsn = 100
+    ring_direct2.flushed_lsn = 100
+    let p2 = WalPending.new(100, 128, 1024)
+    let payload2 = make_payload(1, 9)
+    let l_ref2 = p2.append(4, 2, 2, payload2)
+    let end_ref2 = ring_ref2.write_pending(mut p2)
+    let l_direct2 = ring_direct2.append_direct(4, 2, 2, payload2)
+    assert l_ref2 == l_direct2
+    assert l_direct2 == 176
+    assert end_ref2 == ring_direct2.flushed_lsn
+    assert_same_ring(ring_ref2, ring_direct2)
+    let rec_ref2 = recover(ring_ref2, 100, ring_ref2.flushed_lsn)
+    let rec_direct2 = recover(ring_direct2, 100, ring_direct2.flushed_lsn)
+    assert_same_recovery(rec_ref2, rec_direct2)
+    assert rec_direct2.frame_count == 1
+    assert rec_direct2.frames[0].payload == payload2
+}
+
+test "append_direct matches pending pad frames" {
+    let ext: u64 = 160
+    let cfg = WalConfig { extent_size: ext, num_extents: 8, dir: "" }
+    let ring_ref = WalRing.new(cfg)
+    let ring_direct = WalRing.new(cfg)
+    let p = WalPending.new(0, ext, 4096)
+    let payload = make_payload(90, 9)
+    let l_ref = p.append(1, 4, 1, payload)
+    let end_ref = ring_ref.write_pending(mut p)
+    let l_direct = ring_direct.append_direct(1, 4, 1, payload)
+    assert l_ref == l_direct
+    assert l_direct == ext
+    assert end_ref == ring_direct.write_lsn
+    assert end_ref == ring_direct.flushed_lsn
+    assert_same_ring(ring_ref, ring_direct)
+    let rec_ref = recover(ring_ref, 0, ring_ref.flushed_lsn)
+    let rec_direct = recover(ring_direct, 0, ring_direct.flushed_lsn)
+    assert_same_recovery(rec_ref, rec_direct)
+    assert rec_direct.frame_count == 1
+    assert rec_direct.frames.len() == 1
+    assert rec_direct.frames[0].payload == payload
+}
+
+test "append_direct matches pending empty payload and exact fit" {
+    let ext: u64 = 128
+    let cfg = WalConfig { extent_size: ext, num_extents: 4, dir: "" }
+    let ring_ref = WalRing.new(cfg)
+    let ring_direct = WalRing.new(cfg)
+    let p = WalPending.new(0, ext, 4096)
+    let payload = make_payload(32, 5)
+    let l_ref = p.append(1, 9, 1, payload)
+    let end_ref = ring_ref.write_pending(mut p)
+    let l_direct = ring_direct.append_direct(1, 9, 1, payload)
+    assert l_ref == l_direct
+    assert l_direct == HDR_LEN
+    assert end_ref == ext
+    assert end_ref == ring_direct.write_lsn
+    assert end_ref == ring_direct.flushed_lsn
+    assert_same_ring(ring_ref, ring_direct)
+    let l_ref2 = p.append(2, 9, 2, b"")
+    let end_ref2 = ring_ref.write_pending(mut p)
+    let l_direct2 = ring_direct.append_direct(2, 9, 2, b"")
+    assert l_ref2 == l_direct2
+    assert l_direct2 == 176
+    assert end_ref2 == 224
+    assert end_ref2 == ring_direct.write_lsn
+    assert end_ref2 == ring_direct.flushed_lsn
+    assert_same_ring(ring_ref, ring_direct)
+    let rec_ref = recover(ring_ref, 0, ring_ref.flushed_lsn)
+    let rec_direct = recover(ring_direct, 0, ring_direct.flushed_lsn)
+    assert_same_recovery(rec_ref, rec_direct)
+    assert rec_direct.frame_count == 2
+    assert rec_direct.frames[0].payload == payload
+    assert rec_direct.frames[1].payload.len() == 0
+}
+
+test "append_direct matches pending across ring wrap-around" {
+    let ext: u64 = 256
+    let cfg = WalConfig { extent_size: ext, num_extents: 4, dir: "" }
+    let ring_ref = WalRing.new(cfg)
+    let ring_direct = WalRing.new(cfg)
+    let p = WalPending.new(0, ext, 8192)
+    let index: u64 = 0
+    let crossed = false
+    while ring_direct.write_lsn < ring_direct.size * 2 + ext {
+        index += 1
+        let payload = make_payload(20 + (index * 17) % 120, (index % 251).to_u8())
+        let g = (index % 5 + 1).to_u32()
+        let base_before = ring_direct.write_lsn
+        let l_ref = p.append(g, 11, index, payload)
+        let end_ref = ring_ref.write_pending(mut p)
+        let l_direct = ring_direct.append_direct(g, 11, index, payload)
+        assert l_ref == l_direct
+        assert end_ref == ring_direct.write_lsn
+        assert end_ref == ring_direct.flushed_lsn
+        if base_before < ring_direct.size && end_ref > ring_direct.size {
+            crossed = true
+        }
+        assert_same_ring(ring_ref, ring_direct)
+    }
+    assert crossed
+    assert ring_direct.write_lsn > ring_direct.size * 2
+    let total = ring_direct.write_lsn
+    let start = ((total - ring_direct.size) / ext + 1) * ext
+    let rec_ref = recover(ring_ref, start, ring_ref.flushed_lsn)
+    let rec_direct = recover(ring_direct, start, ring_direct.flushed_lsn)
+    assert_same_recovery(rec_ref, rec_direct)
+    assert rec_direct.frame_count > 0
+}
+
+test "ring wrap rejects stale previous lap frame" {
+    let ext: u64 = 256
+    let cfg = WalConfig { extent_size: ext, num_extents: 4, dir: "" }
+    let ring = WalRing.new(cfg)
+    let old_payload = make_payload(160, 3)
+    for i in 1..=4 {
+        let lsn = ring.append_direct(1, 2, i, old_payload)
+        assert lsn == (i - 1) * ext + HDR_LEN
+    }
+    assert ring.write_lsn == 1024
+    assert ring.flushed_lsn == 1024
+    let wrap_p = WalPending.new(1024, ext, 4096)
+    let w1 = wrap_p.append(2, 3, 1, make_payload(160, 5))
+    let w2 = wrap_p.append(2, 3, 2, b"")
+    assert w1 == 1024 + HDR_LEN
+    assert w2 == 1280
+    let wrap_batch = wrap_p.take_batch(1024)
+    assert wrap_batch.data.len() == 304
+    let end = ring.write_batch(wrap_batch)
+    assert end == 1328
+    let res = recover(ring, 1024, ring.flushed_lsn)
+    assert expect_clean(res.end) == 1328
+    assert res.valid_end_lsn == 1328
+    assert res.frame_count == 2
+    assert res.frames.len() == 2
+    assert res.frames[0].lsn == w1 && res.frames[0].group == 2 && res.frames[0].index == 1
+    assert res.frames[1].lsn == w2 && res.frames[1].group == 2 && res.frames[1].index == 2
+    assert res.frames[0].payload.len() == 160
+    assert res.frames[1].payload.len() == 0
+    let stale = ring.img.view_range(304, 304 + HDR_LEN)
+    assert std.bytes.load_u64_le(stale, 32) == 304
+    assert frame_ok(ring.img.view_of(), 304, ext)
+}
+
+test "recovery rejects corrupt crc length and oversize frames" {
+    let ext: u64 = 256
+    let cfg = WalConfig { extent_size: ext, num_extents: 4, dir: "" }
+    let p = WalPending.new(0, ext, 4096)
+    let l1 = p.append(1, 3, 1, make_payload(20, 1))
+    let l2 = p.append(2, 3, 2, make_payload(20, 2))
+    let l3 = p.append(3, 3, 3, make_payload(20, 3))
+    assert l1 == HDR_LEN
+    assert l3 == 184
+    let batch = p.take_batch(0)
+
+    let ring_a = WalRing.new(cfg)
+    let _ = ring_a.write_batch(batch)
+    ring_a.img.set(l1 + 4, ring_a.img.byte(l1 + 4) ^ 1)
+    let res_a = recover(ring_a, 0, 0)
+    let (bad_a, proof_a) = expect_corrupt(res_a.end)
+    assert bad_a == l1 && proof_a == l2
+    assert res_a.valid_end_lsn == l1 && res_a.frame_count == 0
+
+    let ring_b = WalRing.new(cfg)
+    let _ = ring_b.write_batch(batch)
+    ring_b.img.set(l2, ring_b.img.byte(l2) ^ 0x80)
+    let res_b = recover(ring_b, 0, 0)
+    let (bad_b, proof_b) = expect_corrupt(res_b.end)
+    assert bad_b == l2 && proof_b == l3
+    assert res_b.valid_end_lsn == l2 && res_b.frame_count == 1
+
+    let ring_c = WalRing.new(cfg)
+    let _ = ring_c.write_batch(batch)
+    ring_c.img.set(l2 + HDR_LEN, ring_c.img.byte(l2 + HDR_LEN) ^ 0x40)
+    let res_c = recover(ring_c, 0, 0)
+    let (bad_c, proof_c) = expect_corrupt(res_c.end)
+    assert bad_c == l2 && proof_c == l3
+    assert res_c.valid_end_lsn == l2 && res_c.frame_count == 1
+
+    let ring_d = WalRing.new(cfg)
+    let _ = ring_d.write_batch(batch)
+    ring_d.img.put_u32_le(l3, 25)
+    let hc = header_crc(ring_d.img.view_range(l3, l3 + HDR_LEN))
+    ring_d.img.put_u32_le(l3 + 4, hc)
+    let res_d = recover(ring_d, 0, 0)
+    assert expect_clean(res_d.end) == l3
+    assert res_d.valid_end_lsn == l3 && res_d.frame_count == 2
+    assert res_d.frames[0].lsn == l1 && res_d.frames[1].lsn == l2
+
+    let ring_e = WalRing.new(cfg)
+    let _ = ring_e.write_batch(batch)
+    ring_e.img.put_u32_le(l3, (MAX_PAYLOAD_LEN + 1).to_u32())
+    let hc_e = header_crc(ring_e.img.view_range(l3, l3 + HDR_LEN))
+    ring_e.img.put_u32_le(l3 + 4, hc_e)
+    let res_e = recover(ring_e, 0, 0)
+    assert expect_clean(res_e.end) == l3
+    assert res_e.valid_end_lsn == l3 && res_e.frame_count == 2
+}
+
+test "torn payload stops at frame start with clean prefix" {
+    let ext: u64 = 256
+    let cfg = WalConfig { extent_size: ext, num_extents: 4, dir: "" }
+    let ring = WalRing.new(cfg)
+    let p = WalPending.new(0, ext, 4096)
+    let _ = p.append(1, 3, 1, b"ok")
+    let b1 = p.take_batch(0)
+    let flushed = ring.write_batch(b1)
+    let expected = parse_batch_frames(b1, ext)
+    assert expected.len() == 1
+    let _ = p.append(2, 3, 2, make_payload(60, 7))
+    let b2 = p.take_batch(flushed)
+    assert b2.base_lsn == flushed
+    let all = b2.data.view_of()
+    let partial = HDR_LEN + HDR_LEN + 17
+    let i: u64 = 0
+    while i < partial {
+        ring.img.set((flushed + i) % ring.size, all[i])
+        i += 1
+    }
+    let res = recover(ring, 0, flushed)
+    assert expect_clean(res.end) == flushed + HDR_LEN
+    assert res.valid_end_lsn == flushed + HDR_LEN
+    assert res.frame_count == 1
+    assert res.frames == expected
+}
+
+test "zero length frame and max payload boundary checks" {
+    let ext: u64 = 64
+    let cfg = WalConfig { extent_size: ext, num_extents: 4, dir: "" }
+    let ring = WalRing.new(cfg)
+    let lsn = ring.append_direct(4, 6, 9, b"")
+    assert lsn == ext
+    assert ring.write_lsn == 112
+    let res = recover(ring, 0, ring.flushed_lsn)
+    assert expect_clean(res.end) == 128
+    assert res.valid_end_lsn == 128
+    assert res.frame_count == 1
+    assert res.frames[0].lsn == ext
+    assert res.frames[0].group == 4 && res.frames[0].index == 9
+    assert res.frames[0].payload.len() == 0
+
+    let zero_hdr = std.bytes.Bytes.with_capacity(HDR_LEN)
+    put_header(mut zero_hdr, 0, 0, 1, 0, 0, 0, 0)
+    assert frame_ok(zero_hdr.view_of(), 0, HDR_LEN)
+
+    let max_hdr = std.bytes.Bytes.with_capacity(HDR_LEN)
+    put_header(mut max_hdr, MAX_PAYLOAD_LEN, 0, 1, 0, 0, 0, 0)
+    assert frame_ok(max_hdr.view_of(), 0, MAX_PAYLOAD_LEN + HDR_LEN)
+    assert !frame_ok(max_hdr.view_of(), 0, MAX_PAYLOAD_LEN + HDR_LEN - 1)
+    assert decode_frame(max_hdr.view_of()) is .None
+
+    let big_hdr = std.bytes.Bytes.with_capacity(HDR_LEN)
+    put_header(mut big_hdr, MAX_PAYLOAD_LEN + 1, 0, 1, 0, 0, 0, 0)
+    assert !frame_ok(big_hdr.view_of(), 0, MAX_PAYLOAD_LEN + HDR_LEN + 64)
+    assert decode_frame(big_hdr.view_of()) is .None
+}
+
+test "extent boundary padding wraps without dropping frames" {
+    let ext: u64 = 256
+    let cfg = WalConfig { extent_size: ext, num_extents: 4, dir: "" }
+    let ring = WalRing.new(cfg)
+    let p1 = make_payload(200, 1)
+    let p2 = make_payload(10, 2)
+    let l1 = ring.append_direct(1, 2, 1, p1)
+    assert l1 == ext
+    let l2 = ring.append_direct(2, 2, 2, p2)
+    assert l2 == ext * 2 + HDR_LEN
+    assert ring.write_lsn == l2 + HDR_LEN + 10
+    let res = recover(ring, 0, ring.flushed_lsn)
+    assert expect_clean(res.end) == ring.write_lsn
+    assert res.valid_end_lsn == ring.write_lsn
+    assert res.frame_count == 2
+    assert res.frames[0].lsn == l1 && res.frames[0].payload == p1
+    assert res.frames[1].lsn == l2 && res.frames[1].payload == p2
+}
+
+test "load_ring zero fills missing extent and recovers prefix" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tailbirdwalmiss")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let ext: u64 = 256
+        let cfg = WalConfig { extent_size: ext, num_extents: 4, dir: td.path() }
+        let run = try {
+            let disk = WalDisk.open(cfg)?
+            defer WalDisk.close(move disk)
+            let p = WalPending.new(0, ext, 65536)
+            let i: u64 = 0
+            while i < 6 {
+                i += 1
+                let _ = p.append((i % 3 + 1).to_u32(), 8, i, make_payload(60, (i % 251).to_u8()))
+            }
+            let batch = p.take_batch(0)
+            let total = disk.write_batch(batch)?
+            let expected = parse_batch_frames(batch, ext)
+            (expected, total)
+        } catch {
+            err => { fail err }
+        }
+        let (expected, total) = run
+        assert total > ext * 2
+        let ext2 = std.path.join(cfg.dir, "ext2")
+        std.sys.Fs.remove(ext2)?
+        let ring = WalDisk.load_ring(cfg)?
+        assert ring.size == ext * 4
+        assert ring.img.len() == ring.size
+        assert ring.img.byte(512) == 0
+        assert ring.img.byte(700) == 0
+        let res = recover(ring, 0, 0)
+        let (miss_at, miss_proof) = expect_corrupt(res.end)
+        assert miss_at == ext * 2
+        assert miss_proof == ext * 3
+        assert res.valid_end_lsn == ext * 2
+        let want: Vec<WalFrame> = []
+        for f in move expected {
+            if f.lsn < ext * 2 {
+                want.push(f)
+            }
+        }
+        assert want.len() > 0
+        assert res.frames == want
+        assert res.frame_count == want.len()
+        let known = recover(ring, 0, total)
+        let (bad_at, proof) = expect_corrupt(known.end)
+        assert bad_at == ext * 2
+        assert proof == total
+    }
+}
+
+test "disk wrap crash torn tail stops cleanly without stale replay" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tailbirdwalwrapcrash")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let ext: u64 = 256
+        let cfg = WalConfig { extent_size: ext, num_extents: 4, dir: td.path() }
+        let run = try {
+            let disk = WalDisk.open(cfg)?
+            defer WalDisk.close(move disk)
+            let p = WalPending.new(0, ext, 65536)
+            let expected: Vec<WalFrame> = []
+            let idx: u64 = 0
+            while p.base < 1400 {
+                idx += 1
+                let _ = p.append((idx % 4 + 1).to_u32(), 9, idx, make_payload(70, (idx % 251).to_u8()))
+                let batch = p.take_batch(0)
+                let _ = disk.write_batch(batch)?
+                let frames = parse_batch_frames(batch, ext)
+                for f in move frames {
+                    expected.push(f)
+                }
+            }
+            let total = p.base
+            let torn_p = WalPending.new(total, ext, 4096)
+            let _ = torn_p.append(9, 9, 999, make_payload(50, 9))
+            let torn_batch = torn_p.take_batch(total)
+            let torn_all = torn_batch.data.view_of()
+            let rem = ext - total % ext
+            let lead: u64 = if rem < HDR_LEN { rem } else { 0 }
+            let partial_len = lead + HDR_LEN + 20
+            let torn_vec = std.slice.to_vec(torn_all[0..partial_len])
+            let torn = WalBatch {
+                base_lsn: total
+                data: std.bytes.Bytes.from_vec(move torn_vec)
+                frame_count: 0
+            }
+            let _ = disk.write_batch(torn)?
+            (expected, total, lead)
+        } catch {
+            err => { fail err }
+        }
+        let (expected, total, lead) = run
+        assert total > ext * 4
+        let ring = WalDisk.load_ring(cfg)?
+        let start = ((total - ring.size) / ext + 1) * ext
+        assert start > total - ring.size
+        assert start <= total
+        let res = recover(ring, start, total)
+        let expected_end = total + lead + HDR_LEN
+        assert expect_clean(res.end) == expected_end
+        assert res.valid_end_lsn == expected_end
+        let want: Vec<WalFrame> = []
+        for f in move expected {
+            if f.lsn >= start && f.lsn < total {
+                want.push(f)
+            }
+        }
+        assert want.len() > 0
+        assert res.frames == want
+        assert res.frame_count == want.len()
+    }
+}
+
+test "disk trailing garbage and oversized extent are ignored" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tailbirdwaltrail")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let ext: u64 = 512
+        let cfg = WalConfig { extent_size: ext, num_extents: 2, dir: td.path() }
+        let run = try {
+            let disk = WalDisk.open(cfg)?
+            defer WalDisk.close(move disk)
+            let p = WalPending.new(0, ext, 4096)
+            let _ = p.append(1, 4, 1, make_payload(50, 1))
+            let _ = p.append(2, 4, 2, make_payload(50, 2))
+            let batch = p.take_batch(0)
+            let total = disk.write_batch(batch)?
+            let expected = parse_batch_frames(batch, ext)
+            (expected, total)
+        } catch {
+            err => { fail err }
+        }
+        let (expected, total) = run
+        assert expected.len() == 2
+        let garbage: Vec<u8> = [0xde, 0xad, 0xbe, 0xef, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc]
+        disk_patch(cfg, total, garbage)?
+        let ext1 = std.path.join(cfg.dir, "ext1")
+        let fd1 = std.sys.Fs.open(ext1, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd1)
+        let _ = std.sys.Fs.write_at(fd1, ext, garbage)?
+        std.sys.Fs.sync(fd1, .Stable)?
+        let ring = WalDisk.load_ring(cfg)?
+        assert ring.img.len() == ext * 2
+        let res = recover(ring, 0, total)
+        assert expect_clean(res.end) == total
+        assert res.valid_end_lsn == total
+        assert res.frame_count == 2
+        assert res.frames == expected
+    }
+}
+
+test "crc32c fast path matches std" {
+    let lens: Vec<u64> = [0, 1, 3, 4, 7, 8, 15, 16, 17, 44, 48, 63, 64, 65, 127, 128, 255, 256, 257, 1023, 1024, 1025, 4095, 4096, 4097, 8192, 9000]
+    for n in move lens {
+        let v = Vec.with_capacity<u8>(n)
+        let i: u64 = 0
+        while i < n {
+            v.push(((i * 31 + 7) % 251).to_u8())
+            i += 1
+        }
+        assert crc32c(v) == std.hash.crc32c(v)
+        assert crc32c_from(0, v) == std.hash.crc32c(v)
+        assert crc32c_from(0x9e3779b9u32, v) == std.hash.crc32c_from(0x9e3779b9u32, v)
+    }
+    let f = WalFrame { group: 1, term: 2, index: 3, lsn: 4, flushed: 5, payload: b"abc" }
+    let enc = encode_frame(f)
+    let h = enc[0..HDR_LEN]
+    assert header_crc(h) == std.hash.crc32c_from(std.hash.crc32c(h[8..48]), h[0..4])
+}
+
+test "disk load_ring handles zero byte oversized and missing extents" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tailbirdwalzoc")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let ext: u64 = 128
+        let cfg = WalConfig { extent_size: ext, num_extents: 3, dir: td.path() }
+        std.sys.Fs.make_dir_all(cfg.dir)?
+        let ext0 = std.path.join(cfg.dir, "ext0")
+        let ext1 = std.path.join(cfg.dir, "ext1")
+        let ext2 = std.path.join(cfg.dir, "ext2")
+        let fd0 = std.sys.Fs.open(ext0, .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move fd0)
+        std.sys.Fs.truncate(fd0, 0)?
+        std.sys.Fs.sync(fd0, .Stable)?
+        std.sys.Fs.write(ext1, make_payload(300, 7))?
+        let ring = WalDisk.load_ring(cfg)?
+        assert ring.size == 384
+        assert ring.img.len() == 384
+        let i: u64 = 0
+        while i < 128 {
+            assert ring.img.byte(i) == 0
+            assert ring.img.byte(i + 256) == 0
+            assert ring.img.byte(i + 128) == ((7 + i) % 256).to_u8()
+            i += 1
+        }
+        let res = recover(ring, 0, 0)
+        assert expect_clean(res.end) == 0
+        assert res.frame_count == 0
+        let disk = WalDisk.open(cfg)?
+        WalDisk.close(move disk)
+        assert std.sys.Fs.read(ext0)?.len() == ext
+        assert std.sys.Fs.read(ext1)?.len() == ext
+        assert std.sys.Fs.read(ext2)?.len() == ext
+        let raw0 = std.sys.Fs.read(ext0)?
+        let raw2 = std.sys.Fs.read(ext2)?
+        let j: u64 = 0
+        while j < ext {
+            assert raw0[j] == 0
+            assert raw2[j] == 0
+            j += 1
+        }
+        let ring2 = WalDisk.load_ring(cfg)?
+        assert ring2.img.len() == 384
+        let res2 = recover(ring2, 0, 0)
+        assert expect_clean(res2.end) == 0
+        assert res2.frame_count == 0
+    }
+}
+
+test "disk write_batch multi lap preserves final ring window" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tailbirdwalmlap")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let ext: u64 = 128
+        let cfg = WalConfig { extent_size: ext, num_extents: 4, dir: td.path() }
+        let size = ext * 4
+        let run = try {
+            let disk = WalDisk.open(cfg)?
+            defer WalDisk.close(move disk)
+            let p = WalPending.new(0, ext, 65536)
+            let idx: u64 = 0
+            while idx < 18 {
+                idx += 1
+                let payload = make_payload(60, (idx % 251).to_u8())
+                let _ = p.append((idx % 3 + 1).to_u32(), 4, idx, payload)
+            }
+            let batch = p.take_batch(0)
+            let data_len = batch.data.len()
+            assert data_len > size * 4
+            let expected = parse_batch_frames(batch, ext)
+            let total = disk.write_batch(batch)?
+            assert total == batch.base_lsn + data_len
+            assert total == p.base
+            (expected, total, data_len)
+        } catch {
+            err => { fail err }
+        }
+        let (expected, total, _data_len) = run
+        let ring = WalDisk.load_ring(cfg)?
+        assert ring.img.len() == size
+        let start = ((total - size) / ext + 1) * ext
+        assert start > total - size
+        assert start <= total
+        let res = recover(ring, start, total)
+        let clean_end = expect_clean(res.end)
+        assert clean_end >= total
+        assert clean_end <= start + ring.size
+        assert res.valid_end_lsn == clean_end
+        let want: Vec<WalFrame> = []
+        for f in move expected {
+            if f.lsn >= start && f.lsn < total {
+                want.push(f)
+            }
+        }
+        assert want.len() > 0
+        assert res.frames == want
+        assert res.frame_count == want.len()
+    }
+}
+
+test "disk write_batch empty batch overflow and durable boundary write" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tailbirdwalempty")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let ext: u64 = 128
+        let cfg = WalConfig { extent_size: ext, num_extents: 4, dir: td.path() }
+        let run = try {
+            let disk = WalDisk.open(cfg)?
+            defer WalDisk.close(move disk)
+            let p = WalPending.new(0, ext, 4096)
+            let _ = p.append(1, 3, 1, make_payload(50, 1))
+            let b1 = p.take_batch(0)
+            let f1 = disk.write_batch(b1)?
+            let empty = WalBatch { base_lsn: f1, data: std.bytes.Bytes.new(), frame_count: 0 }
+            let same = disk.write_batch(empty)?
+            assert same == f1
+            assert p.base == f1
+            let _ = p.append(2, 3, 2, make_payload(60, 2))
+            assert p.base > ext
+            let b2 = p.take_batch(f1)
+            let f2 = disk.write_batch(b2)?
+            assert f2 == p.base
+            let expected: Vec<WalFrame> = []
+            let e1 = parse_batch_frames(b1, ext)
+            for f in move e1 {
+                expected.push(f)
+            }
+            let e2 = parse_batch_frames(b2, ext)
+            for f in move e2 {
+                expected.push(f)
+            }
+            let v = make_payload(10, 3)
+            let bad = WalBatch {
+                base_lsn: std.u64.MAX - 5
+                data: std.bytes.Bytes.from_vec(move v)
+                frame_count: 0
+            }
+            let failed = false
+            try {
+                let _ = disk.write_batch(bad)?
+            } catch {
+                std.sys.IoError { .. } => { failed = true }
+            }
+            assert failed
+            (f2, expected)
+        } catch {
+            err => { fail err }
+        }
+        let (f2, expected) = run
+        let disk2 = WalDisk.open(cfg)?
+        WalDisk.close(move disk2)
+        let ring = WalDisk.load_ring(cfg)?
+        let res = recover(ring, 0, f2)
+        let clean_end = expect_clean(res.end)
+        assert clean_end >= f2
+        assert res.valid_end_lsn == clean_end
+        assert res.frames == expected
+        assert res.frame_count == expected.len()
+    }
+}

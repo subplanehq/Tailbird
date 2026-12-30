@@ -1,0 +1,621 @@
+namespace tailbird_proto
+
+@derive(Eq, Show)
+pub enum RequestBody {
+    ApiVersions(ApiVersionsRequest)
+    Metadata(MetadataRequest)
+    Produce(ProduceRequest)
+    Fetch(FetchRequest)
+    ListOffsets(ListOffsetsRequest)
+    OffsetCommit(OffsetCommitRequest)
+    OffsetFetch(OffsetFetchRequest)
+    FindCoordinator(FindCoordinatorRequest)
+    JoinGroup(JoinGroupRequest)
+    Heartbeat(HeartbeatRequest)
+    LeaveGroup(LeaveGroupRequest)
+    SyncGroup(SyncGroupRequest)
+    DescribeGroups(DescribeGroupsRequest)
+    ListGroups(ListGroupsRequest)
+    ConsumerGroupHeartbeat(ConsumerGroupHeartbeatRequest)
+    CreateTopics(CreateTopicsRequest)
+    DeleteTopics(DeleteTopicsRequest)
+    DeleteRecords(DeleteRecordsRequest)
+    InitProducerId(InitProducerIdRequest)
+    AddPartitionsToTxn(AddPartitionsToTxnRequest)
+    AddOffsetsToTxn(AddOffsetsToTxnRequest)
+    EndTxn(EndTxnRequest)
+    TxnOffsetCommit(TxnOffsetCommitRequest)
+    DescribeAcls(DescribeAclsRequest)
+    CreateAcls(CreateAclsRequest)
+    DeleteAcls(DeleteAclsRequest)
+    DescribeConfigs(DescribeConfigsRequest)
+    AlterConfigs(AlterConfigsRequest)
+    DescribeLogDirs(DescribeLogDirsRequest)
+    CreatePartitions(CreatePartitionsRequest)
+    DeleteGroups(DeleteGroupsRequest)
+    IncrementalAlterConfigs(IncrementalAlterConfigsRequest)
+    OffsetForLeaderEpoch(OffsetForLeaderEpochRequest)
+    ElectLeaders(ElectLeadersRequest)
+    AlterPartitionReassignments(AlterPartitionReassignmentsRequest)
+    ListPartitionReassignments(ListPartitionReassignmentsRequest)
+    OffsetDelete(OffsetDeleteRequest)
+    DescribeClientQuotas(DescribeClientQuotasRequest)
+    AlterClientQuotas(AlterClientQuotasRequest)
+    DescribeUserScramCredentials(DescribeUserScramCredentialsRequest)
+    AlterUserScramCredentials(AlterUserScramCredentialsRequest)
+    DescribeCluster(DescribeClusterRequest)
+    DescribeProducers(DescribeProducersRequest)
+    DescribeTransactions(DescribeTransactionsRequest)
+    ListTransactions(ListTransactionsRequest)
+    SaslHandshake(SaslHandshakeRequest)
+    SaslAuthenticate(SaslAuthenticateRequest)
+    ShareGroupHeartbeat(ShareGroupHeartbeatRequest)
+    ShareFetch(ShareFetchRequest)
+    ShareAcknowledge(ShareAcknowledgeRequest)
+    DescribeTopicPartitions(DescribeTopicPartitionsRequest)
+    DescribeQuorum(DescribeQuorumRequest)
+    ConsumerGroupDescribe(ConsumerGroupDescribeRequest)
+    GetTelemetrySubscriptions(GetTelemetrySubscriptionsRequest)
+    PushTelemetry(PushTelemetryRequest)
+    ShareGroupDescribe(ShareGroupDescribeRequest)
+    CreateDelegationToken(CreateDelegationTokenRequest)
+    RenewDelegationToken(RenewDelegationTokenRequest)
+    ExpireDelegationToken(ExpireDelegationTokenRequest)
+    DescribeDelegationToken(DescribeDelegationTokenRequest)
+    ListClientMetricsResources(ListClientMetricsResourcesRequest)
+    DescribeShareGroupOffsets(DescribeShareGroupOffsetsRequest)
+    AddRaftVoter(AddRaftVoterRequest)
+    RemoveRaftVoter(RemoveRaftVoterRequest)
+    AlterShareGroupOffsets(AlterShareGroupOffsetsRequest)
+    DeleteShareGroupOffsets(DeleteShareGroupOffsetsRequest)
+}
+
+@derive(Eq, Show)
+pub struct KafkaRequest {
+    pub header: RequestHeader
+    pub body: RequestBody
+}
+
+@derive(Eq, Show)
+pub enum KafkaResponse {
+    ApiVersions(ApiVersionsResponse)
+    Metadata(MetadataResponse)
+    Produce(ProduceResponse)
+    Fetch(FetchResponse)
+    ListOffsets(ListOffsetsResponse)
+    OffsetCommit(OffsetCommitResponse)
+    OffsetFetch(OffsetFetchResponse)
+    FindCoordinator(FindCoordinatorResponse)
+    JoinGroup(JoinGroupResponse)
+    Heartbeat(HeartbeatResponse)
+    LeaveGroup(LeaveGroupResponse)
+    SyncGroup(SyncGroupResponse)
+    DescribeGroups(DescribeGroupsResponse)
+    ListGroups(ListGroupsResponse)
+    ConsumerGroupHeartbeat(ConsumerGroupHeartbeatResponse)
+    CreateTopics(CreateTopicsResponse)
+    DeleteTopics(DeleteTopicsResponse)
+    DeleteRecords(DeleteRecordsResponse)
+    InitProducerId(InitProducerIdResponse)
+    AddPartitionsToTxn(AddPartitionsToTxnResponse)
+    AddOffsetsToTxn(AddOffsetsToTxnResponse)
+    EndTxn(EndTxnResponse)
+    TxnOffsetCommit(TxnOffsetCommitResponse)
+    DescribeAcls(DescribeAclsResponse)
+    CreateAcls(CreateAclsResponse)
+    DeleteAcls(DeleteAclsResponse)
+    DescribeConfigs(DescribeConfigsResponse)
+    AlterConfigs(AlterConfigsResponse)
+    DescribeLogDirs(DescribeLogDirsResponse)
+    CreatePartitions(CreatePartitionsResponse)
+    DeleteGroups(DeleteGroupsResponse)
+    IncrementalAlterConfigs(IncrementalAlterConfigsResponse)
+    OffsetForLeaderEpoch(OffsetForLeaderEpochResponse)
+    ElectLeaders(ElectLeadersResponse)
+    AlterPartitionReassignments(AlterPartitionReassignmentsResponse)
+    ListPartitionReassignments(ListPartitionReassignmentsResponse)
+    OffsetDelete(OffsetDeleteResponse)
+    DescribeClientQuotas(DescribeClientQuotasResponse)
+    AlterClientQuotas(AlterClientQuotasResponse)
+    DescribeUserScramCredentials(DescribeUserScramCredentialsResponse)
+    AlterUserScramCredentials(AlterUserScramCredentialsResponse)
+    DescribeCluster(DescribeClusterResponse)
+    DescribeProducers(DescribeProducersResponse)
+    DescribeTransactions(DescribeTransactionsResponse)
+    ListTransactions(ListTransactionsResponse)
+    SaslHandshake(SaslHandshakeResponse)
+    SaslAuthenticate(SaslAuthenticateResponse)
+    ShareGroupHeartbeat(ShareGroupHeartbeatResponse)
+    ShareFetch(ShareFetchResponse)
+    ShareAcknowledge(ShareAcknowledgeResponse)
+    DescribeTopicPartitions(DescribeTopicPartitionsResponse)
+    DescribeQuorum(DescribeQuorumResponse)
+    ConsumerGroupDescribe(ConsumerGroupDescribeResponse)
+    GetTelemetrySubscriptions(GetTelemetrySubscriptionsResponse)
+    PushTelemetry(PushTelemetryResponse)
+    ShareGroupDescribe(ShareGroupDescribeResponse)
+    CreateDelegationToken(CreateDelegationTokenResponse)
+    RenewDelegationToken(RenewDelegationTokenResponse)
+    ExpireDelegationToken(ExpireDelegationTokenResponse)
+    DescribeDelegationToken(DescribeDelegationTokenResponse)
+    ListClientMetricsResources(ListClientMetricsResourcesResponse)
+    DescribeShareGroupOffsets(DescribeShareGroupOffsetsResponse)
+    AddRaftVoter(AddRaftVoterResponse)
+    RemoveRaftVoter(RemoveRaftVoterResponse)
+    AlterShareGroupOffsets(AlterShareGroupOffsetsResponse)
+    DeleteShareGroupOffsets(DeleteShareGroupOffsetsResponse)
+}
+
+pub fn decode_request(frame: [u8]) -> KafkaRequest fails { ProtoError } {
+    let r = WireReader.new(frame)
+    let header: RequestHeader = RequestHeader.decode(mut r)?
+    let .Some(entry) = find_api_version(header.api_key) else {
+        fail ProtoError { kind: .UnsupportedApi, offset: 0 }
+    }
+    let version: i16 = header.api_version
+    if version < entry.min_version || version > entry.max_version {
+        fail ProtoError { kind: .UnsupportedVersion, offset: 0 }
+    }
+    let body: RequestBody = match header.api_key {
+        API_PRODUCE => .Produce(ProduceRequest.decode(mut r, version)?)
+        API_FETCH => .Fetch(FetchRequest.decode(mut r, version)?)
+        API_LIST_OFFSETS => .ListOffsets(ListOffsetsRequest.decode(mut r, version)?)
+        API_METADATA => .Metadata(MetadataRequest.decode(mut r, version)?)
+        API_OFFSET_COMMIT => .OffsetCommit(OffsetCommitRequest.decode(mut r, version)?)
+        API_OFFSET_FETCH => .OffsetFetch(OffsetFetchRequest.decode(mut r, version)?)
+        API_FIND_COORDINATOR => .FindCoordinator(FindCoordinatorRequest.decode(mut r, version)?)
+        API_JOIN_GROUP => .JoinGroup(JoinGroupRequest.decode(mut r, version)?)
+        API_HEARTBEAT => .Heartbeat(HeartbeatRequest.decode(mut r, version)?)
+        API_LEAVE_GROUP => .LeaveGroup(LeaveGroupRequest.decode(mut r, version)?)
+        API_SYNC_GROUP => .SyncGroup(SyncGroupRequest.decode(mut r, version)?)
+        API_DESCRIBE_GROUPS => .DescribeGroups(DescribeGroupsRequest.decode(mut r, version)?)
+        API_LIST_GROUPS => .ListGroups(ListGroupsRequest.decode(mut r, version)?)
+        API_SASL_HANDSHAKE => .SaslHandshake(SaslHandshakeRequest.decode(mut r, version)?)
+        API_API_VERSIONS => .ApiVersions(ApiVersionsRequest.decode(mut r, version)?)
+        API_CREATE_TOPICS => .CreateTopics(CreateTopicsRequest.decode(mut r, version)?)
+        API_DELETE_TOPICS => .DeleteTopics(DeleteTopicsRequest.decode(mut r, version)?)
+        API_DELETE_RECORDS => .DeleteRecords(DeleteRecordsRequest.decode(mut r, version)?)
+        API_INIT_PRODUCER_ID => .InitProducerId(InitProducerIdRequest.decode(mut r, version)?)
+        API_ADD_PARTITIONS_TO_TXN => .AddPartitionsToTxn(AddPartitionsToTxnRequest.decode(mut r, version)?)
+        API_ADD_OFFSETS_TO_TXN => .AddOffsetsToTxn(AddOffsetsToTxnRequest.decode(mut r, version)?)
+        API_END_TXN => .EndTxn(EndTxnRequest.decode(mut r, version)?)
+        API_TXN_OFFSET_COMMIT => .TxnOffsetCommit(TxnOffsetCommitRequest.decode(mut r, version)?)
+        API_DESCRIBE_ACLS => .DescribeAcls(DescribeAclsRequest.decode(mut r, version)?)
+        API_CREATE_ACLS => .CreateAcls(CreateAclsRequest.decode(mut r, version)?)
+        API_DELETE_ACLS => .DeleteAcls(DeleteAclsRequest.decode(mut r, version)?)
+        API_DESCRIBE_CONFIGS => .DescribeConfigs(DescribeConfigsRequest.decode(mut r, version)?)
+        API_ALTER_CONFIGS => .AlterConfigs(AlterConfigsRequest.decode(mut r, version)?)
+        API_DESCRIBE_LOG_DIRS => .DescribeLogDirs(DescribeLogDirsRequest.decode(mut r, version)?)
+        API_CREATE_PARTITIONS => .CreatePartitions(CreatePartitionsRequest.decode(mut r, version)?)
+        API_DELETE_GROUPS => .DeleteGroups(DeleteGroupsRequest.decode(mut r, version)?)
+        API_INCREMENTAL_ALTER_CONFIGS => .IncrementalAlterConfigs(IncrementalAlterConfigsRequest.decode(mut r, version)?)
+        API_OFFSET_FOR_LEADER_EPOCH => .OffsetForLeaderEpoch(OffsetForLeaderEpochRequest.decode(mut r, version)?)
+        API_ELECT_LEADERS => .ElectLeaders(ElectLeadersRequest.decode(mut r, version)?)
+        API_ALTER_PARTITION_REASSIGNMENTS => .AlterPartitionReassignments(AlterPartitionReassignmentsRequest.decode(mut r, version)?)
+        API_LIST_PARTITION_REASSIGNMENTS => .ListPartitionReassignments(ListPartitionReassignmentsRequest.decode(mut r, version)?)
+        API_OFFSET_DELETE => .OffsetDelete(OffsetDeleteRequest.decode(mut r, version)?)
+        API_DESCRIBE_CLIENT_QUOTAS => .DescribeClientQuotas(DescribeClientQuotasRequest.decode(mut r, version)?)
+        API_ALTER_CLIENT_QUOTAS => .AlterClientQuotas(AlterClientQuotasRequest.decode(mut r, version)?)
+        API_DESCRIBE_USER_SCRAM_CREDENTIALS => .DescribeUserScramCredentials(DescribeUserScramCredentialsRequest.decode(mut r, version)?)
+        API_ALTER_USER_SCRAM_CREDENTIALS => .AlterUserScramCredentials(AlterUserScramCredentialsRequest.decode(mut r, version)?)
+        API_DESCRIBE_CLUSTER => .DescribeCluster(DescribeClusterRequest.decode(mut r, version)?)
+        API_DESCRIBE_PRODUCERS => .DescribeProducers(DescribeProducersRequest.decode(mut r, version)?)
+        API_DESCRIBE_TRANSACTIONS => .DescribeTransactions(DescribeTransactionsRequest.decode(mut r, version)?)
+        API_LIST_TRANSACTIONS => .ListTransactions(ListTransactionsRequest.decode(mut r, version)?)
+        API_SASL_AUTHENTICATE => .SaslAuthenticate(SaslAuthenticateRequest.decode(mut r, version)?)
+        API_CONSUMER_GROUP_HEARTBEAT => .ConsumerGroupHeartbeat(ConsumerGroupHeartbeatRequest.decode(mut r, version)?)
+        API_SHARE_GROUP_HEARTBEAT => .ShareGroupHeartbeat(ShareGroupHeartbeatRequest.decode(mut r, version)?)
+        API_SHARE_FETCH => .ShareFetch(ShareFetchRequest.decode(mut r, version)?)
+        API_SHARE_ACKNOWLEDGE => .ShareAcknowledge(ShareAcknowledgeRequest.decode(mut r, version)?)
+        API_DESCRIBE_TOPIC_PARTITIONS => .DescribeTopicPartitions(DescribeTopicPartitionsRequest.decode(mut r, version)?)
+        API_DESCRIBE_QUORUM => .DescribeQuorum(DescribeQuorumRequest.decode(mut r, version)?)
+        API_CONSUMER_GROUP_DESCRIBE => .ConsumerGroupDescribe(ConsumerGroupDescribeRequest.decode(mut r, version)?)
+        API_GET_TELEMETRY_SUBSCRIPTIONS => .GetTelemetrySubscriptions(GetTelemetrySubscriptionsRequest.decode(mut r, version)?)
+        API_PUSH_TELEMETRY => .PushTelemetry(PushTelemetryRequest.decode(mut r, version)?)
+        API_SHARE_GROUP_DESCRIBE => .ShareGroupDescribe(ShareGroupDescribeRequest.decode(mut r, version)?)
+        API_CREATE_DELEGATION_TOKEN => .CreateDelegationToken(CreateDelegationTokenRequest.decode(mut r, version)?)
+        API_RENEW_DELEGATION_TOKEN => .RenewDelegationToken(RenewDelegationTokenRequest.decode(mut r, version)?)
+        API_EXPIRE_DELEGATION_TOKEN => .ExpireDelegationToken(ExpireDelegationTokenRequest.decode(mut r, version)?)
+        API_DESCRIBE_DELEGATION_TOKEN => .DescribeDelegationToken(DescribeDelegationTokenRequest.decode(mut r, version)?)
+        API_LIST_CLIENT_METRICS_RESOURCES => .ListClientMetricsResources(ListClientMetricsResourcesRequest.decode(mut r, version)?)
+        API_DESCRIBE_SHARE_GROUP_OFFSETS => .DescribeShareGroupOffsets(DescribeShareGroupOffsetsRequest.decode(mut r, version)?)
+        API_ADD_RAFT_VOTER => .AddRaftVoter(AddRaftVoterRequest.decode(mut r, version)?)
+        API_REMOVE_RAFT_VOTER => .RemoveRaftVoter(RemoveRaftVoterRequest.decode(mut r, version)?)
+        API_ALTER_SHARE_GROUP_OFFSETS => .AlterShareGroupOffsets(AlterShareGroupOffsetsRequest.decode(mut r, version)?)
+        API_DELETE_SHARE_GROUP_OFFSETS => .DeleteShareGroupOffsets(DeleteShareGroupOffsetsRequest.decode(mut r, version)?)
+        _ => fail ProtoError { kind: .UnsupportedApi, offset: 0 }
+    }
+    if r.remaining() != 0 {
+        fail ProtoError { kind: .TrailingBytes, offset: r.pos() }
+    }
+    KafkaRequest { header, body }
+}
+
+priv fn encode_request_body(body: RequestBody, mut w: WireWriter, version: i16) {
+    match body {
+        .ApiVersions(b) => b.encode(mut w, version)
+        .Metadata(b) => b.encode(mut w, version)
+        .Produce(b) => b.encode(mut w, version)
+        .Fetch(b) => b.encode(mut w, version)
+        .ListOffsets(b) => b.encode(mut w, version)
+        .OffsetCommit(b) => b.encode(mut w, version)
+        .OffsetFetch(b) => b.encode(mut w, version)
+        .FindCoordinator(b) => b.encode(mut w, version)
+        .JoinGroup(b) => b.encode(mut w, version)
+        .Heartbeat(b) => b.encode(mut w, version)
+        .LeaveGroup(b) => b.encode(mut w, version)
+        .SyncGroup(b) => b.encode(mut w, version)
+        .DescribeGroups(b) => b.encode(mut w, version)
+        .ListGroups(b) => b.encode(mut w, version)
+        .ConsumerGroupHeartbeat(b) => b.encode(mut w, version)
+        .CreateTopics(b) => b.encode(mut w, version)
+        .DeleteTopics(b) => b.encode(mut w, version)
+        .DeleteRecords(b) => b.encode(mut w, version)
+        .InitProducerId(b) => b.encode(mut w, version)
+        .AddPartitionsToTxn(b) => b.encode(mut w, version)
+        .AddOffsetsToTxn(b) => b.encode(mut w, version)
+        .EndTxn(b) => b.encode(mut w, version)
+        .TxnOffsetCommit(b) => b.encode(mut w, version)
+        .DescribeAcls(b) => b.encode(mut w, version)
+        .CreateAcls(b) => b.encode(mut w, version)
+        .DeleteAcls(b) => b.encode(mut w, version)
+        .DescribeConfigs(b) => b.encode(mut w, version)
+        .AlterConfigs(b) => b.encode(mut w, version)
+        .DescribeLogDirs(b) => b.encode(mut w, version)
+        .CreatePartitions(b) => b.encode(mut w, version)
+        .DeleteGroups(b) => b.encode(mut w, version)
+        .IncrementalAlterConfigs(b) => b.encode(mut w, version)
+        .OffsetForLeaderEpoch(b) => b.encode(mut w, version)
+        .ElectLeaders(b) => b.encode(mut w, version)
+        .AlterPartitionReassignments(b) => b.encode(mut w, version)
+        .ListPartitionReassignments(b) => b.encode(mut w, version)
+        .OffsetDelete(b) => b.encode(mut w, version)
+        .DescribeClientQuotas(b) => b.encode(mut w, version)
+        .AlterClientQuotas(b) => b.encode(mut w, version)
+        .DescribeUserScramCredentials(b) => b.encode(mut w, version)
+        .AlterUserScramCredentials(b) => b.encode(mut w, version)
+        .DescribeCluster(b) => b.encode(mut w, version)
+        .DescribeProducers(b) => b.encode(mut w, version)
+        .DescribeTransactions(b) => b.encode(mut w, version)
+        .ListTransactions(b) => b.encode(mut w, version)
+        .SaslHandshake(b) => b.encode(mut w, version)
+        .SaslAuthenticate(b) => b.encode(mut w, version)
+        .ShareGroupHeartbeat(b) => b.encode(mut w, version)
+        .ShareFetch(b) => b.encode(mut w, version)
+        .ShareAcknowledge(b) => b.encode(mut w, version)
+        .DescribeTopicPartitions(b) => b.encode(mut w, version)
+        .DescribeQuorum(b) => b.encode(mut w, version)
+        .ConsumerGroupDescribe(b) => b.encode(mut w, version)
+        .GetTelemetrySubscriptions(b) => b.encode(mut w, version)
+        .PushTelemetry(b) => b.encode(mut w, version)
+        .ShareGroupDescribe(b) => b.encode(mut w, version)
+        .CreateDelegationToken(b) => b.encode(mut w, version)
+        .RenewDelegationToken(b) => b.encode(mut w, version)
+        .ExpireDelegationToken(b) => b.encode(mut w, version)
+        .DescribeDelegationToken(b) => b.encode(mut w, version)
+        .ListClientMetricsResources(b) => b.encode(mut w, version)
+        .DescribeShareGroupOffsets(b) => b.encode(mut w, version)
+        .AddRaftVoter(b) => b.encode(mut w, version)
+        .RemoveRaftVoter(b) => b.encode(mut w, version)
+        .AlterShareGroupOffsets(b) => b.encode(mut w, version)
+        .DeleteShareGroupOffsets(b) => b.encode(mut w, version)
+    }
+}
+
+priv fn estimate_response_cap(resp: KafkaResponse) -> u64 {
+    match resp {
+        .Fetch(f) => {
+            let total: u64 = 64
+            for t in f.responses {
+                total += 32 + t.topic.len()
+                for p in t.partitions {
+                    total += 64
+                    if p.records is .Some(r) {
+                        total += r.len()
+                    }
+                }
+            }
+            total
+        }
+        .ShareFetch(f) => {
+            let total: u64 = 64
+            for t in f.responses {
+                total += 32
+                for p in t.partitions {
+                    total += 64
+                    if p.records is .Some(r) {
+                        total += r.len()
+                    }
+                }
+            }
+            total
+        }
+        .Produce(p) => {
+            let total: u64 = 64
+            for t in p.responses {
+                total += 16 + t.name.len()
+                for part in t.partitions {
+                    total += 40
+                    for e in part.record_errors {
+                        total += 12
+                        if e.message is .Some(m) {
+                            total += m.len()
+                        }
+                    }
+                    if part.error_message is .Some(m) {
+                        total += m.len()
+                    }
+                }
+            }
+            total
+        }
+        .Metadata(m) => {
+            let total: u64 = 64
+            for b in m.brokers {
+                total += 24 + b.host.len()
+                if b.rack is .Some(r) {
+                    total += r.len()
+                }
+            }
+            if m.cluster_id is .Some(c) {
+                total += c.len()
+            }
+            for t in m.topics {
+                total += 32
+                if t.name is .Some(n) {
+                    total += n.len()
+                }
+                for p in t.partitions {
+                    total += 32 + p.replica_nodes.len() * 4 + p.isr_nodes.len() * 4 + p.offline_replicas.len() * 4
+                }
+            }
+            total
+        }
+        .ApiVersions(v) => 64 + v.api_keys.len() * 8
+        _ => 128
+    }
+}
+
+priv fn estimate_request_cap(body: RequestBody) -> u64 {
+    match body {
+        .Produce(p) => {
+            let total: u64 = 96
+            for t in p.topics {
+                total += 16 + t.name.len()
+                for part in t.partitions {
+                    total += 32
+                    if part.records is .Some(r) {
+                        total += r.len()
+                    }
+                }
+            }
+            total
+        }
+        .Metadata(m) => {
+            let total: u64 = 64
+            if m.topics is .Some(ts) {
+                for t in ts {
+                    total += 16
+                    if t.name is .Some(n) {
+                        total += n.len()
+                    }
+                }
+            }
+            total
+        }
+        .Fetch(f) => {
+            let total: u64 = 96 + f.rack_id.len()
+            for t in f.topics {
+                total += 16 + t.topic.len()
+                for p in t.partitions {
+                    total += 32
+                }
+            }
+            for ft in f.forgotten_topics_data {
+                total += 16 + ft.topic.len() + ft.partitions.len() * 4
+            }
+            total
+        }
+        _ => 128
+    }
+}
+
+pub fn encode_request_payload(req: KafkaRequest) -> Vec<u8> {
+    let w = WireWriter.with_capacity(estimate_request_cap(req.body))
+    req.header.encode(mut w)
+    encode_request_body(req.body, mut w, req.header.api_version)
+    w.into_vec()
+}
+
+pub fn encode_request(req: KafkaRequest) -> Vec<u8> {
+    let w = WireWriter.with_capacity(4 + estimate_request_cap(req.body))
+    w.write_u32(0)
+    req.header.encode(mut w)
+    encode_request_body(req.body, mut w, req.header.api_version)
+    let out: Vec<u8> = w.into_vec()
+    write_be_u32_at(mut out, 0, (out.len() - 4).to_u32())
+    out
+}
+
+pub fn encode_response_body(resp: KafkaResponse, mut w: WireWriter, version: i16) {
+    match resp {
+        .ApiVersions(b) => b.encode(mut w, version)
+        .Metadata(b) => b.encode(mut w, version)
+        .Produce(b) => b.encode(mut w, version)
+        .Fetch(b) => b.encode(mut w, version)
+        .ListOffsets(b) => b.encode(mut w, version)
+        .OffsetCommit(b) => b.encode(mut w, version)
+        .OffsetFetch(b) => b.encode(mut w, version)
+        .FindCoordinator(b) => b.encode(mut w, version)
+        .JoinGroup(b) => b.encode(mut w, version)
+        .Heartbeat(b) => b.encode(mut w, version)
+        .LeaveGroup(b) => b.encode(mut w, version)
+        .SyncGroup(b) => b.encode(mut w, version)
+        .DescribeGroups(b) => b.encode(mut w, version)
+        .ListGroups(b) => b.encode(mut w, version)
+        .ConsumerGroupHeartbeat(b) => b.encode(mut w, version)
+        .CreateTopics(b) => b.encode(mut w, version)
+        .DeleteTopics(b) => b.encode(mut w, version)
+        .DeleteRecords(b) => b.encode(mut w, version)
+        .InitProducerId(b) => b.encode(mut w, version)
+        .AddPartitionsToTxn(b) => b.encode(mut w, version)
+        .AddOffsetsToTxn(b) => b.encode(mut w, version)
+        .EndTxn(b) => b.encode(mut w, version)
+        .TxnOffsetCommit(b) => b.encode(mut w, version)
+        .DescribeAcls(b) => b.encode(mut w, version)
+        .CreateAcls(b) => b.encode(mut w, version)
+        .DeleteAcls(b) => b.encode(mut w, version)
+        .DescribeConfigs(b) => b.encode(mut w, version)
+        .AlterConfigs(b) => b.encode(mut w, version)
+        .DescribeLogDirs(b) => b.encode(mut w, version)
+        .CreatePartitions(b) => b.encode(mut w, version)
+        .DeleteGroups(b) => b.encode(mut w, version)
+        .IncrementalAlterConfigs(b) => b.encode(mut w, version)
+        .OffsetForLeaderEpoch(b) => b.encode(mut w, version)
+        .ElectLeaders(b) => b.encode(mut w, version)
+        .AlterPartitionReassignments(b) => b.encode(mut w, version)
+        .ListPartitionReassignments(b) => b.encode(mut w, version)
+        .OffsetDelete(b) => b.encode(mut w, version)
+        .DescribeClientQuotas(b) => b.encode(mut w, version)
+        .AlterClientQuotas(b) => b.encode(mut w, version)
+        .DescribeUserScramCredentials(b) => b.encode(mut w, version)
+        .AlterUserScramCredentials(b) => b.encode(mut w, version)
+        .DescribeCluster(b) => b.encode(mut w, version)
+        .DescribeProducers(b) => b.encode(mut w, version)
+        .DescribeTransactions(b) => b.encode(mut w, version)
+        .ListTransactions(b) => b.encode(mut w, version)
+        .SaslHandshake(b) => b.encode(mut w, version)
+        .SaslAuthenticate(b) => b.encode(mut w, version)
+        .ShareGroupHeartbeat(b) => b.encode(mut w, version)
+        .ShareFetch(b) => b.encode(mut w, version)
+        .ShareAcknowledge(b) => b.encode(mut w, version)
+        .DescribeTopicPartitions(b) => b.encode(mut w, version)
+        .DescribeQuorum(b) => b.encode(mut w, version)
+        .ConsumerGroupDescribe(b) => b.encode(mut w, version)
+        .GetTelemetrySubscriptions(b) => b.encode(mut w, version)
+        .PushTelemetry(b) => b.encode(mut w, version)
+        .ShareGroupDescribe(b) => b.encode(mut w, version)
+        .CreateDelegationToken(b) => b.encode(mut w, version)
+        .RenewDelegationToken(b) => b.encode(mut w, version)
+        .ExpireDelegationToken(b) => b.encode(mut w, version)
+        .DescribeDelegationToken(b) => b.encode(mut w, version)
+        .ListClientMetricsResources(b) => b.encode(mut w, version)
+        .DescribeShareGroupOffsets(b) => b.encode(mut w, version)
+        .AddRaftVoter(b) => b.encode(mut w, version)
+        .RemoveRaftVoter(b) => b.encode(mut w, version)
+        .AlterShareGroupOffsets(b) => b.encode(mut w, version)
+        .DeleteShareGroupOffsets(b) => b.encode(mut w, version)
+    }
+}
+
+pub fn encode_response(correlation_id: i32, api_key: i16, api_version: i16, resp: KafkaResponse) -> Vec<u8> {
+    let w = WireWriter.with_capacity(16 + estimate_response_cap(resp))
+    w.write_u32(0)
+    let rh = ResponseHeader { correlation_id }
+    rh.encode(mut w, response_header_version(api_key, api_version))
+    encode_response_body(resp, mut w, api_version)
+    let out: Vec<u8> = w.into_vec()
+    write_be_u32_at(mut out, 0, (out.len() - 4).to_u32())
+    out
+}
+
+pub fn encode_api_versions_v0_response(correlation_id: i32, error_code: i16) -> Vec<u8> {
+    let w = WireWriter.with_capacity(256)
+    w.write_u32(0)
+    let rh = ResponseHeader { correlation_id }
+    rh.encode_v0(mut w)
+    let resp = ApiVersionsResponse { error_code, api_keys: supported_api_versions(), throttle_time_ms: 0 }
+    resp.encode(mut w, 0)
+    let out: Vec<u8> = w.into_vec()
+    write_be_u32_at(mut out, 0, (out.len() - 4).to_u32())
+    out
+}
+
+pub fn decode_response(frame: [u8], api_key: i16, api_version: i16) -> KafkaResponse fails { ProtoError } {
+    let .Some(entry) = find_api_version(api_key) else {
+        fail ProtoError { kind: .UnsupportedApi, offset: 0 }
+    }
+    if api_version < entry.min_version || api_version > entry.max_version {
+        fail ProtoError { kind: .UnsupportedVersion, offset: 0 }
+    }
+    let r = WireReader.new(frame)
+    if response_header_version(api_key, api_version) == 1 {
+        let _ = ResponseHeader.decode_v1(mut r)?
+    } else {
+        let _ = ResponseHeader.decode_v0(mut r)?
+    }
+    let version: i16 = api_version
+    let resp: KafkaResponse = match api_key {
+        API_PRODUCE => .Produce(ProduceResponse.decode(mut r, version)?)
+        API_FETCH => .Fetch(FetchResponse.decode(mut r, version)?)
+        API_LIST_OFFSETS => .ListOffsets(ListOffsetsResponse.decode(mut r, version)?)
+        API_METADATA => .Metadata(MetadataResponse.decode(mut r, version)?)
+        API_OFFSET_COMMIT => .OffsetCommit(OffsetCommitResponse.decode(mut r, version)?)
+        API_OFFSET_FETCH => .OffsetFetch(OffsetFetchResponse.decode(mut r, version)?)
+        API_FIND_COORDINATOR => .FindCoordinator(FindCoordinatorResponse.decode(mut r, version)?)
+        API_JOIN_GROUP => .JoinGroup(JoinGroupResponse.decode(mut r, version)?)
+        API_HEARTBEAT => .Heartbeat(HeartbeatResponse.decode(mut r, version)?)
+        API_LEAVE_GROUP => .LeaveGroup(LeaveGroupResponse.decode(mut r, version)?)
+        API_SYNC_GROUP => .SyncGroup(SyncGroupResponse.decode(mut r, version)?)
+        API_DESCRIBE_GROUPS => .DescribeGroups(DescribeGroupsResponse.decode(mut r, version)?)
+        API_LIST_GROUPS => .ListGroups(ListGroupsResponse.decode(mut r, version)?)
+        API_SASL_HANDSHAKE => .SaslHandshake(SaslHandshakeResponse.decode(mut r, version)?)
+        API_API_VERSIONS => .ApiVersions(ApiVersionsResponse.decode(mut r, version)?)
+        API_CREATE_TOPICS => .CreateTopics(CreateTopicsResponse.decode(mut r, version)?)
+        API_DELETE_TOPICS => .DeleteTopics(DeleteTopicsResponse.decode(mut r, version)?)
+        API_DELETE_RECORDS => .DeleteRecords(DeleteRecordsResponse.decode(mut r, version)?)
+        API_INIT_PRODUCER_ID => .InitProducerId(InitProducerIdResponse.decode(mut r, version)?)
+        API_ADD_PARTITIONS_TO_TXN => .AddPartitionsToTxn(AddPartitionsToTxnResponse.decode(mut r, version)?)
+        API_ADD_OFFSETS_TO_TXN => .AddOffsetsToTxn(AddOffsetsToTxnResponse.decode(mut r, version)?)
+        API_END_TXN => .EndTxn(EndTxnResponse.decode(mut r, version)?)
+        API_TXN_OFFSET_COMMIT => .TxnOffsetCommit(TxnOffsetCommitResponse.decode(mut r, version)?)
+        API_DESCRIBE_ACLS => .DescribeAcls(DescribeAclsResponse.decode(mut r, version)?)
+        API_CREATE_ACLS => .CreateAcls(CreateAclsResponse.decode(mut r, version)?)
+        API_DELETE_ACLS => .DeleteAcls(DeleteAclsResponse.decode(mut r, version)?)
+        API_DESCRIBE_CONFIGS => .DescribeConfigs(DescribeConfigsResponse.decode(mut r, version)?)
+        API_ALTER_CONFIGS => .AlterConfigs(AlterConfigsResponse.decode(mut r, version)?)
+        API_DESCRIBE_LOG_DIRS => .DescribeLogDirs(DescribeLogDirsResponse.decode(mut r, version)?)
+        API_CREATE_PARTITIONS => .CreatePartitions(CreatePartitionsResponse.decode(mut r, version)?)
+        API_DELETE_GROUPS => .DeleteGroups(DeleteGroupsResponse.decode(mut r, version)?)
+        API_INCREMENTAL_ALTER_CONFIGS => .IncrementalAlterConfigs(IncrementalAlterConfigsResponse.decode(mut r, version)?)
+        API_OFFSET_FOR_LEADER_EPOCH => .OffsetForLeaderEpoch(OffsetForLeaderEpochResponse.decode(mut r, version)?)
+        API_ELECT_LEADERS => .ElectLeaders(ElectLeadersResponse.decode(mut r, version)?)
+        API_ALTER_PARTITION_REASSIGNMENTS => .AlterPartitionReassignments(AlterPartitionReassignmentsResponse.decode(mut r, version)?)
+        API_LIST_PARTITION_REASSIGNMENTS => .ListPartitionReassignments(ListPartitionReassignmentsResponse.decode(mut r, version)?)
+        API_OFFSET_DELETE => .OffsetDelete(OffsetDeleteResponse.decode(mut r, version)?)
+        API_DESCRIBE_CLIENT_QUOTAS => .DescribeClientQuotas(DescribeClientQuotasResponse.decode(mut r, version)?)
+        API_ALTER_CLIENT_QUOTAS => .AlterClientQuotas(AlterClientQuotasResponse.decode(mut r, version)?)
+        API_DESCRIBE_USER_SCRAM_CREDENTIALS => .DescribeUserScramCredentials(DescribeUserScramCredentialsResponse.decode(mut r, version)?)
+        API_ALTER_USER_SCRAM_CREDENTIALS => .AlterUserScramCredentials(AlterUserScramCredentialsResponse.decode(mut r, version)?)
+        API_DESCRIBE_CLUSTER => .DescribeCluster(DescribeClusterResponse.decode(mut r, version)?)
+        API_DESCRIBE_PRODUCERS => .DescribeProducers(DescribeProducersResponse.decode(mut r, version)?)
+        API_DESCRIBE_TRANSACTIONS => .DescribeTransactions(DescribeTransactionsResponse.decode(mut r, version)?)
+        API_LIST_TRANSACTIONS => .ListTransactions(ListTransactionsResponse.decode(mut r, version)?)
+        API_SASL_AUTHENTICATE => .SaslAuthenticate(SaslAuthenticateResponse.decode(mut r, version)?)
+        API_CONSUMER_GROUP_HEARTBEAT => .ConsumerGroupHeartbeat(ConsumerGroupHeartbeatResponse.decode(mut r, version)?)
+        API_SHARE_GROUP_HEARTBEAT => .ShareGroupHeartbeat(ShareGroupHeartbeatResponse.decode(mut r, version)?)
+        API_SHARE_FETCH => .ShareFetch(ShareFetchResponse.decode(mut r, version)?)
+        API_SHARE_ACKNOWLEDGE => .ShareAcknowledge(ShareAcknowledgeResponse.decode(mut r, version)?)
+        API_DESCRIBE_TOPIC_PARTITIONS => .DescribeTopicPartitions(DescribeTopicPartitionsResponse.decode(mut r, version)?)
+        API_DESCRIBE_QUORUM => .DescribeQuorum(DescribeQuorumResponse.decode(mut r, version)?)
+        API_CONSUMER_GROUP_DESCRIBE => .ConsumerGroupDescribe(ConsumerGroupDescribeResponse.decode(mut r, version)?)
+        API_GET_TELEMETRY_SUBSCRIPTIONS => .GetTelemetrySubscriptions(GetTelemetrySubscriptionsResponse.decode(mut r, version)?)
+        API_PUSH_TELEMETRY => .PushTelemetry(PushTelemetryResponse.decode(mut r, version)?)
+        API_SHARE_GROUP_DESCRIBE => .ShareGroupDescribe(ShareGroupDescribeResponse.decode(mut r, version)?)
+        API_CREATE_DELEGATION_TOKEN => .CreateDelegationToken(CreateDelegationTokenResponse.decode(mut r, version)?)
+        API_RENEW_DELEGATION_TOKEN => .RenewDelegationToken(RenewDelegationTokenResponse.decode(mut r, version)?)
+        API_EXPIRE_DELEGATION_TOKEN => .ExpireDelegationToken(ExpireDelegationTokenResponse.decode(mut r, version)?)
+        API_DESCRIBE_DELEGATION_TOKEN => .DescribeDelegationToken(DescribeDelegationTokenResponse.decode(mut r, version)?)
+        API_LIST_CLIENT_METRICS_RESOURCES => .ListClientMetricsResources(ListClientMetricsResourcesResponse.decode(mut r, version)?)
+        API_DESCRIBE_SHARE_GROUP_OFFSETS => .DescribeShareGroupOffsets(DescribeShareGroupOffsetsResponse.decode(mut r, version)?)
+        API_ADD_RAFT_VOTER => .AddRaftVoter(AddRaftVoterResponse.decode(mut r, version)?)
+        API_REMOVE_RAFT_VOTER => .RemoveRaftVoter(RemoveRaftVoterResponse.decode(mut r, version)?)
+        API_ALTER_SHARE_GROUP_OFFSETS => .AlterShareGroupOffsets(AlterShareGroupOffsetsResponse.decode(mut r, version)?)
+        API_DELETE_SHARE_GROUP_OFFSETS => .DeleteShareGroupOffsets(DeleteShareGroupOffsetsResponse.decode(mut r, version)?)
+        _ => fail ProtoError { kind: .UnsupportedApi, offset: 0 }
+    }
+    if r.remaining() != 0 {
+        fail ProtoError { kind: .TrailingBytes, offset: r.pos() }
+    }
+    resp
+}

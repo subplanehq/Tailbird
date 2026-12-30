@@ -1,0 +1,1630 @@
+namespace tailbird_proto
+
+priv fn req_roundtrip(req: KafkaRequest) -> KafkaRequest fails { ProtoError } {
+    let framed: Vec<u8> = encode_request(req)
+    let len: u32 = frame_decode_len(framed[0..4])?
+    if len.to_u64() != framed.len() - 4 {
+        fail ProtoError { kind: .InvalidLength, offset: 0 }
+    }
+    decode_request(framed[4..])?
+}
+
+priv fn resp_roundtrip(corr: i32, key: i16, ver: i16, resp: KafkaResponse) -> KafkaResponse fails { ProtoError } {
+    let framed: Vec<u8> = encode_response(corr, key, ver, resp)
+    let len: u32 = frame_decode_len(framed[0..4])?
+    if len.to_u64() != framed.len() - 4 {
+        fail ProtoError { kind: .InvalidLength, offset: 0 }
+    }
+    decode_response(framed[4..], key, ver)?
+}
+
+test "request header v1 and v2 wire encoding" {
+    let h = RequestHeader { api_key: API_PRODUCE, api_version: 3, correlation_id: 7, client_id: .Some("c") }
+    let w = WireWriter.new()
+    h.encode_v1(mut w)
+    let b: Vec<u8> = w.into_vec()
+    let exp: Vec<u8> = b"\x00\x00\x00\x03\x00\x00\x00\x07\x00\x01c"
+    assert b == exp
+    let r = WireReader.new(b)
+    let d = RequestHeader.decode_v1(mut r)?
+    assert d == h
+    assert r.remaining() == 0
+
+    let w2 = WireWriter.new()
+    h.encode_v2(mut w2)
+    let b2: Vec<u8> = w2.into_vec()
+    let exp2: Vec<u8> = b"\x00\x00\x00\x03\x00\x00\x00\x07\x00\x01c\x00"
+    assert b2 == exp2
+    let r2 = WireReader.new(b2)
+    let d2 = RequestHeader.decode_v2(mut r2)?
+    assert d2 == h
+    assert r2.remaining() == 0
+
+    let none = RequestHeader { api_key: API_PRODUCE, api_version: 3, correlation_id: 7, client_id: .None }
+    let w3 = WireWriter.new()
+    none.encode_v1(mut w3)
+    let b3: Vec<u8> = w3.into_vec()
+    let exp3: Vec<u8> = b"\x00\x00\x00\x03\x00\x00\x00\x07\xff\xff"
+    assert b3 == exp3
+    let r3 = WireReader.new(b3)
+    let d3 = RequestHeader.decode_v1(mut r3)?
+    assert d3 == none
+}
+
+test "request header auto flexible version uses v2 tags" {
+    let h = RequestHeader { api_key: API_API_VERSIONS, api_version: 3, correlation_id: 9, client_id: .Some("c") }
+    let w = WireWriter.new()
+    h.encode(mut w)
+    let b: Vec<u8> = w.into_vec()
+    let exp: Vec<u8> = b"\x00\x12\x00\x03\x00\x00\x00\x09\x00\x01c\x00"
+    assert b == exp
+    let r = WireReader.new(b)
+    let d = RequestHeader.decode(mut r)?
+    assert d == h
+    assert r.remaining() == 0
+
+    let h1 = RequestHeader { api_key: API_PRODUCE, api_version: 8, correlation_id: 4, client_id: .None }
+    let w1 = WireWriter.new()
+    h1.encode(mut w1)
+    let b1: Vec<u8> = w1.into_vec()
+    let exp1: Vec<u8> = b"\x00\x00\x00\x08\x00\x00\x00\x04\xff\xff"
+    assert b1 == exp1
+    let r1 = WireReader.new(b1)
+    assert RequestHeader.decode(mut r1)? == h1
+}
+
+test "response header v0 and v1 wire encoding" {
+    let h = ResponseHeader { correlation_id: 16909060 }
+    let w = WireWriter.new()
+    h.encode_v0(mut w)
+    let b: Vec<u8> = w.into_vec()
+    let exp: Vec<u8> = b"\x01\x02\x03\x04"
+    assert b == exp
+    let r = WireReader.new(b)
+    assert ResponseHeader.decode_v0(mut r)? == h
+
+    let w2 = WireWriter.new()
+    h.encode_v1(mut w2)
+    let b2: Vec<u8> = w2.into_vec()
+    let exp2: Vec<u8> = b"\x01\x02\x03\x04\x00"
+    assert b2 == exp2
+    let r2 = WireReader.new(b2)
+    assert ResponseHeader.decode_v1(mut r2)? == h
+
+    let w3 = WireWriter.new()
+    h.encode(mut w3, 1)
+    let b3: Vec<u8> = w3.into_vec()
+    assert b3 == exp2
+
+    assert response_header_version(API_API_VERSIONS, 3) == 0
+    assert response_header_version(API_API_VERSIONS, 4) == 0
+    assert response_header_version(API_PRODUCE, 8) == 0
+    assert response_header_version(API_PRODUCE, 9) == 1
+    assert response_header_version(API_HEARTBEAT, 4) == 1
+    assert response_header_version(API_SASL_HANDSHAKE, 1) == 0
+}
+
+test "is_flexible_version thresholds for all APIs" {
+    assert !is_flexible_version(API_PRODUCE, 8) && is_flexible_version(API_PRODUCE, 9)
+    assert !is_flexible_version(API_FETCH, 11) && is_flexible_version(API_FETCH, 12)
+    assert !is_flexible_version(API_LIST_OFFSETS, 5) && is_flexible_version(API_LIST_OFFSETS, 6)
+    assert !is_flexible_version(API_METADATA, 8) && is_flexible_version(API_METADATA, 9)
+    assert !is_flexible_version(API_OFFSET_COMMIT, 7) && is_flexible_version(API_OFFSET_COMMIT, 8)
+    assert !is_flexible_version(API_OFFSET_FETCH, 5) && is_flexible_version(API_OFFSET_FETCH, 6)
+    assert !is_flexible_version(API_FIND_COORDINATOR, 2) && is_flexible_version(API_FIND_COORDINATOR, 3)
+    assert !is_flexible_version(API_JOIN_GROUP, 5) && is_flexible_version(API_JOIN_GROUP, 6)
+    assert !is_flexible_version(API_HEARTBEAT, 3) && is_flexible_version(API_HEARTBEAT, 4)
+    assert !is_flexible_version(API_LEAVE_GROUP, 3) && is_flexible_version(API_LEAVE_GROUP, 4)
+    assert !is_flexible_version(API_SYNC_GROUP, 3) && is_flexible_version(API_SYNC_GROUP, 4)
+    assert !is_flexible_version(API_DESCRIBE_GROUPS, 4) && is_flexible_version(API_DESCRIBE_GROUPS, 5)
+    assert !is_flexible_version(API_LIST_GROUPS, 2) && is_flexible_version(API_LIST_GROUPS, 3)
+    assert !is_flexible_version(API_SASL_HANDSHAKE, 0) && !is_flexible_version(API_SASL_HANDSHAKE, 1)
+    assert !is_flexible_version(API_API_VERSIONS, 2) && is_flexible_version(API_API_VERSIONS, 3)
+    assert !is_flexible_version(API_CREATE_TOPICS, 4) && is_flexible_version(API_CREATE_TOPICS, 5)
+    assert !is_flexible_version(API_DELETE_TOPICS, 3) && is_flexible_version(API_DELETE_TOPICS, 4)
+    assert !is_flexible_version(API_DELETE_RECORDS, 1) && is_flexible_version(API_DELETE_RECORDS, 2)
+    assert !is_flexible_version(API_INIT_PRODUCER_ID, 1) && is_flexible_version(API_INIT_PRODUCER_ID, 2)
+    assert !is_flexible_version(API_ADD_PARTITIONS_TO_TXN, 2) && is_flexible_version(API_ADD_PARTITIONS_TO_TXN, 3)
+    assert !is_flexible_version(API_ADD_OFFSETS_TO_TXN, 2) && is_flexible_version(API_ADD_OFFSETS_TO_TXN, 3)
+    assert !is_flexible_version(API_END_TXN, 2) && is_flexible_version(API_END_TXN, 3)
+    assert !is_flexible_version(API_TXN_OFFSET_COMMIT, 2) && is_flexible_version(API_TXN_OFFSET_COMMIT, 3)
+    assert !is_flexible_version(API_DESCRIBE_CONFIGS, 3) && is_flexible_version(API_DESCRIBE_CONFIGS, 4)
+    assert !is_flexible_version(API_ALTER_CONFIGS, 1) && is_flexible_version(API_ALTER_CONFIGS, 2)
+    assert !is_flexible_version(API_SASL_AUTHENTICATE, 1) && is_flexible_version(API_SASL_AUTHENTICATE, 2)
+    assert is_flexible_version(API_CONSUMER_GROUP_HEARTBEAT, 0) && is_flexible_version(API_CONSUMER_GROUP_HEARTBEAT, 1)
+    assert !is_flexible_version(API_DESCRIBE_LOG_DIRS, 1) && is_flexible_version(API_DESCRIBE_LOG_DIRS, 2)
+    assert !is_flexible_version(API_DESCRIBE_CLIENT_QUOTAS, 0) && is_flexible_version(API_DESCRIBE_CLIENT_QUOTAS, 1)
+    assert !is_flexible_version(API_ALTER_CLIENT_QUOTAS, 0) && is_flexible_version(API_ALTER_CLIENT_QUOTAS, 1)
+    assert is_flexible_version(API_DESCRIBE_PRODUCERS, 0)
+    assert is_flexible_version(API_DESCRIBE_TOPIC_PARTITIONS, 0)
+    assert is_flexible_version(API_SHARE_GROUP_HEARTBEAT, 0)
+    assert is_flexible_version(API_SHARE_FETCH, 0)
+    assert is_flexible_version(API_SHARE_ACKNOWLEDGE, 0)
+    assert !is_flexible_version(API_OFFSET_FOR_LEADER_EPOCH, 3) && is_flexible_version(API_OFFSET_FOR_LEADER_EPOCH, 4)
+    assert !is_flexible_version(API_ELECT_LEADERS, 1) && is_flexible_version(API_ELECT_LEADERS, 2)
+    assert is_flexible_version(API_ALTER_PARTITION_REASSIGNMENTS, 0)
+    assert is_flexible_version(API_LIST_PARTITION_REASSIGNMENTS, 0)
+    assert is_flexible_version(API_DESCRIBE_USER_SCRAM_CREDENTIALS, 0)
+    assert is_flexible_version(API_ALTER_USER_SCRAM_CREDENTIALS, 0)
+    assert !is_flexible_version(9999, 0)
+}
+
+test "supported api versions lists all APIs and ranges" {
+    let all = supported_api_versions()
+    assert all.len() == 66
+    assert find_api_version(API_DESCRIBE_QUORUM) == .Some(ApiVersionEntry { api_key: API_DESCRIBE_QUORUM, min_version: 0, max_version: 2 })
+    assert find_api_version(API_CONSUMER_GROUP_DESCRIBE) == .Some(ApiVersionEntry { api_key: API_CONSUMER_GROUP_DESCRIBE, min_version: 0, max_version: 1 })
+    assert find_api_version(API_GET_TELEMETRY_SUBSCRIPTIONS) == .Some(ApiVersionEntry { api_key: API_GET_TELEMETRY_SUBSCRIPTIONS, min_version: 0, max_version: 0 })
+    assert find_api_version(API_PUSH_TELEMETRY) == .Some(ApiVersionEntry { api_key: API_PUSH_TELEMETRY, min_version: 0, max_version: 0 })
+    assert find_api_version(API_SHARE_GROUP_DESCRIBE) == .Some(ApiVersionEntry { api_key: API_SHARE_GROUP_DESCRIBE, min_version: 0, max_version: 0 })
+    assert find_api_version(API_CREATE_DELEGATION_TOKEN) == .Some(ApiVersionEntry { api_key: API_CREATE_DELEGATION_TOKEN, min_version: 0, max_version: 3 })
+    assert find_api_version(API_RENEW_DELEGATION_TOKEN) == .Some(ApiVersionEntry { api_key: API_RENEW_DELEGATION_TOKEN, min_version: 0, max_version: 2 })
+    assert find_api_version(API_EXPIRE_DELEGATION_TOKEN) == .Some(ApiVersionEntry { api_key: API_EXPIRE_DELEGATION_TOKEN, min_version: 0, max_version: 2 })
+    assert find_api_version(API_DESCRIBE_DELEGATION_TOKEN) == .Some(ApiVersionEntry { api_key: API_DESCRIBE_DELEGATION_TOKEN, min_version: 0, max_version: 3 })
+    assert find_api_version(API_LIST_CLIENT_METRICS_RESOURCES) == .Some(ApiVersionEntry { api_key: API_LIST_CLIENT_METRICS_RESOURCES, min_version: 0, max_version: 0 })
+    assert find_api_version(API_DESCRIBE_SHARE_GROUP_OFFSETS) == .Some(ApiVersionEntry { api_key: API_DESCRIBE_SHARE_GROUP_OFFSETS, min_version: 0, max_version: 0 })
+    assert find_api_version(API_ADD_RAFT_VOTER) == .Some(ApiVersionEntry { api_key: API_ADD_RAFT_VOTER, min_version: 0, max_version: 0 })
+    assert find_api_version(API_REMOVE_RAFT_VOTER) == .Some(ApiVersionEntry { api_key: API_REMOVE_RAFT_VOTER, min_version: 0, max_version: 0 })
+    assert find_api_version(API_ALTER_SHARE_GROUP_OFFSETS) == .Some(ApiVersionEntry { api_key: API_ALTER_SHARE_GROUP_OFFSETS, min_version: 0, max_version: 0 })
+    assert find_api_version(API_DELETE_SHARE_GROUP_OFFSETS) == .Some(ApiVersionEntry { api_key: API_DELETE_SHARE_GROUP_OFFSETS, min_version: 0, max_version: 0 })
+    assert is_supported_version(API_ADD_RAFT_VOTER, 0)
+    assert !is_supported_version(API_ADD_RAFT_VOTER, 1)
+    assert is_supported_version(API_REMOVE_RAFT_VOTER, 0)
+    assert !is_supported_version(API_REMOVE_RAFT_VOTER, 1)
+    assert is_supported_version(API_ALTER_SHARE_GROUP_OFFSETS, 0)
+    assert !is_supported_version(API_ALTER_SHARE_GROUP_OFFSETS, 1)
+    assert is_supported_version(API_DELETE_SHARE_GROUP_OFFSETS, 0)
+    assert !is_supported_version(API_DELETE_SHARE_GROUP_OFFSETS, 1)
+    assert is_supported_version(API_CREATE_DELEGATION_TOKEN, 3)
+    assert !is_supported_version(API_CREATE_DELEGATION_TOKEN, 4)
+    assert is_supported_version(API_RENEW_DELEGATION_TOKEN, 2)
+    assert !is_supported_version(API_RENEW_DELEGATION_TOKEN, 3)
+    assert is_supported_version(API_EXPIRE_DELEGATION_TOKEN, 2)
+    assert !is_supported_version(API_EXPIRE_DELEGATION_TOKEN, 3)
+    assert is_supported_version(API_DESCRIBE_DELEGATION_TOKEN, 3)
+    assert !is_supported_version(API_DESCRIBE_DELEGATION_TOKEN, 4)
+    assert is_supported_version(API_LIST_CLIENT_METRICS_RESOURCES, 0)
+    assert !is_supported_version(API_LIST_CLIENT_METRICS_RESOURCES, 1)
+    assert is_supported_version(API_DESCRIBE_SHARE_GROUP_OFFSETS, 0)
+    assert !is_supported_version(API_DESCRIBE_SHARE_GROUP_OFFSETS, 1)
+    assert is_supported_version(API_DESCRIBE_QUORUM, 2)
+    assert !is_supported_version(API_DESCRIBE_QUORUM, 3)
+    assert is_supported_version(API_CONSUMER_GROUP_DESCRIBE, 1)
+    assert !is_supported_version(API_CONSUMER_GROUP_DESCRIBE, 2)
+    assert is_supported_version(API_GET_TELEMETRY_SUBSCRIPTIONS, 0)
+    assert is_supported_version(API_PUSH_TELEMETRY, 0)
+    assert is_supported_version(API_SHARE_GROUP_DESCRIBE, 0)
+    let p = find_api_version(API_PRODUCE)
+    assert p == .Some(ApiVersionEntry { api_key: API_PRODUCE, min_version: 3, max_version: 11 })
+    assert find_api_version(API_FETCH) == .Some(ApiVersionEntry { api_key: API_FETCH, min_version: 4, max_version: 16 })
+    assert find_api_version(API_API_VERSIONS) == .Some(ApiVersionEntry { api_key: API_API_VERSIONS, min_version: 0, max_version: 4 })
+    assert find_api_version(API_CREATE_PARTITIONS) == .Some(ApiVersionEntry { api_key: API_CREATE_PARTITIONS, min_version: 0, max_version: 3 })
+    assert find_api_version(API_DELETE_GROUPS) == .Some(ApiVersionEntry { api_key: API_DELETE_GROUPS, min_version: 0, max_version: 2 })
+    assert find_api_version(API_INCREMENTAL_ALTER_CONFIGS) == .Some(ApiVersionEntry { api_key: API_INCREMENTAL_ALTER_CONFIGS, min_version: 0, max_version: 1 })
+    assert find_api_version(API_OFFSET_DELETE) == .Some(ApiVersionEntry { api_key: API_OFFSET_DELETE, min_version: 0, max_version: 0 })
+    assert find_api_version(API_DESCRIBE_CLUSTER) == .Some(ApiVersionEntry { api_key: API_DESCRIBE_CLUSTER, min_version: 0, max_version: 1 })
+    assert find_api_version(API_SHARE_ACKNOWLEDGE) == .Some(ApiVersionEntry { api_key: API_SHARE_ACKNOWLEDGE, min_version: 0, max_version: 0 })
+    assert find_api_version(API_DESCRIBE_ACLS) == .Some(ApiVersionEntry { api_key: API_DESCRIBE_ACLS, min_version: 0, max_version: 3 })
+    assert find_api_version(API_CREATE_ACLS) == .Some(ApiVersionEntry { api_key: API_CREATE_ACLS, min_version: 0, max_version: 3 })
+    assert find_api_version(API_DELETE_ACLS) == .Some(ApiVersionEntry { api_key: API_DELETE_ACLS, min_version: 0, max_version: 3 })
+    assert find_api_version(API_DESCRIBE_TRANSACTIONS) == .Some(ApiVersionEntry { api_key: API_DESCRIBE_TRANSACTIONS, min_version: 0, max_version: 0 })
+    assert find_api_version(API_LIST_TRANSACTIONS) == .Some(ApiVersionEntry { api_key: API_LIST_TRANSACTIONS, min_version: 0, max_version: 0 })
+    assert find_api_version(API_DESCRIBE_LOG_DIRS) == .Some(ApiVersionEntry { api_key: API_DESCRIBE_LOG_DIRS, min_version: 0, max_version: 4 })
+    assert find_api_version(API_DESCRIBE_CLIENT_QUOTAS) == .Some(ApiVersionEntry { api_key: API_DESCRIBE_CLIENT_QUOTAS, min_version: 0, max_version: 1 })
+    assert find_api_version(API_ALTER_CLIENT_QUOTAS) == .Some(ApiVersionEntry { api_key: API_ALTER_CLIENT_QUOTAS, min_version: 0, max_version: 1 })
+    assert find_api_version(API_DESCRIBE_PRODUCERS) == .Some(ApiVersionEntry { api_key: API_DESCRIBE_PRODUCERS, min_version: 0, max_version: 0 })
+    assert find_api_version(API_DESCRIBE_TOPIC_PARTITIONS) == .Some(ApiVersionEntry { api_key: API_DESCRIBE_TOPIC_PARTITIONS, min_version: 0, max_version: 0 })
+    assert find_api_version(API_OFFSET_FOR_LEADER_EPOCH) == .Some(ApiVersionEntry { api_key: API_OFFSET_FOR_LEADER_EPOCH, min_version: 0, max_version: 4 })
+    assert find_api_version(API_ELECT_LEADERS) == .Some(ApiVersionEntry { api_key: API_ELECT_LEADERS, min_version: 0, max_version: 2 })
+    assert find_api_version(API_ALTER_PARTITION_REASSIGNMENTS) == .Some(ApiVersionEntry { api_key: API_ALTER_PARTITION_REASSIGNMENTS, min_version: 0, max_version: 0 })
+    assert find_api_version(API_LIST_PARTITION_REASSIGNMENTS) == .Some(ApiVersionEntry { api_key: API_LIST_PARTITION_REASSIGNMENTS, min_version: 0, max_version: 0 })
+    assert find_api_version(API_DESCRIBE_USER_SCRAM_CREDENTIALS) == .Some(ApiVersionEntry { api_key: API_DESCRIBE_USER_SCRAM_CREDENTIALS, min_version: 0, max_version: 0 })
+    assert find_api_version(API_ALTER_USER_SCRAM_CREDENTIALS) == .Some(ApiVersionEntry { api_key: API_ALTER_USER_SCRAM_CREDENTIALS, min_version: 0, max_version: 0 })
+    assert find_api_version(9999) == .None
+    assert is_supported_version(API_METADATA, 12)
+    assert is_supported_version(API_METADATA, 0)
+    assert !is_supported_version(API_METADATA, 13)
+    assert !is_supported_version(API_PRODUCE, 2)
+    assert !is_supported_version(API_PRODUCE, 12)
+    assert !is_supported_version(4242, 0)
+
+    for e in all {
+        assert find_api_version(e.api_key) is .Some(_)
+        assert is_supported_version(e.api_key, e.min_version)
+        assert is_supported_version(e.api_key, e.max_version)
+    }
+}
+
+test "api versions request v0 and v3 wire encoding" {
+    let r0 = KafkaRequest {
+        header: RequestHeader { api_key: API_API_VERSIONS, api_version: 0, correlation_id: 1, client_id: .None }
+        body: .ApiVersions(ApiVersionsRequest { client_software_name: "", client_software_version: "" })
+    }
+    let b0 = encode_request(r0)
+    let exp0: Vec<u8> = b"\x00\x00\x00\x0a\x00\x12\x00\x00\x00\x00\x00\x01\xff\xff"
+    assert b0 == exp0
+    let d0 = decode_request(b0[4..])?
+    assert d0 == r0
+
+    let req = KafkaRequest {
+        header: RequestHeader { api_key: API_API_VERSIONS, api_version: 3, correlation_id: 9, client_id: .Some("c") }
+        body: .ApiVersions(ApiVersionsRequest { client_software_name: "tailbird", client_software_version: "0.1" })
+    }
+    let b = encode_request(req)
+    let exp: Vec<u8> = b"\x00\x00\x00\x1a\x00\x12\x00\x03\x00\x00\x00\x09\x00\x01c\x00\x09tailbird\x040.1\x00"
+    assert b == exp
+    let d = decode_request(b[4..])?
+    assert d == req
+
+    let dec = req_roundtrip(req)?
+    assert dec.body is .ApiVersions(_)
+}
+
+test "api versions response header stays v0 while body is flexible" {
+    let resp = ApiVersionsResponse { error_code: 0, api_keys: [], throttle_time_ms: 5 }
+    let framed = encode_response(7, API_API_VERSIONS, 3, .ApiVersions(resp.clone()))
+    let exp: Vec<u8> = b"\x00\x00\x00\x0c\x00\x00\x00\x07\x00\x00\x01\x00\x00\x00\x05\x00"
+    assert framed == exp
+    let dec = decode_response(framed[4..], API_API_VERSIONS, 3)?
+    assert dec == .ApiVersions(resp)
+
+    let resp0 = ApiVersionsResponse { error_code: 0, api_keys: [], throttle_time_ms: 0 }
+    let framed0 = encode_response(1, API_API_VERSIONS, 0, .ApiVersions(resp0.clone()))
+    let exp0: Vec<u8> = b"\x00\x00\x00\x0a\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+    assert framed0 == exp0
+    let dec0 = decode_response(framed0[4..], API_API_VERSIONS, 0)?
+    assert dec0 == .ApiVersions(resp0)
+}
+
+test "flexible response header v1 emits tag byte" {
+    let resp = HeartbeatResponse { throttle_time_ms: 3, error_code: 0 }
+    let framed = encode_response(9, API_HEARTBEAT, 4, .Heartbeat(resp))
+    let exp: Vec<u8> = b"\x00\x00\x00\x0c\x00\x00\x00\x09\x00\x00\x00\x00\x03\x00\x00\x00"
+    assert framed == exp
+    let dec = decode_response(framed[4..], API_HEARTBEAT, 4)?
+    assert dec == .Heartbeat(resp)
+}
+
+test "api versions response roundtrip with entries" {
+    let keys: Vec<ApiVersionEntry> = []
+    keys.push(ApiVersionEntry { api_key: API_PRODUCE, min_version: 3, max_version: 11 })
+    keys.push(ApiVersionEntry { api_key: API_FETCH, min_version: 4, max_version: 16 })
+    let resp = ApiVersionsResponse { error_code: 0, api_keys: keys, throttle_time_ms: 12 }
+    let dec = resp_roundtrip(55, API_API_VERSIONS, 3, .ApiVersions(resp.clone()))?
+    assert dec == .ApiVersions(resp)
+    let dec2 = resp_roundtrip(56, API_API_VERSIONS, 0, .ApiVersions(ApiVersionsResponse { error_code: 35, api_keys: [], throttle_time_ms: 0 }))?
+    assert dec2 == .ApiVersions(ApiVersionsResponse { error_code: 35, api_keys: [], throttle_time_ms: 0 })
+}
+
+test "decode request rejects unknown api and version and trailing bytes" {
+    let raw: Vec<u8> = b"\x00\x63\x00\x00\x00\x00\x00\x01\xff\xff"
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = decode_request(raw)? } catch { ProtoError { kind, .. } => { k = kind } }
+    assert k == .UnsupportedApi
+
+    let raw2: Vec<u8> = b"\x00\x00\x00\x02\x00\x00\x00\x01\xff\xff"
+    let k2: ProtoErrorKind = .Truncated
+    try { let _ = decode_request(raw2)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .UnsupportedVersion
+
+    let req = KafkaRequest {
+        header: RequestHeader { api_key: API_HEARTBEAT, api_version: 1, correlation_id: 2, client_id: .None }
+        body: .Heartbeat(HeartbeatRequest { group_id: "g", generation_id: 1, member_id: "m" })
+    }
+    let framed = encode_request(req)
+    let extra = WireWriter.new()
+    extra.write_raw(framed[4..])
+    extra.write_u8(0)
+    let bad: Vec<u8> = extra.into_vec()
+    let k3: ProtoErrorKind = .Truncated
+    try { let _ = decode_request(bad)? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .TrailingBytes
+}
+
+test "decode request rejects truncated body" {
+    let req = KafkaRequest {
+        header: RequestHeader { api_key: API_API_VERSIONS, api_version: 3, correlation_id: 9, client_id: .Some("c") }
+        body: .ApiVersions(ApiVersionsRequest { client_software_name: "tailbird", client_software_version: "0.1" })
+    }
+    let framed = encode_request(req)
+    let payload = framed[4..framed.len() - 2]
+    let k: ProtoErrorKind = .InvalidLength
+    try { let _ = decode_request(payload)? } catch { ProtoError { kind, .. } => { k = kind } }
+    assert k == .Truncated
+}
+
+test "fetch request v12 encodes cluster id in tagged fields" {
+    let req = FetchRequest {
+        cluster_id: .Some("c")
+        replica_id: -1
+        max_wait_ms: 0
+        min_bytes: 0
+        max_bytes: 0
+        isolation_level: 0
+        session_id: 0
+        session_epoch: 0
+        topics: []
+        forgotten_topics_data: []
+        rack_id: ""
+    }
+    let w = WireWriter.new()
+    req.encode(mut w, 12)
+    let data: Vec<u8> = w.into_vec()
+    let exp: Vec<u8> = b"\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x01\x01\x01\x00\x02\x02\x63"
+    assert data == exp
+    let r = WireReader.new(data)
+    let dec = FetchRequest.decode(mut r, 12)?
+    assert r.remaining() == 0
+    assert dec == req
+
+    let none_req = FetchRequest {
+        cluster_id: .None
+        replica_id: -1
+        max_wait_ms: 0
+        min_bytes: 0
+        max_bytes: 0
+        isolation_level: 0
+        session_id: 0
+        session_epoch: 0
+        topics: []
+        forgotten_topics_data: []
+        rack_id: ""
+    }
+    let w2 = WireWriter.new()
+    none_req.encode(mut w2, 12)
+    let data2: Vec<u8> = w2.into_vec()
+    let exp2: Vec<u8> = b"\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x01\x01\x00"
+    assert data2 == exp2
+    let r2 = WireReader.new(data2)
+    assert FetchRequest.decode(mut r2, 12)? == none_req
+}
+
+test "fetch request tags skip unknown fields and reject malformed ones" {
+    let base: Vec<u8> = b"\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x01\x01"
+    let w = WireWriter.new()
+    w.write_raw(base)
+    w.write_uvarint32(2)
+    w.write_uvarint32(0)
+    w.write_uvarint32(2)
+    w.write_compact_string("c")
+    w.write_uvarint32(5)
+    w.write_uvarint32(1)
+    w.write_u8(0)
+    let with_unknown: Vec<u8> = w.into_vec()
+    let r = WireReader.new(with_unknown)
+    let dec = FetchRequest.decode(mut r, 12)?
+    assert r.remaining() == 0
+    assert dec.cluster_id == .Some("c")
+
+    let w2 = WireWriter.new()
+    w2.write_raw(base)
+    w2.write_uvarint32(2)
+    w2.write_uvarint32(5)
+    w2.write_uvarint32(1)
+    w2.write_u8(0)
+    w2.write_uvarint32(0)
+    w2.write_uvarint32(2)
+    w2.write_compact_string("c")
+    let unordered: Vec<u8> = w2.into_vec()
+    let r2 = WireReader.new(unordered)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = FetchRequest.decode(mut r2, 12)? } catch { ProtoError { kind, .. } => { k = kind } }
+    assert k == .InvalidTaggedFields
+
+    let w3 = WireWriter.new()
+    w3.write_raw(base)
+    w3.write_uvarint32(1)
+    w3.write_uvarint32(0)
+    w3.write_uvarint32(3)
+    w3.write_compact_string("c")
+    w3.write_u8(0)
+    let oversized: Vec<u8> = w3.into_vec()
+    let r3 = WireReader.new(oversized)
+    let k2: ProtoErrorKind = .Truncated
+    try { let _ = FetchRequest.decode(mut r3, 12)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .InvalidTaggedFields
+
+    let w4 = WireWriter.new()
+    w4.write_raw(base)
+    w4.write_uvarint32(1)
+    w4.write_uvarint32(0)
+    w4.write_uvarint32(0)
+    let empty_tag: Vec<u8> = w4.into_vec()
+    let r4 = WireReader.new(empty_tag)
+    let k3: ProtoErrorKind = .Truncated
+    try { let _ = FetchRequest.decode(mut r4, 12)? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .InvalidTaggedFields
+}
+
+test "decode response rejects unsupported api and version" {
+    let frame: Vec<u8> = b"\x00\x00\x00\x01"
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = decode_response(frame, 9999, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    assert k == .UnsupportedApi
+    let k2: ProtoErrorKind = .Truncated
+    try { let _ = decode_response(frame, API_PRODUCE, 12)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .UnsupportedVersion
+}
+
+test "dispatch create partitions roundtrip all versions" {
+    let versions: Vec<i16> = [0, 1, 2, 3]
+    for v in versions {
+        let assignments: Vec<CreatePartitionsAssignment> = [
+            CreatePartitionsAssignment { broker_ids: [1, 2] }
+        ]
+        let topics: Vec<CreatePartitionsTopic> = [
+            CreatePartitionsTopic { name: "orders", count: 4, assignments: .Some(assignments) },
+            CreatePartitionsTopic { name: "events", count: 2, assignments: .None }
+        ]
+        let req = KafkaRequest {
+            header: RequestHeader { api_key: API_CREATE_PARTITIONS, api_version: v, correlation_id: 21, client_id: .Some("c") }
+            body: .CreatePartitions(CreatePartitionsRequest { topics, timeout_ms: 5000, validate_only: false })
+        }
+        let dec = req_roundtrip(req)?
+        assert dec == req
+        let results: Vec<CreatePartitionsTopicResult> = [
+            CreatePartitionsTopicResult { name: "orders", error_code: 0, error_message: .None },
+            CreatePartitionsTopicResult { name: "events", error_code: 37, error_message: .Some("bad") }
+        ]
+        let resp = CreatePartitionsResponse { throttle_time_ms: 7, results }
+        let rdec = resp_roundtrip(22, API_CREATE_PARTITIONS, v, .CreatePartitions(resp.clone()))?
+        assert rdec == .CreatePartitions(resp)
+    }
+}
+
+test "dispatch delete groups roundtrip all versions" {
+    let versions: Vec<i16> = [0, 1, 2]
+    for v in versions {
+        let names: Vec<str> = ["g1", "g2"]
+        let req = KafkaRequest {
+            header: RequestHeader { api_key: API_DELETE_GROUPS, api_version: v, correlation_id: 23, client_id: .None }
+            body: .DeleteGroups(DeleteGroupsRequest { groups_names: names })
+        }
+        let dec = req_roundtrip(req)?
+        assert dec == req
+        let results: Vec<DeletableGroupResult> = [
+            DeletableGroupResult { group_id: "g1", error_code: 0 },
+            DeletableGroupResult { group_id: "g2", error_code: 69 }
+        ]
+        let resp = DeleteGroupsResponse { throttle_time_ms: 3, results }
+        let rdec = resp_roundtrip(24, API_DELETE_GROUPS, v, .DeleteGroups(resp.clone()))?
+        assert rdec == .DeleteGroups(resp)
+    }
+}
+
+test "dispatch incremental alter configs roundtrip all versions" {
+    let versions: Vec<i16> = [0, 1]
+    for v in versions {
+        let configs: Vec<IncrementalAlterableConfig> = [
+            IncrementalAlterableConfig { name: "retention.ms", config_operation: 0, value: .Some("1234") },
+            IncrementalAlterableConfig { name: "cleanup.policy", config_operation: 2, value: .Some("compact,delete") }
+        ]
+        let resources: Vec<IncrementalAlterConfigsResource> = [
+            IncrementalAlterConfigsResource { resource_type: 2, resource_name: "orders", configs }
+        ]
+        let req = KafkaRequest {
+            header: RequestHeader { api_key: API_INCREMENTAL_ALTER_CONFIGS, api_version: v, correlation_id: 25, client_id: .Some("c") }
+            body: .IncrementalAlterConfigs(IncrementalAlterConfigsRequest { resources, validate_only: false })
+        }
+        let dec = req_roundtrip(req)?
+        assert dec == req
+        let responses: Vec<AlterConfigsResourceResult> = [
+            AlterConfigsResourceResult { error_code: 0, error_message: .None, resource_type: 2, resource_name: "orders" },
+            AlterConfigsResourceResult { error_code: 40, error_message: .Some("bad"), resource_type: 2, resource_name: "other" }
+        ]
+        let resp = IncrementalAlterConfigsResponse { throttle_time_ms: 4, responses }
+        let rdec = resp_roundtrip(26, API_INCREMENTAL_ALTER_CONFIGS, v, .IncrementalAlterConfigs(resp.clone()))?
+        assert rdec == .IncrementalAlterConfigs(resp)
+    }
+}
+
+test "dispatch offset delete roundtrip" {
+    let parts: Vec<OffsetDeleteRequestPartition> = [
+        OffsetDeleteRequestPartition { partition_index: 0 },
+        OffsetDeleteRequestPartition { partition_index: 1 }
+    ]
+    let req = KafkaRequest {
+        header: RequestHeader { api_key: API_OFFSET_DELETE, api_version: 0, correlation_id: 27, client_id: .None }
+        body: .OffsetDelete(OffsetDeleteRequest {
+            group_id: "g"
+            topics: [OffsetDeleteRequestTopic { name: "t", partitions: parts }]
+        })
+    }
+    let dec = req_roundtrip(req)?
+    assert dec == req
+    let rparts: Vec<OffsetDeleteResponsePartition> = [
+        OffsetDeleteResponsePartition { partition_index: 0, error_code: 0 },
+        OffsetDeleteResponsePartition { partition_index: 1, error_code: 86 }
+    ]
+    let resp = OffsetDeleteResponse {
+        error_code: 0
+        throttle_time_ms: 9
+        topics: [OffsetDeleteResponseTopic { name: "t", partitions: rparts }]
+    }
+    let rdec = resp_roundtrip(28, API_OFFSET_DELETE, 0, .OffsetDelete(resp.clone()))?
+    assert rdec == .OffsetDelete(resp)
+}
+
+test "dispatch describe cluster roundtrip all versions" {
+    let versions: Vec<i16> = [0, 1]
+    for v in versions {
+        let endpoint: i8 = if v >= 1 { 2 } else { 1 }
+        let req = KafkaRequest {
+            header: RequestHeader { api_key: API_DESCRIBE_CLUSTER, api_version: v, correlation_id: 29, client_id: .Some("c") }
+            body: .DescribeCluster(DescribeClusterRequest {
+                include_cluster_authorized_operations: true
+                endpoint_type: endpoint
+            })
+        }
+        let dec = req_roundtrip(req)?
+        assert dec == req
+        let brokers: Vec<DescribeClusterBroker> = [
+            DescribeClusterBroker { broker_id: 1, host: "h", port: 9092, rack: .Some("r") }
+        ]
+        let resp = DescribeClusterResponse {
+            throttle_time_ms: 5
+            error_code: 0
+            error_message: .None
+            endpoint_type: endpoint
+            cluster_id: "c"
+            controller_id: 1
+            brokers
+        }
+        let rdec = resp_roundtrip(30, API_DESCRIBE_CLUSTER, v, .DescribeCluster(resp.clone()))?
+        assert rdec == .DescribeCluster(resp)
+    }
+}
+
+test "dispatch describe create delete acls roundtrip all versions" {
+    let versions: Vec<i16> = [0, 1, 2, 3]
+    for v in versions {
+        let pattern: i8 = if v >= 1 { 4 } else { 3 }
+        let dreq = KafkaRequest {
+            header: RequestHeader { api_key: API_DESCRIBE_ACLS, api_version: v, correlation_id: 31, client_id: .Some("c") }
+            body: .DescribeAcls(DescribeAclsRequest {
+                resource_type_filter: 2
+                resource_name_filter: .Some("orders")
+                pattern_type_filter: pattern
+                principal_filter: .Some("User:alice")
+                host_filter: .Some("*")
+                operation: 3
+                permission_type: 3
+            })
+        }
+        let ddec = req_roundtrip(dreq)?
+        assert ddec == dreq
+        let acls: Vec<AclDescription> = [
+            AclDescription { principal: "User:alice", host: "*", operation: 3, permission_type: 3 },
+            AclDescription { principal: "User:bob", host: "10.0.0.1", operation: 4, permission_type: 2 }
+        ]
+        let resources: Vec<DescribeAclsResource> = [
+            DescribeAclsResource { resource_type: 2, resource_name: "orders", pattern_type: pattern, acls }
+        ]
+        let dresp = DescribeAclsResponse {
+            throttle_time_ms: 2
+            error_code: 0
+            error_message: .Some("ok")
+            resources
+        }
+        let drdec = resp_roundtrip(32, API_DESCRIBE_ACLS, v, .DescribeAcls(dresp.clone()))?
+        assert drdec == .DescribeAcls(dresp)
+
+        let creq = KafkaRequest {
+            header: RequestHeader { api_key: API_CREATE_ACLS, api_version: v, correlation_id: 33, client_id: .None }
+            body: .CreateAcls(CreateAclsRequest {
+                creations: [AclCreation {
+                    resource_type: 3
+                    resource_name: "group-a"
+                    resource_pattern_type: pattern
+                    principal: "User:bob"
+                    host: "*"
+                    operation: 8
+                    permission_type: 2
+                }]
+            })
+        }
+        assert req_roundtrip(creq)? == creq
+        let cresults: Vec<AclCreationResult> = [
+            AclCreationResult { error_code: 0, error_message: .None },
+            AclCreationResult { error_code: 42, error_message: .Some("bad") }
+        ]
+        let cresp = CreateAclsResponse { throttle_time_ms: 0, results: cresults }
+        let crdec = resp_roundtrip(34, API_CREATE_ACLS, v, .CreateAcls(cresp.clone()))?
+        assert crdec == .CreateAcls(cresp)
+
+        let delreq = KafkaRequest {
+            header: RequestHeader { api_key: API_DELETE_ACLS, api_version: v, correlation_id: 35, client_id: .Some("c") }
+            body: .DeleteAcls(DeleteAclsRequest {
+                filters: [DeleteAclsFilter {
+                    resource_type_filter: 2
+                    resource_name_filter: .Some("orders")
+                    pattern_type_filter: pattern
+                    principal_filter: .Some("User:alice")
+                    host_filter: .None
+                    operation: 3
+                    permission_type: 3
+                }]
+            })
+        }
+        assert req_roundtrip(delreq)? == delreq
+        let matching: Vec<DeleteAclsMatchingAcl> = [DeleteAclsMatchingAcl {
+            error_code: 0
+            error_message: .None
+            resource_type: 2
+            resource_name: "orders"
+            pattern_type: pattern
+            principal: "User:alice"
+            host: "*"
+            operation: 3
+            permission_type: 3
+        }]
+        let fresults: Vec<DeleteAclsFilterResult> = [
+            DeleteAclsFilterResult { error_code: 0, error_message: .None, matching_acls: matching }
+        ]
+        let delresp = DeleteAclsResponse { throttle_time_ms: 1, filter_results: fresults }
+        let delrdec = resp_roundtrip(36, API_DELETE_ACLS, v, .DeleteAcls(delresp.clone()))?
+        assert delrdec == .DeleteAcls(delresp)
+    }
+}
+
+test "dispatch describe and list transactions roundtrip" {
+    let dreq = KafkaRequest {
+        header: RequestHeader { api_key: API_DESCRIBE_TRANSACTIONS, api_version: 0, correlation_id: 37, client_id: .Some("c") }
+        body: .DescribeTransactions(DescribeTransactionsRequest { transactional_ids: ["tid-a", "tid-b"] })
+    }
+    assert req_roundtrip(dreq)? == dreq
+    let topics: Vec<TransactionTopicData> = [
+        TransactionTopicData { topic: "orders", partitions: [0, 1] },
+        TransactionTopicData { topic: "events", partitions: [2] }
+    ]
+    let states: Vec<TransactionState> = [
+        TransactionState {
+            error_code: 0
+            transactional_id: "tid-a"
+            transaction_state: "Ongoing"
+            transaction_timeout_ms: 60000
+            transaction_start_time_ms: 1234
+            producer_id: 7
+            producer_epoch: 1
+            topics: topics
+        },
+        TransactionState {
+            error_code: 48
+            transactional_id: "missing"
+            transaction_state: ""
+            transaction_timeout_ms: 0
+            transaction_start_time_ms: -1
+            producer_id: -1
+            producer_epoch: -1
+            topics: []
+        }
+    ]
+    let dresp = DescribeTransactionsResponse { throttle_time_ms: 0, transaction_states: states }
+    let drdec = resp_roundtrip(38, API_DESCRIBE_TRANSACTIONS, 0, .DescribeTransactions(dresp.clone()))?
+    assert drdec == .DescribeTransactions(dresp)
+
+    let lreq = KafkaRequest {
+        header: RequestHeader { api_key: API_LIST_TRANSACTIONS, api_version: 0, correlation_id: 39, client_id: .None }
+        body: .ListTransactions(ListTransactionsRequest {
+            state_filters: ["Ongoing", "Empty"]
+            producer_id_filters: [7, 9]
+        })
+    }
+    assert req_roundtrip(lreq)? == lreq
+    let listed: Vec<ListedTransactionState> = [
+        ListedTransactionState { transactional_id: "tid-a", producer_id: 7, transaction_state: "Ongoing" }
+    ]
+    let lresp = ListTransactionsResponse {
+        throttle_time_ms: 0
+        error_code: 0
+        unknown_state_filters: ["Bogus"]
+        transaction_states: listed
+    }
+    let lrdec = resp_roundtrip(40, API_LIST_TRANSACTIONS, 0, .ListTransactions(lresp.clone()))?
+    assert lrdec == .ListTransactions(lresp)
+}
+
+test "dispatch describe log dirs roundtrip all versions" {
+    let versions: Vec<i16> = [0, 1, 2, 3, 4]
+    let partitions: Vec<i32> = [0, 2]
+    let filter_topics: Vec<DescribeLogDirsTopic> = [
+        DescribeLogDirsTopic { topic: "orders", partitions }
+    ]
+    let req = KafkaRequest {
+        header: RequestHeader { api_key: API_DESCRIBE_LOG_DIRS, api_version: 0, correlation_id: 41, client_id: .Some("c") }
+        body: .DescribeLogDirs(DescribeLogDirsRequest { topics: .Some(filter_topics) })
+    }
+    let req_all = KafkaRequest {
+        header: RequestHeader { api_key: API_DESCRIBE_LOG_DIRS, api_version: 0, correlation_id: 42, client_id: .None }
+        body: .DescribeLogDirs(DescribeLogDirsRequest { topics: .None })
+    }
+    for v in versions {
+        let mut_req = req.clone()
+        mut_req.header.api_version = v
+        assert req_roundtrip(mut_req)? == mut_req
+        let mut_all = req_all.clone()
+        mut_all.header.api_version = v
+        assert req_roundtrip(mut_all)? == mut_all
+        let parts: Vec<DescribeLogDirsPartition> = [
+            DescribeLogDirsPartition { partition_index: 0, partition_size: 128, offset_lag: 0, is_future_key: false }
+        ]
+        let topics: Vec<DescribeLogDirsResponseTopic> = [
+            DescribeLogDirsResponseTopic { name: "orders", partitions: parts }
+        ]
+        let results: Vec<DescribeLogDirsResult> = [
+            DescribeLogDirsResult {
+                error_code: 0
+                log_dir: "/tmp/tailbird-data"
+                topics
+                total_bytes: -1
+                usable_bytes: -1
+            }
+        ]
+        let resp = DescribeLogDirsResponse { throttle_time_ms: 5, error_code: 0, results }
+        let rdec = resp_roundtrip(43, API_DESCRIBE_LOG_DIRS, v, .DescribeLogDirs(resp.clone()))?
+        assert rdec == .DescribeLogDirs(resp)
+    }
+}
+
+test "dispatch client quotas roundtrip all versions" {
+    let versions: Vec<i16> = [0, 1]
+    for v in versions {
+        let components: Vec<QuotaComponentData> = [
+            QuotaComponentData { entity_type: "client-id", match_type: 1, match_value: .None }
+        ]
+        let dreq = KafkaRequest {
+            header: RequestHeader { api_key: API_DESCRIBE_CLIENT_QUOTAS, api_version: v, correlation_id: 44, client_id: .Some("c") }
+            body: .DescribeClientQuotas(DescribeClientQuotasRequest { components, strict: false })
+        }
+        assert req_roundtrip(dreq)? == dreq
+        let entity: Vec<QuotaEntityData> = [
+            QuotaEntityData { entity_type: "client-id", entity_name: .Some("vip") }
+        ]
+        let values: Vec<QuotaValueData> = [
+            QuotaValueData { key: "producer_byte_rate", value: 4096.0 },
+            QuotaValueData { key: "consumer_byte_rate", value: 512.0 }
+        ]
+        let entries: Vec<QuotaEntryData> = [QuotaEntryData { entity: entity.clone(), values }]
+        let dresp = DescribeClientQuotasResponse {
+            throttle_time_ms: 0
+            error_code: 0
+            error_message: .None
+            entries: .Some(entries)
+        }
+        let ddec = resp_roundtrip(45, API_DESCRIBE_CLIENT_QUOTAS, v, .DescribeClientQuotas(dresp.clone()))?
+        assert ddec == .DescribeClientQuotas(dresp)
+
+        let ops: Vec<AlterClientQuotasOp> = [
+            AlterClientQuotasOp { key: "producer_byte_rate", value: 4096.0, remove: false },
+            AlterClientQuotasOp { key: "consumer_byte_rate", value: 0.0, remove: true }
+        ]
+        let aentries: Vec<AlterClientQuotasEntry> = [
+            AlterClientQuotasEntry { entity: entity.clone(), ops }
+        ]
+        let areq = KafkaRequest {
+            header: RequestHeader { api_key: API_ALTER_CLIENT_QUOTAS, api_version: v, correlation_id: 46, client_id: .None }
+            body: .AlterClientQuotas(AlterClientQuotasRequest { entries: aentries, validate_only: false })
+        }
+        assert req_roundtrip(areq)? == areq
+        let aresults: Vec<AlterClientQuotasEntryResponse> = [
+            AlterClientQuotasEntryResponse { error_code: 0, error_message: .None, entity: entity.clone() },
+            AlterClientQuotasEntryResponse { error_code: 42, error_message: .Some("bad"), entity }
+        ]
+        let aresp = AlterClientQuotasResponse { throttle_time_ms: 0, entries: aresults }
+        let adec = resp_roundtrip(47, API_ALTER_CLIENT_QUOTAS, v, .AlterClientQuotas(aresp.clone()))?
+        assert adec == .AlterClientQuotas(aresp)
+    }
+}
+
+test "dispatch describe producers roundtrip" {
+    let req_parts: Vec<i32> = [0, 1]
+    let topics: Vec<DescribeProducersTopicRequest> = [
+        DescribeProducersTopicRequest { name: "orders", partition_indexes: req_parts }
+    ]
+    let req = KafkaRequest {
+        header: RequestHeader { api_key: API_DESCRIBE_PRODUCERS, api_version: 0, correlation_id: 48, client_id: .Some("c") }
+        body: .DescribeProducers(DescribeProducersRequest { topics })
+    }
+    assert req_roundtrip(req)? == req
+    let producers: Vec<ProducerState> = [
+        ProducerState {
+            producer_id: 7
+            producer_epoch: 1
+            last_sequence: 3
+            last_timestamp: 1234
+            coordinator_epoch: -1
+            current_txn_start_offset: -1
+        }
+    ]
+    let parts: Vec<DescribeProducersPartitionResponse> = [
+        DescribeProducersPartitionResponse {
+            partition_index: 0
+            error_code: 0
+            error_message: .None
+            active_producers: producers
+        }
+    ]
+    let resp_topics: Vec<DescribeProducersTopicResponse> = [
+        DescribeProducersTopicResponse { name: "orders", partitions: parts }
+    ]
+    let resp = DescribeProducersResponse { throttle_time_ms: 0, topics: resp_topics }
+    let rdec = resp_roundtrip(49, API_DESCRIBE_PRODUCERS, 0, .DescribeProducers(resp.clone()))?
+    assert rdec == .DescribeProducers(resp)
+}
+
+test "dispatch describe topic partitions roundtrip" {
+    let req_topics: Vec<DescribeTopicPartitionsTopicRequest> = [
+        DescribeTopicPartitionsTopicRequest { name: "orders" }
+    ]
+    let req = KafkaRequest {
+        header: RequestHeader { api_key: API_DESCRIBE_TOPIC_PARTITIONS, api_version: 0, correlation_id: 50, client_id: .Some("c") }
+        body: .DescribeTopicPartitions(DescribeTopicPartitionsRequest {
+            topics: req_topics
+            response_partition_limit: 2
+            cursor: .Some(TopicPartitionCursor { topic_name: "orders", partition_index: 2 })
+        })
+    }
+    assert req_roundtrip(req)? == req
+    let replicas: Vec<i32> = [1]
+    let partitions: Vec<DescribeTopicPartitionsPartitionResponse> = [
+        DescribeTopicPartitionsPartitionResponse {
+            error_code: 0
+            partition_index: 0
+            leader_id: 1
+            leader_epoch: 0
+            replica_nodes: replicas.clone()
+            isr_nodes: replicas
+            eligible_leader_replicas: .Some([])
+            last_known_elr: .Some([])
+            offline_replicas: []
+        }
+    ]
+    let resp_topics: Vec<DescribeTopicPartitionsTopicResponse> = [
+        DescribeTopicPartitionsTopicResponse {
+            error_code: 0
+            name: .Some("orders")
+            topic_id: Uuid.zero()
+            is_internal: false
+            partitions
+            topic_authorized_operations: -2147483648
+        }
+    ]
+    let resp = DescribeTopicPartitionsResponse {
+        throttle_time_ms: 0
+        topics: resp_topics
+        next_cursor: .Some(TopicPartitionCursor { topic_name: "orders", partition_index: 1 })
+    }
+    let rdec = resp_roundtrip(51, API_DESCRIBE_TOPIC_PARTITIONS, 0, .DescribeTopicPartitions(resp.clone()))?
+    assert rdec == .DescribeTopicPartitions(resp)
+    let empty = DescribeTopicPartitionsResponse { throttle_time_ms: 0, topics: [], next_cursor: .None }
+    let erec = resp_roundtrip(52, API_DESCRIBE_TOPIC_PARTITIONS, 0, .DescribeTopicPartitions(empty.clone()))?
+    assert erec == .DescribeTopicPartitions(empty)
+}
+
+test "dispatch offset for leader epoch roundtrip all versions" {
+    let versions: Vec<i16> = [0, 1, 2, 3, 4]
+    for v in versions {
+        let current_epoch: i32 = if v >= 2 { 1 } else { -1 }
+        let leader_epoch: i32 = if v >= 1 { 0 } else { -1 }
+        let req_topics: Vec<OffsetForLeaderTopic> = [
+            OffsetForLeaderTopic {
+                topic: "orders"
+                partitions: [
+                    OffsetForLeaderPartition { partition: 0, current_leader_epoch: current_epoch, leader_epoch: 5 },
+                    OffsetForLeaderPartition { partition: 2, current_leader_epoch: current_epoch, leader_epoch: 7 }
+                ]
+            },
+            OffsetForLeaderTopic { topic: "events", partitions: [] }
+        ]
+        let req = KafkaRequest {
+            header: RequestHeader { api_key: API_OFFSET_FOR_LEADER_EPOCH, api_version: v, correlation_id: 53, client_id: .Some("c") }
+            body: .OffsetForLeaderEpoch(OffsetForLeaderEpochRequest { replica_id: -2, topics: req_topics })
+        }
+        assert req_roundtrip(req)? == req
+        let parts: Vec<EpochEndOffset> = [
+            EpochEndOffset { error_code: 0, partition: 0, leader_epoch: leader_epoch, end_offset: 42 },
+            EpochEndOffset { error_code: 3, partition: 2, leader_epoch: -1, end_offset: -1 }
+        ]
+        let resp = OffsetForLeaderEpochResponse {
+            throttle_time_ms: if v >= 2 { 5 } else { 0 }
+            topics: [OffsetForLeaderTopicResult { topic: "orders", partitions: parts }]
+        }
+        let rdec = resp_roundtrip(54, API_OFFSET_FOR_LEADER_EPOCH, v, .OffsetForLeaderEpoch(resp.clone()))?
+        assert rdec == .OffsetForLeaderEpoch(resp)
+    }
+}
+
+test "dispatch elect leaders roundtrip all versions" {
+    let versions: Vec<i16> = [0, 1, 2]
+    for v in versions {
+        let election_type: i8 = if v >= 1 { 1 } else { 0 }
+        let topics: Vec<ElectLeadersTopicPartitions> = [
+            ElectLeadersTopicPartitions { topic: "orders", partitions: [0, 2] },
+            ElectLeadersTopicPartitions { topic: "events", partitions: [] }
+        ]
+        let req = KafkaRequest {
+            header: RequestHeader { api_key: API_ELECT_LEADERS, api_version: v, correlation_id: 55, client_id: .Some("c") }
+            body: .ElectLeaders(ElectLeadersRequest {
+                election_type: election_type
+                topic_partitions: .Some(topics)
+                timeout_ms: 5000
+            })
+        }
+        assert req_roundtrip(req)? == req
+        let req_all = KafkaRequest {
+            header: RequestHeader { api_key: API_ELECT_LEADERS, api_version: v, correlation_id: 56, client_id: .None }
+            body: .ElectLeaders(ElectLeadersRequest {
+                election_type: election_type
+                topic_partitions: .None
+                timeout_ms: 1000
+            })
+        }
+        assert req_roundtrip(req_all)? == req_all
+        let part_results: Vec<PartitionResult> = [
+            PartitionResult { partition_id: 0, error_code: 0, error_message: .None },
+            PartitionResult { partition_id: 2, error_code: 3, error_message: .Some("missing") }
+        ]
+        let resp = ElectLeadersResponse {
+            throttle_time_ms: 7
+            error_code: 0
+            replica_election_results: [ReplicaElectionResult { topic: "orders", partition_result: part_results }]
+        }
+        let rdec = resp_roundtrip(57, API_ELECT_LEADERS, v, .ElectLeaders(resp.clone()))?
+        assert rdec == .ElectLeaders(resp)
+    }
+}
+
+test "dispatch partition reassignments roundtrip" {
+    let req_topics: Vec<ReassignableTopic> = [
+        ReassignableTopic {
+            name: "orders"
+            partitions: [
+                ReassignablePartition { partition_index: 0, replicas: .Some([1]) },
+                ReassignablePartition { partition_index: 1, replicas: .None }
+            ]
+        },
+        ReassignableTopic { name: "events", partitions: [] }
+    ]
+    let req = KafkaRequest {
+        header: RequestHeader { api_key: API_ALTER_PARTITION_REASSIGNMENTS, api_version: 0, correlation_id: 58, client_id: .Some("c") }
+        body: .AlterPartitionReassignments(AlterPartitionReassignmentsRequest {
+            timeout_ms: 5000
+            topics: req_topics
+        })
+    }
+    assert req_roundtrip(req)? == req
+    let part_resps: Vec<ReassignablePartitionResponse> = [
+        ReassignablePartitionResponse { partition_index: 0, error_code: 0, error_message: .None },
+        ReassignablePartitionResponse { partition_index: 1, error_code: 39, error_message: .Some("bad replicas") }
+    ]
+    let resp = AlterPartitionReassignmentsResponse {
+        throttle_time_ms: 2
+        error_code: 0
+        error_message: .None
+        responses: [ReassignableTopicResponse { name: "orders", partitions: part_resps }]
+    }
+    let rdec = resp_roundtrip(59, API_ALTER_PARTITION_REASSIGNMENTS, 0, .AlterPartitionReassignments(resp.clone()))?
+    assert rdec == .AlterPartitionReassignments(resp)
+
+    let list_topics: Vec<ListPartitionReassignmentsTopics> = [
+        ListPartitionReassignmentsTopics { name: "orders", partition_indexes: [0, 1] }
+    ]
+    let lreq = KafkaRequest {
+        header: RequestHeader { api_key: API_LIST_PARTITION_REASSIGNMENTS, api_version: 0, correlation_id: 60, client_id: .None }
+        body: .ListPartitionReassignments(ListPartitionReassignmentsRequest {
+            timeout_ms: 5000
+            topics: .Some(list_topics)
+        })
+    }
+    assert req_roundtrip(lreq)? == lreq
+    let ongoing_parts: Vec<OngoingPartitionReassignment> = [
+        OngoingPartitionReassignment {
+            partition_index: 0
+            replicas: [1]
+            adding_replicas: []
+            removing_replicas: []
+        }
+    ]
+    let lresp = ListPartitionReassignmentsResponse {
+        throttle_time_ms: 4
+        error_code: 0
+        error_message: .None
+        topics: [OngoingTopicReassignment { name: "orders", partitions: ongoing_parts }]
+    }
+    let lrdec = resp_roundtrip(61, API_LIST_PARTITION_REASSIGNMENTS, 0, .ListPartitionReassignments(lresp.clone()))?
+    assert lrdec == .ListPartitionReassignments(lresp)
+    let lreq_all = KafkaRequest {
+        header: RequestHeader { api_key: API_LIST_PARTITION_REASSIGNMENTS, api_version: 0, correlation_id: 62, client_id: .None }
+        body: .ListPartitionReassignments(ListPartitionReassignmentsRequest {
+            timeout_ms: 100
+            topics: .None
+        })
+    }
+    assert req_roundtrip(lreq_all)? == lreq_all
+}
+
+test "dispatch user scram credentials roundtrip" {
+    let req_users: Vec<UserName> = [UserName { name: "alice" }, UserName { name: "bob" }]
+    let dreq = KafkaRequest {
+        header: RequestHeader { api_key: API_DESCRIBE_USER_SCRAM_CREDENTIALS, api_version: 0, correlation_id: 63, client_id: .Some("c") }
+        body: .DescribeUserScramCredentials(DescribeUserScramCredentialsRequest { users: .Some(req_users) })
+    }
+    assert req_roundtrip(dreq)? == dreq
+    let dreq_all = KafkaRequest {
+        header: RequestHeader { api_key: API_DESCRIBE_USER_SCRAM_CREDENTIALS, api_version: 0, correlation_id: 64, client_id: .None }
+        body: .DescribeUserScramCredentials(DescribeUserScramCredentialsRequest { users: .None })
+    }
+    assert req_roundtrip(dreq_all)? == dreq_all
+    let infos: Vec<CredentialInfo> = [CredentialInfo { mechanism: 1, iterations: 4096 }]
+    let dresp = DescribeUserScramCredentialsResponse {
+        throttle_time_ms: 1
+        error_code: 0
+        error_message: .None
+        results: [
+            DescribeUserScramCredentialsResult { user: "alice", error_code: 0, error_message: .None, credential_infos: infos },
+            DescribeUserScramCredentialsResult { user: "missing", error_code: 91, error_message: .Some("not found"), credential_infos: [] }
+        ]
+    }
+    let drdec = resp_roundtrip(65, API_DESCRIBE_USER_SCRAM_CREDENTIALS, 0, .DescribeUserScramCredentials(dresp.clone()))?
+    assert drdec == .DescribeUserScramCredentials(dresp)
+
+    let salt: Vec<u8> = [1, 2, 3, 4]
+    let salted: Vec<u8> = [9, 8, 7, 6]
+    let areq = KafkaRequest {
+        header: RequestHeader { api_key: API_ALTER_USER_SCRAM_CREDENTIALS, api_version: 0, correlation_id: 66, client_id: .Some("c") }
+        body: .AlterUserScramCredentials(AlterUserScramCredentialsRequest {
+            deletions: [ScramCredentialDeletion { name: "old", mechanism: 1 }]
+            upsertions: [ScramCredentialUpsertion {
+                name: "alice"
+                mechanism: 1
+                iterations: 4096
+                salt: salt
+                salted_password: salted
+            }]
+        })
+    }
+    assert req_roundtrip(areq)? == areq
+    let aresp = AlterUserScramCredentialsResponse {
+        throttle_time_ms: 3
+        results: [
+            AlterUserScramCredentialsResult { user: "old", error_code: 91, error_message: .Some("missing") },
+            AlterUserScramCredentialsResult { user: "alice", error_code: 0, error_message: .None }
+        ]
+    }
+    let ardec = resp_roundtrip(67, API_ALTER_USER_SCRAM_CREDENTIALS, 0, .AlterUserScramCredentials(aresp.clone()))?
+    assert ardec == .AlterUserScramCredentials(aresp)
+}
+
+test "dispatch describe quorum roundtrip all versions" {
+    let versions: Vec<i16> = [0, 1, 2]
+    for v in versions {
+        let req_parts: Vec<DescribeQuorumRequestPartition> = [
+            DescribeQuorumRequestPartition { partition_index: 0 },
+            DescribeQuorumRequestPartition { partition_index: 2 }
+        ]
+        let req_topics: Vec<DescribeQuorumRequestTopic> = [
+            DescribeQuorumRequestTopic { topic_name: "orders", partitions: req_parts },
+            DescribeQuorumRequestTopic { topic_name: "events", partitions: [] }
+        ]
+        let req = KafkaRequest {
+            header: RequestHeader { api_key: API_DESCRIBE_QUORUM, api_version: v, correlation_id: 70, client_id: .Some("c") }
+            body: .DescribeQuorum(DescribeQuorumRequest { topics: req_topics })
+        }
+        assert req_roundtrip(req)? == req
+        let dir_id: Uuid = if v >= 2 { Uuid.from_bytes(b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10") } else { Uuid.zero() }
+        let fetch_ts: i64 = if v >= 1 { 1234 } else { -1 }
+        let caught_ts: i64 = if v >= 1 { 1200 } else { -1 }
+        let voters: Vec<ReplicaState> = [
+            ReplicaState {
+                replica_id: 7
+                replica_directory_id: dir_id
+                log_end_offset: 42
+                last_fetch_timestamp: fetch_ts
+                last_caught_up_timestamp: caught_ts
+            }
+        ]
+        let observers: Vec<ReplicaState> = [
+            ReplicaState {
+                replica_id: 9
+                replica_directory_id: dir_id
+                log_end_offset: 20
+                last_fetch_timestamp: fetch_ts
+                last_caught_up_timestamp: caught_ts
+            }
+        ]
+        let rparts: Vec<DescribeQuorumResponsePartition> = [
+            DescribeQuorumResponsePartition {
+                partition_index: 0
+                error_code: 0
+                error_message: if v >= 2 { .Some("ok") } else { .None }
+                leader_id: 7
+                leader_epoch: 3
+                high_watermark: 40
+                current_voters: voters
+                observers: observers
+            }
+        ]
+        let rtopics: Vec<DescribeQuorumResponseTopic> = [
+            DescribeQuorumResponseTopic { topic_name: "orders", partitions: rparts }
+        ]
+        let listeners: Vec<DescribeQuorumListener> = [
+            DescribeQuorumListener { name: "PLAINTEXT", host: "localhost", port: 9092 }
+        ]
+        let nodes: Vec<DescribeQuorumNode> = if v >= 2 {
+            [DescribeQuorumNode { node_id: 7, listeners: listeners }]
+        } else {
+            []
+        }
+        let resp = DescribeQuorumResponse {
+            error_code: 0
+            error_message: if v >= 2 { .Some("fine") } else { .None }
+            topics: rtopics
+            nodes: nodes
+        }
+        let rdec = resp_roundtrip(71, API_DESCRIBE_QUORUM, v, .DescribeQuorum(resp.clone()))?
+        assert rdec == .DescribeQuorum(resp)
+    }
+}
+
+test "dispatch consumer group describe roundtrip all versions" {
+    let versions: Vec<i16> = [0, 1]
+    for v in versions {
+        let req = KafkaRequest {
+            header: RequestHeader { api_key: API_CONSUMER_GROUP_DESCRIBE, api_version: v, correlation_id: 72, client_id: .Some("c") }
+            body: .ConsumerGroupDescribe(ConsumerGroupDescribeRequest {
+                group_ids: ["g1", "g2"]
+                include_authorized_operations: true
+            })
+        }
+        assert req_roundtrip(req)? == req
+        let tps: Vec<ConsumerGroupDescribeTopicPartitions> = [
+            ConsumerGroupDescribeTopicPartitions {
+                topic_id: Uuid.from_bytes(b"\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20")
+                topic_name: "orders"
+                partitions: [0, 1]
+            }
+        ]
+        let target_tps: Vec<ConsumerGroupDescribeTopicPartitions> = [
+            ConsumerGroupDescribeTopicPartitions {
+                topic_id: Uuid.from_bytes(b"\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20")
+                topic_name: "orders"
+                partitions: [0]
+            }
+        ]
+        let members: Vec<ConsumerGroupDescribeMember> = [
+            ConsumerGroupDescribeMember {
+                member_id: "m1"
+                instance_id: .Some("inst-1")
+                rack_id: .Some("rack-a")
+                member_epoch: 7
+                client_id: "client-1"
+                client_host: "10.0.0.5"
+                subscribed_topic_names: ["orders", "events"]
+                subscribed_topic_regex: .Some("orders.*")
+                assignment: ConsumerGroupDescribeAssignment { topic_partitions: tps }
+                target_assignment: ConsumerGroupDescribeAssignment { topic_partitions: target_tps }
+                member_type: if v >= 1 { 1 } else { -1 }
+            }
+        ]
+        let groups: Vec<ConsumerGroupDescribeGroup> = [
+            ConsumerGroupDescribeGroup {
+                error_code: 0
+                error_message: .Some("ok")
+                group_id: "g1"
+                group_state: "Stable"
+                group_epoch: 9
+                assignment_epoch: 8
+                assignor_name: "range"
+                members: members
+                authorized_operations: 4096
+            },
+            ConsumerGroupDescribeGroup {
+                error_code: 69
+                error_message: .None
+                group_id: "g2"
+                group_state: ""
+                group_epoch: -1
+                assignment_epoch: -1
+                assignor_name: ""
+                members: []
+                authorized_operations: -2147483648
+            }
+        ]
+        let resp = ConsumerGroupDescribeResponse { throttle_time_ms: 12, groups: groups }
+        let rdec = resp_roundtrip(73, API_CONSUMER_GROUP_DESCRIBE, v, .ConsumerGroupDescribe(resp.clone()))?
+        assert rdec == .ConsumerGroupDescribe(resp)
+    }
+}
+
+test "dispatch telemetry subscriptions and push telemetry roundtrip" {
+    let instance_id = Uuid.from_bytes(b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10")
+    let req = KafkaRequest {
+        header: RequestHeader { api_key: API_GET_TELEMETRY_SUBSCRIPTIONS, api_version: 0, correlation_id: 74, client_id: .Some("c") }
+        body: .GetTelemetrySubscriptions(GetTelemetrySubscriptionsRequest { client_instance_id: instance_id })
+    }
+    assert req_roundtrip(req)? == req
+    let req_zero = KafkaRequest {
+        header: RequestHeader { api_key: API_GET_TELEMETRY_SUBSCRIPTIONS, api_version: 0, correlation_id: 75, client_id: .None }
+        body: .GetTelemetrySubscriptions(GetTelemetrySubscriptionsRequest { client_instance_id: Uuid.zero() })
+    }
+    assert req_roundtrip(req_zero)? == req_zero
+    let resp = GetTelemetrySubscriptionsResponse {
+        throttle_time_ms: 0
+        error_code: 0
+        client_instance_id: instance_id
+        subscription_id: 1
+        accepted_compression_types: [0, 1, 2, 3, 4]
+        push_interval_ms: 60000
+        telemetry_max_bytes: 1048576
+        delta_temporality: true
+        requested_metrics: ["metric-a", "metric-b"]
+    }
+    let rdec = resp_roundtrip(76, API_GET_TELEMETRY_SUBSCRIPTIONS, 0, .GetTelemetrySubscriptions(resp.clone()))?
+    assert rdec == .GetTelemetrySubscriptions(resp)
+
+    let push_req = KafkaRequest {
+        header: RequestHeader { api_key: API_PUSH_TELEMETRY, api_version: 0, correlation_id: 77, client_id: .Some("c") }
+        body: .PushTelemetry(PushTelemetryRequest {
+            client_instance_id: instance_id
+            subscription_id: 1
+            terminating: true
+            compression_type: 1
+            metrics: b"\xaa\xbb\xcc"
+        })
+    }
+    assert req_roundtrip(push_req)? == push_req
+    let push_req_empty = KafkaRequest {
+        header: RequestHeader { api_key: API_PUSH_TELEMETRY, api_version: 0, correlation_id: 78, client_id: .None }
+        body: .PushTelemetry(PushTelemetryRequest {
+            client_instance_id: Uuid.zero()
+            subscription_id: -1
+            terminating: false
+            compression_type: -1
+            metrics: []
+        })
+    }
+    assert req_roundtrip(push_req_empty)? == push_req_empty
+    let push_resp = PushTelemetryResponse { throttle_time_ms: 0, error_code: 0 }
+    let prdec = resp_roundtrip(79, API_PUSH_TELEMETRY, 0, .PushTelemetry(push_resp))?
+    assert prdec == .PushTelemetry(push_resp)
+    let push_err = PushTelemetryResponse { throttle_time_ms: 100, error_code: 42 }
+    let perdec = resp_roundtrip(80, API_PUSH_TELEMETRY, 0, .PushTelemetry(push_err))?
+    assert perdec == .PushTelemetry(push_err)
+}
+
+test "dispatch share group describe roundtrip" {
+    let req = KafkaRequest {
+        header: RequestHeader { api_key: API_SHARE_GROUP_DESCRIBE, api_version: 0, correlation_id: 81, client_id: .Some("c") }
+        body: .ShareGroupDescribe(ShareGroupDescribeRequest {
+            group_ids: ["sg1", "sg2"]
+            include_authorized_operations: true
+        })
+    }
+    assert req_roundtrip(req)? == req
+    let tps: Vec<ShareGroupTopicPartitions> = [
+        ShareGroupTopicPartitions {
+            topic_id: Uuid.from_bytes(b"\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20")
+            topic_name: "share-topic"
+            partitions: [0, 1]
+        }
+    ]
+    let members: Vec<ShareGroupDescribeMember> = [
+        ShareGroupDescribeMember {
+            member_id: "m1"
+            rack_id: .Some("rack-a")
+            member_epoch: 5
+            client_id: "client-1"
+            client_host: "10.0.0.5"
+            subscribed_topic_names: ["share-topic"]
+            assignment: ShareGroupAssignment { topic_partitions: tps }
+        }
+    ]
+    let groups: Vec<ShareGroupDescribeGroup> = [
+        ShareGroupDescribeGroup {
+            error_code: 0
+            error_message: .Some("ok")
+            group_id: "sg1"
+            group_state: "Stable"
+            group_epoch: 4
+            assignment_epoch: 3
+            assignor_name: "range"
+            members: members
+            authorized_operations: 4096
+        },
+        ShareGroupDescribeGroup {
+            error_code: 69
+            error_message: .None
+            group_id: "sg2"
+            group_state: ""
+            group_epoch: -1
+            assignment_epoch: -1
+            assignor_name: ""
+            members: []
+            authorized_operations: -2147483648
+        }
+    ]
+    let resp = ShareGroupDescribeResponse { throttle_time_ms: 2, groups: groups }
+    let rdec = resp_roundtrip(82, API_SHARE_GROUP_DESCRIBE, 0, .ShareGroupDescribe(resp.clone()))?
+    assert rdec == .ShareGroupDescribe(resp)
+}
+
+test "dispatch delegation token create renew expire describe roundtrip" {
+    let renewers: Vec<CreatableRenewer> = [
+        CreatableRenewer { principal_type: "User", principal_name: "alice" },
+        CreatableRenewer { principal_type: "User", principal_name: "bob" },
+    ]
+    let create_v0 = KafkaRequest {
+        header: RequestHeader { api_key: API_CREATE_DELEGATION_TOKEN, api_version: 0, correlation_id: 83, client_id: .Some("c") }
+        body: .CreateDelegationToken(CreateDelegationTokenRequest {
+            owner_principal_type: .None
+            owner_principal_name: .None
+            renewers: renewers.clone()
+            max_lifetime_ms: 60000
+        })
+    }
+    assert req_roundtrip(create_v0)? == create_v0
+    let create_v2 = KafkaRequest {
+        header: RequestHeader { api_key: API_CREATE_DELEGATION_TOKEN, api_version: 2, correlation_id: 84, client_id: .Some("c") }
+        body: .CreateDelegationToken(CreateDelegationTokenRequest {
+            owner_principal_type: .None
+            owner_principal_name: .None
+            renewers: renewers.clone()
+            max_lifetime_ms: 60000
+        })
+    }
+    assert req_roundtrip(create_v2)? == create_v2
+    let create_v3 = KafkaRequest {
+        header: RequestHeader { api_key: API_CREATE_DELEGATION_TOKEN, api_version: 3, correlation_id: 85, client_id: .Some("c") }
+        body: .CreateDelegationToken(CreateDelegationTokenRequest {
+            owner_principal_type: .Some("User")
+            owner_principal_name: .Some("alice")
+            renewers: renewers.clone()
+            max_lifetime_ms: 60000
+        })
+    }
+    assert req_roundtrip(create_v3)? == create_v3
+    let create_resp = CreateDelegationTokenResponse {
+        error_code: 0
+        principal_type: "User"
+        principal_name: "alice"
+        token_requester_principal_type: "User"
+        token_requester_principal_name: "bob"
+        issue_timestamp_ms: 1000
+        expiry_timestamp_ms: 2000
+        max_timestamp_ms: 3000
+        token_id: "token-1"
+        hmac: b"\xaa\xbb\xcc"
+        throttle_time_ms: 5
+    }
+    let create_r0 = resp_roundtrip(86, API_CREATE_DELEGATION_TOKEN, 0, .CreateDelegationToken(create_resp.clone()))?
+    assert create_r0 is .CreateDelegationToken(_)
+    let create_r3 = resp_roundtrip(87, API_CREATE_DELEGATION_TOKEN, 3, .CreateDelegationToken(create_resp.clone()))?
+    assert create_r3 == .CreateDelegationToken(create_resp)
+
+    let renew_req = KafkaRequest {
+        header: RequestHeader { api_key: API_RENEW_DELEGATION_TOKEN, api_version: 0, correlation_id: 88, client_id: .Some("c") }
+        body: .RenewDelegationToken(RenewDelegationTokenRequest { hmac: b"\x01\x02\x03", renew_period_ms: 5000 })
+    }
+    assert req_roundtrip(renew_req)? == renew_req
+    let renew_req2 = KafkaRequest {
+        header: RequestHeader { api_key: API_RENEW_DELEGATION_TOKEN, api_version: 2, correlation_id: 89, client_id: .Some("c") }
+        body: .RenewDelegationToken(RenewDelegationTokenRequest { hmac: b"\x01\x02\x03", renew_period_ms: 5000 })
+    }
+    assert req_roundtrip(renew_req2)? == renew_req2
+    let renew_resp = RenewDelegationTokenResponse { error_code: 0, expiry_timestamp_ms: 15000, throttle_time_ms: 3 }
+    let renew_r0 = resp_roundtrip(90, API_RENEW_DELEGATION_TOKEN, 0, .RenewDelegationToken(renew_resp))?
+    assert renew_r0 == .RenewDelegationToken(renew_resp)
+    let renew_r2 = resp_roundtrip(91, API_RENEW_DELEGATION_TOKEN, 2, .RenewDelegationToken(renew_resp))?
+    assert renew_r2 == .RenewDelegationToken(renew_resp)
+
+    let expire_req = KafkaRequest {
+        header: RequestHeader { api_key: API_EXPIRE_DELEGATION_TOKEN, api_version: 0, correlation_id: 92, client_id: .Some("c") }
+        body: .ExpireDelegationToken(ExpireDelegationTokenRequest { hmac: b"\x04\x05\x06", expiry_time_period_ms: 2500 })
+    }
+    assert req_roundtrip(expire_req)? == expire_req
+    let expire_req2 = KafkaRequest {
+        header: RequestHeader { api_key: API_EXPIRE_DELEGATION_TOKEN, api_version: 2, correlation_id: 93, client_id: .Some("c") }
+        body: .ExpireDelegationToken(ExpireDelegationTokenRequest { hmac: b"\x04\x05\x06", expiry_time_period_ms: 2500 })
+    }
+    assert req_roundtrip(expire_req2)? == expire_req2
+    let expire_resp = ExpireDelegationTokenResponse { error_code: 62, expiry_timestamp_ms: -1, throttle_time_ms: 4 }
+    let expire_r0 = resp_roundtrip(94, API_EXPIRE_DELEGATION_TOKEN, 0, .ExpireDelegationToken(expire_resp))?
+    assert expire_r0 == .ExpireDelegationToken(expire_resp)
+    let expire_r2 = resp_roundtrip(95, API_EXPIRE_DELEGATION_TOKEN, 2, .ExpireDelegationToken(expire_resp))?
+    assert expire_r2 == .ExpireDelegationToken(expire_resp)
+
+    let desc_req = KafkaRequest {
+        header: RequestHeader { api_key: API_DESCRIBE_DELEGATION_TOKEN, api_version: 0, correlation_id: 96, client_id: .Some("c") }
+        body: .DescribeDelegationToken(DescribeDelegationTokenRequest { owners: .None })
+    }
+    assert req_roundtrip(desc_req)? == desc_req
+    let owners: Vec<DescribeDelegationTokenOwner> = [
+        DescribeDelegationTokenOwner { principal_type: "User", principal_name: "alice" },
+    ]
+    let desc_req3 = KafkaRequest {
+        header: RequestHeader { api_key: API_DESCRIBE_DELEGATION_TOKEN, api_version: 3, correlation_id: 97, client_id: .Some("c") }
+        body: .DescribeDelegationToken(DescribeDelegationTokenRequest { owners: .Some(owners) })
+    }
+    assert req_roundtrip(desc_req3)? == desc_req3
+    let desc_renewers: Vec<DescribedDelegationTokenRenewer> = [
+        DescribedDelegationTokenRenewer { principal_type: "User", principal_name: "bob" },
+    ]
+    let tokens: Vec<DescribedDelegationToken> = [
+        DescribedDelegationToken {
+            principal_type: "User"
+            principal_name: "alice"
+            token_requester_principal_type: "User"
+            token_requester_principal_name: "bob"
+            issue_timestamp: 1000
+            expiry_timestamp: 2000
+            max_timestamp: 3000
+            token_id: "token-1"
+            hmac: b"\xde\xad\xbe\xef"
+            renewers: desc_renewers
+        },
+    ]
+    let desc_resp = DescribeDelegationTokenResponse { error_code: 0, tokens: tokens, throttle_time_ms: 6 }
+    let desc_r0 = resp_roundtrip(98, API_DESCRIBE_DELEGATION_TOKEN, 0, .DescribeDelegationToken(desc_resp.clone()))?
+    assert desc_r0 is .DescribeDelegationToken(_)
+    let desc_r3 = resp_roundtrip(99, API_DESCRIBE_DELEGATION_TOKEN, 3, .DescribeDelegationToken(desc_resp.clone()))?
+    assert desc_r3 == .DescribeDelegationToken(desc_resp)
+}
+
+test "dispatch list client metrics and share group offsets roundtrip" {
+    let metrics_req = KafkaRequest {
+        header: RequestHeader { api_key: API_LIST_CLIENT_METRICS_RESOURCES, api_version: 0, correlation_id: 100, client_id: .Some("c") }
+        body: .ListClientMetricsResources(ListClientMetricsResourcesRequest {})
+    }
+    assert req_roundtrip(metrics_req)? == metrics_req
+    let resources: Vec<ClientMetricsResource> = [
+        ClientMetricsResource { name: "r1" },
+        ClientMetricsResource { name: "r2" },
+    ]
+    let metrics_resp = ListClientMetricsResourcesResponse {
+        throttle_time_ms: 0
+        error_code: 0
+        client_metrics_resources: resources
+    }
+    let mdec = resp_roundtrip(101, API_LIST_CLIENT_METRICS_RESOURCES, 0, .ListClientMetricsResources(metrics_resp.clone()))?
+    assert mdec == .ListClientMetricsResources(metrics_resp)
+
+    let partitions: Vec<i32> = [0, 1]
+    let topics: Vec<DescribeShareGroupOffsetsRequestTopic> = [
+        DescribeShareGroupOffsetsRequestTopic { topic_name: "share-topic", partitions: partitions }
+    ]
+    let groups: Vec<DescribeShareGroupOffsetsRequestGroup> = [
+        DescribeShareGroupOffsetsRequestGroup { group_id: "sg1", topics: topics }
+    ]
+    let offsets_req = KafkaRequest {
+        header: RequestHeader { api_key: API_DESCRIBE_SHARE_GROUP_OFFSETS, api_version: 0, correlation_id: 102, client_id: .Some("c") }
+        body: .DescribeShareGroupOffsets(DescribeShareGroupOffsetsRequest { groups: groups })
+    }
+    assert req_roundtrip(offsets_req)? == offsets_req
+    let parts: Vec<DescribeShareGroupOffsetsResponsePartition> = [
+        DescribeShareGroupOffsetsResponsePartition {
+            partition_index: 0
+            start_offset: 7
+            leader_epoch: 2
+            error_code: 0
+            error_message: .None
+        },
+    ]
+    let resp_topics: Vec<DescribeShareGroupOffsetsResponseTopic> = [
+        DescribeShareGroupOffsetsResponseTopic {
+            topic_name: "share-topic"
+            topic_id: Uuid.from_bytes(b"\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20")
+            partitions: parts
+        },
+    ]
+    let resp_groups: Vec<DescribeShareGroupOffsetsResponseGroup> = [
+        DescribeShareGroupOffsetsResponseGroup { group_id: "sg1", responses: resp_topics },
+    ]
+    let offsets_resp = DescribeShareGroupOffsetsResponse { throttle_time_ms: 0, groups: resp_groups }
+    let odec = resp_roundtrip(103, API_DESCRIBE_SHARE_GROUP_OFFSETS, 0, .DescribeShareGroupOffsets(offsets_resp.clone()))?
+    assert odec == .DescribeShareGroupOffsets(offsets_resp)
+}
+
+test "dispatch raft voter and share group offset write apis roundtrip" {
+    let add_listeners: Vec<RaftVoterListener> = [
+        RaftVoterListener { name: "PLAINTEXT", host: "node2", port: 9092 },
+        RaftVoterListener { name: "CONTROLLER", host: "node2", port: 9093 },
+    ]
+    let add_req = KafkaRequest {
+        header: RequestHeader { api_key: API_ADD_RAFT_VOTER, api_version: 0, correlation_id: 104, client_id: .Some("c") }
+        body: .AddRaftVoter(AddRaftVoterRequest {
+            cluster_id: .Some("tailbird-cluster-1")
+            timeout_ms: 5000
+            voter_id: 2
+            voter_directory_id: Uuid.from_bytes(b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10")
+            listeners: add_listeners
+        })
+    }
+    assert req_roundtrip(add_req)? == add_req
+    let add_resp = AddRaftVoterResponse { throttle_time_ms: 3, error_code: 0, error_message: .None }
+    let add_dec = resp_roundtrip(105, API_ADD_RAFT_VOTER, 0, .AddRaftVoter(add_resp.clone()))?
+    assert add_dec == .AddRaftVoter(add_resp)
+
+    let remove_req = KafkaRequest {
+        header: RequestHeader { api_key: API_REMOVE_RAFT_VOTER, api_version: 0, correlation_id: 106, client_id: .Some("c") }
+        body: .RemoveRaftVoter(RemoveRaftVoterRequest {
+            cluster_id: .None
+            timeout_ms: 3000
+            voter_id: 2
+            voter_directory_id: Uuid.zero()
+        })
+    }
+    assert req_roundtrip(remove_req)? == remove_req
+    let remove_resp = RemoveRaftVoterResponse { throttle_time_ms: 4, error_code: 121, error_message: .Some("voter not found") }
+    let remove_dec = resp_roundtrip(107, API_REMOVE_RAFT_VOTER, 0, .RemoveRaftVoter(remove_resp.clone()))?
+    assert remove_dec == .RemoveRaftVoter(remove_resp)
+
+    let alter_parts: Vec<AlterShareGroupOffsetsRequestPartition> = [
+        AlterShareGroupOffsetsRequestPartition { partition_index: 0, start_offset: 10 },
+        AlterShareGroupOffsetsRequestPartition { partition_index: 2, start_offset: -1 },
+    ]
+    let alter_topics: Vec<AlterShareGroupOffsetsRequestTopic> = [
+        AlterShareGroupOffsetsRequestTopic { topic_name: "share-topic", partitions: alter_parts },
+    ]
+    let alter_req = KafkaRequest {
+        header: RequestHeader { api_key: API_ALTER_SHARE_GROUP_OFFSETS, api_version: 0, correlation_id: 108, client_id: .Some("c") }
+        body: .AlterShareGroupOffsets(AlterShareGroupOffsetsRequest {
+            group_id: "sg1"
+            topics: alter_topics
+        })
+    }
+    assert req_roundtrip(alter_req)? == alter_req
+    let alter_resp_parts: Vec<AlterShareGroupOffsetsResponsePartition> = [
+        AlterShareGroupOffsetsResponsePartition { partition_index: 0, error_code: 0, error_message: .None },
+        AlterShareGroupOffsetsResponsePartition { partition_index: 2, error_code: 42, error_message: .Some("bad offset") },
+    ]
+    let alter_resp_topics: Vec<AlterShareGroupOffsetsResponseTopic> = [
+        AlterShareGroupOffsetsResponseTopic {
+            topic_name: "share-topic"
+            topic_id: Uuid.from_bytes(b"\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20")
+            partitions: alter_resp_parts
+        },
+    ]
+    let alter_resp = AlterShareGroupOffsetsResponse {
+        throttle_time_ms: 5
+        error_code: 0
+        error_message: .None
+        responses: alter_resp_topics
+    }
+    let alter_dec = resp_roundtrip(109, API_ALTER_SHARE_GROUP_OFFSETS, 0, .AlterShareGroupOffsets(alter_resp.clone()))?
+    assert alter_dec == .AlterShareGroupOffsets(alter_resp)
+
+    let del_topics: Vec<DeleteShareGroupOffsetsRequestTopic> = [
+        DeleteShareGroupOffsetsRequestTopic { topic_name: "share-topic" },
+        DeleteShareGroupOffsetsRequestTopic { topic_name: "other-topic" },
+    ]
+    let delete_req = KafkaRequest {
+        header: RequestHeader { api_key: API_DELETE_SHARE_GROUP_OFFSETS, api_version: 0, correlation_id: 110, client_id: .Some("c") }
+        body: .DeleteShareGroupOffsets(DeleteShareGroupOffsetsRequest {
+            group_id: "sg1"
+            topics: del_topics
+        })
+    }
+    assert req_roundtrip(delete_req)? == delete_req
+    let del_resp_topics: Vec<DeleteShareGroupOffsetsResponseTopic> = [
+        DeleteShareGroupOffsetsResponseTopic {
+            topic_name: "share-topic"
+            topic_id: Uuid.from_bytes(b"\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20")
+            error_code: 0
+            error_message: .None
+        },
+        DeleteShareGroupOffsetsResponseTopic {
+            topic_name: "other-topic"
+            topic_id: Uuid.zero()
+            error_code: 3
+            error_message: .Some("unknown topic")
+        },
+    ]
+    let delete_resp = DeleteShareGroupOffsetsResponse {
+        throttle_time_ms: 6
+        error_code: 0
+        error_message: .None
+        responses: del_resp_topics
+    }
+    let delete_dec = resp_roundtrip(111, API_DELETE_SHARE_GROUP_OFFSETS, 0, .DeleteShareGroupOffsets(delete_resp.clone()))?
+    assert delete_dec == .DeleteShareGroupOffsets(delete_resp)
+}

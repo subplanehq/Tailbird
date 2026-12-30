@@ -1,0 +1,901 @@
+namespace tailbird_sim
+
+fn assert_planted_bug_caught(bug: PlantedBug, expected: SafetyViolation) {
+    let seen: u64 = 0
+    let seed: u64 = 0
+    while seed < 25 {
+        let r = run_simulation(seed, 60, bug)
+        if r.violation == expected {
+            assert r.violation_detail.len() > 0
+            seen += 1
+        }
+        seed += 1
+    }
+    assert seen == 25
+}
+
+test "version and exported constant" {
+    assert version() == "0.1.0"
+    assert SIM_VERSION == "0.1.0"
+}
+
+test "prng is deterministic and well behaved" {
+    let a = Rng.new(42)
+    let b = Rng.new(42)
+    let i: u64 = 0
+    while i < 32 {
+        assert a.next_u64() == b.next_u64()
+        i += 1
+    }
+    let c = Rng.new(43)
+    let d = Rng.new(42)
+    assert c.next_u64() != d.next_u64()
+
+    let r = Rng.new(7)
+    let j: u64 = 0
+    while j < 500 {
+        let v = r.range(10, 20)
+        assert v >= 10 && v < 20
+        j += 1
+    }
+    assert r.chance(0, 10) == false
+    assert r.chance(10, 10) == true
+    assert r.chance(5, 0) == false
+    assert r.chance(1, 1) == true
+    let seen_true = false
+    let seen_false = false
+    let k: u64 = 0
+    while k < 64 {
+        if r.bool() { seen_true = true } else { seen_false = true }
+        k += 1
+    }
+    assert seen_true && seen_false
+}
+
+test "three and five node clusters make progress" {
+    let r3 = run_simulation_with_config(11, SimConfig { nodes: 3, ops: 60 })
+    assert r3.nodes == 3
+    assert r3.violation == SafetyViolation.None
+    assert r3.acked > 0
+    assert r3.committed > 0
+    assert r3.events > 0
+    assert r3.virtual_ns > 0
+    assert r3.hash != 0
+
+    let r5 = run_simulation_with_config(11, SimConfig { node_count: 5, ops: 60 })
+    assert r5.nodes == 5
+    assert r5.violation == SafetyViolation.None
+    assert r5.acked > 0
+    assert r5.committed > 0
+    assert r5.hash != r3.hash
+
+    let r5b = run_simulation_with_config(11, SimConfig { num_nodes: 5, ops: 60 })
+    assert r5b.nodes == 5
+    assert r5b.hash == r5.hash
+}
+
+test "fault stats are populated" {
+    let r = run_simulation(1234, 100, PlantedBug.None)
+    assert r.violation == SafetyViolation.None
+    assert r.crashes > 0
+    assert r.restarts > 0
+    assert r.pauses > 0
+    assert r.partitions > 0
+    assert r.dropped > 0
+    assert r.dups > 0
+    assert r.reordered > 0
+    assert r.torn_writes > 0
+    assert r.failed_flushes > 0
+    assert r.lost_tails > 0
+    assert r.s3_timeout_succeeded > 0
+    assert r.s3_slow_uploads > 0
+    assert r.s3_failed_deletes > 0
+    assert r.elections > 0
+}
+
+test "same seed gives identical report and hash" {
+    let a = run_simulation(123456, 100, PlantedBug.None)
+    let b = run_simulation(123456, 100, PlantedBug.None)
+    assert a.hash == b.hash
+    assert a.events == b.events
+    assert a.acked == b.acked
+    assert a.committed == b.committed
+    assert a.virtual_ns == b.virtual_ns
+    assert a.crashes == b.crashes
+    assert a.dropped == b.dropped
+    assert a.violation == b.violation
+
+    let c = run_simulation(123457, 100, PlantedBug.None)
+    assert c.hash != a.hash
+}
+
+test "none passes 120 seeds with zero violations" {
+    let seed: u64 = 0
+    let bad: u64 = 0
+    let last_hash: u64 = 0
+    while seed < 120 {
+        let r = run_simulation(seed, 80, PlantedBug.None)
+        if r.violation != SafetyViolation.None {
+            bad += 1
+        }
+        if seed == 0 { last_hash = r.hash }
+        let repeat = run_simulation(seed, 80, PlantedBug.None)
+        assert r.hash == repeat.hash
+        seed += 1
+    }
+    assert bad == 0
+    assert last_hash != 0
+}
+
+test "planted bug ack before flush is caught" {
+    assert_planted_bug_caught(PlantedBug.AckBeforeFlush, SafetyViolation.AckedRecordLost)
+}
+
+test "planted bug commit old term is caught" {
+    assert_planted_bug_caught(PlantedBug.CommitOldTerm, SafetyViolation.OffsetValueChanged)
+}
+
+test "planted bug drop idempotence is caught" {
+    assert_planted_bug_caught(PlantedBug.DropIdempotence, SafetyViolation.DuplicateIdempotentRecord)
+}
+
+test "planted bug premature object delete is caught" {
+    assert_planted_bug_caught(PlantedBug.PrematureObjectDelete, SafetyViolation.PrematureObjectDelete)
+}
+
+test "planted bug allow split brain commit is caught" {
+    assert_planted_bug_caught(PlantedBug.AllowSplitBrainCommit, SafetyViolation.ReplacedLeaderCommitted)
+}
+
+test "prng degenerate ranges and chance bounds" {
+    let r = Rng.new(123)
+    assert r.range(9, 9) == 9
+    assert r.range(17, 3) == 17
+    assert r.chance(11, 10) == true
+    assert r.chance(0, 0) == false
+    assert r.chance(1, 0) == false
+    assert r.chance(0, 1) == false
+    let a = Rng.new(5)
+    let b = Rng.new(5)
+    let i: u64 = 0
+    while i < 16 {
+        let av = a.range(0, 7)
+        let bv = b.range(0, 7)
+        assert av == bv
+        let az = a.range(0, 1)
+        let bz = b.range(0, 1)
+        assert az == 0 && bz == 0
+        i += 1
+    }
+}
+
+test "violation and bug mappings stay aligned" {
+    assert SafetyViolation.code(.None) == 0
+    assert SafetyViolation.code(.S1) == 1
+    assert SafetyViolation.code(.S2) == 2
+    assert SafetyViolation.code(.S3) == 3
+    assert SafetyViolation.code(.S4) == 4
+    assert SafetyViolation.code(.S5) == 5
+    assert SafetyViolation.code(.S6) == 6
+    assert SafetyViolation.code(.S8) == 8
+    assert SafetyViolation.code(.CommittedOffsetRegression) == 7
+    assert SafetyViolation.code(.StaleLogResurrection) == 9
+    assert SafetyViolation.code(.PartitionOwnershipViolation) == 10
+    assert SafetyViolation.code(.DataCorruption) == 11
+    assert SafetyViolation.code(.DataDurabilityViolation) == 12
+    assert SafetyViolation.S1 == SafetyViolation.AckedRecordLost
+    assert SafetyViolation.S2 == SafetyViolation.OffsetValueChanged
+    assert SafetyViolation.S3 == SafetyViolation.OffsetOrderViolation
+    assert SafetyViolation.S4 == SafetyViolation.UncommittedVisible
+    assert SafetyViolation.S5 == SafetyViolation.DuplicateIdempotentRecord
+    assert SafetyViolation.S6 == SafetyViolation.ReplacedLeaderCommitted
+    assert SafetyViolation.S8 == SafetyViolation.PrematureObjectDelete
+    assert PlantedBug.code(.None) == 0
+    assert PlantedBug.code(.AckBeforeFlush) == 1
+    assert PlantedBug.code(.CommitOldTerm) == 2
+    assert PlantedBug.code(.DropIdempotence) == 3
+    assert PlantedBug.code(.PrematureObjectDelete) == 4
+    assert PlantedBug.code(.AllowSplitBrainCommit) == 5
+    assert PlantedBug.expected_violation(.None) == SafetyViolation.None
+    assert PlantedBug.expected_violation(.AckBeforeFlush) == SafetyViolation.AckedRecordLost
+    assert PlantedBug.expected_violation(.CommitOldTerm) == SafetyViolation.OffsetValueChanged
+    assert PlantedBug.expected_violation(.DropIdempotence) == SafetyViolation.DuplicateIdempotentRecord
+    assert PlantedBug.expected_violation(.PrematureObjectDelete) == SafetyViolation.PrematureObjectDelete
+    assert PlantedBug.expected_violation(.AllowSplitBrainCommit) == SafetyViolation.ReplacedLeaderCommitted
+}
+
+test "fault-disabled and s3-disabled configurations stay quiet" {
+    let quiet = run_simulation_with_config(7, SimConfig { ops: 80, faults: false })
+    assert quiet.violation == SafetyViolation.None
+    assert quiet.acked > 0
+    assert quiet.committed == quiet.consumer_reads
+    assert quiet.crashes == 0
+    assert quiet.restarts == 0
+    assert quiet.pauses == 0
+    assert quiet.partitions == 0
+    assert quiet.dropped == 0
+    assert quiet.dups == 0
+    assert quiet.reordered == 0
+    assert quiet.torn_writes == 0
+    assert quiet.failed_flushes == 0
+    assert quiet.lost_tails == 0
+    assert quiet.s3_timeout_succeeded == 0
+    assert quiet.s3_slow_uploads == 0
+    assert quiet.s3_failed_deletes == 0
+
+    let nos3 = run_simulation_with_config(7, SimConfig { ops: 80, enable_s3: false })
+    assert nos3.violation == SafetyViolation.None
+    assert nos3.acked > 0
+    assert nos3.committed == nos3.consumer_reads
+    assert nos3.objects_uploaded == 0
+    assert nos3.objects_deleted == 0
+    assert nos3.s3_timeout_succeeded == 0
+    assert nos3.s3_slow_uploads == 0
+    assert nos3.s3_failed_deletes == 0
+}
+
+test "zero and one operation horizons are safe" {
+    let zero = run_simulation_with_config(7, SimConfig { ops: 0 })
+    assert zero.violation == SafetyViolation.None
+    assert zero.committed == 0
+    assert zero.acked == 0
+    assert zero.virtual_ns == 0
+    assert zero.events > 0
+    assert zero.hash != 0
+
+    let one = run_simulation_with_config(7, SimConfig { ops: 1 })
+    assert one.violation == SafetyViolation.None
+    assert one.committed == 1
+    assert one.acked == 1
+    assert one.consumer_reads == 1
+    assert one.retries == 1
+    assert one.duplicates_dropped == 1
+}
+
+test "planted bugs are caught at one operation" {
+    let bugs = [
+        PlantedBug.AckBeforeFlush,
+        PlantedBug.CommitOldTerm,
+        PlantedBug.DropIdempotence,
+        PlantedBug.PrematureObjectDelete,
+        PlantedBug.AllowSplitBrainCommit,
+    ]
+    let total: u64 = 0
+    let caught: u64 = 0
+    let b: u64 = 0
+    while b < bugs.len() {
+        let bug = bugs[b]
+        let expected = PlantedBug.expected_violation(bug)
+        let seed: u64 = 0
+        while seed < 12 {
+            let r = run_simulation(seed, 1, bug)
+            total += 1
+            if r.violation == expected && r.violation_detail.len() > 0 {
+                caught += 1
+            }
+            seed += 1
+        }
+        b += 1
+    }
+    assert total == 60
+    assert caught == 60
+}
+
+test "high fault rates preserve safety on three and five nodes" {
+    let configs = [
+        SimConfig { ops: 80, fault_rate_permille: 1000 },
+        SimConfig { ops: 80, fault_rate_permille: 400 },
+        SimConfig { ops: 80, node_count: 5, fault_rate_permille: 1000 },
+        SimConfig { ops: 80, cluster_size: 5, fault_rate_permille: 700 },
+    ]
+    let checked: u64 = 0
+    let bad: u64 = 0
+    let ci: u64 = 0
+    while ci < configs.len() {
+        let seed: u64 = 0
+        while seed < 20 {
+            let r = run_simulation_with_config(seed, configs[ci])
+            checked += 1
+            if r.violation != SafetyViolation.None || r.committed != r.consumer_reads {
+                bad += 1
+            }
+            seed += 1
+        }
+        ci += 1
+    }
+    assert checked == 80
+    assert bad == 0
+}
+
+test "suite reports clean and caught runs" {
+    let clean = run_suite(0, 20, 60, PlantedBug.None)
+    assert clean.total == 20
+    assert clean.count == 20
+    assert clean.seeds == 20
+    assert clean.reports.len() == 20
+    assert clean.passed == 20
+    assert clean.failed == 0
+    assert clean.violations == 0
+    assert clean.clean == 20
+    assert clean.ok
+
+    let caught = run_suite(0, 20, 60, PlantedBug.DropIdempotence)
+    assert caught.total == 20
+    assert caught.caught == 20
+    assert caught.violations == 20
+    assert caught.passed == 20
+    assert caught.failed == 0
+    assert caught.ok
+
+    let reproducible = run_suite(0, 5, 30, PlantedBug.None)
+    let again = run_suite(0, 5, 30, PlantedBug.None)
+    assert reproducible.hash == again.hash
+}
+
+test "cluster sim direct API works" {
+    let sim = ClusterSim.new(99, SimConfig { nodes: 3, ops: 30 })
+    let a = sim.run()
+    let b = sim.simulate()
+    assert a.violation == SafetyViolation.None
+    assert a.hash == b.hash
+    assert a.hash == run_simulation_with_config(99, SimConfig { nodes: 3, ops: 30 }).hash
+    let with_cluster = run_simulation_with_config(11, SimConfig { cluster_size: 5, ops: 60 })
+    let with_node_count = run_simulation_with_config(11, SimConfig { node_count: 5, ops: 60 })
+    assert with_cluster.nodes == 5
+    assert with_cluster.hash == with_node_count.hash
+}
+
+test "all planted bugs are caught across cluster and fault configurations" {
+    let bugs = [
+        PlantedBug.AckBeforeFlush,
+        PlantedBug.CommitOldTerm,
+        PlantedBug.DropIdempotence,
+        PlantedBug.PrematureObjectDelete,
+        PlantedBug.AllowSplitBrainCommit,
+    ]
+    let configs = [
+        SimConfig { ops: 1 },
+        SimConfig { ops: 1, faults: false },
+        SimConfig { ops: 1, node_count: 5 },
+        SimConfig { ops: 1, enable_s3: false },
+        SimConfig { ops: 12, node_count: 5, fault_rate_permille: 1000 },
+        SimConfig { ops: 12, faults: false, node_count: 5 },
+        SimConfig { ops: 12, enable_s3: false, fault_rate_permille: 1000 },
+    ]
+    let checked: u64 = 0
+    let caught: u64 = 0
+    let b: u64 = 0
+    while b < bugs.len() {
+        let bug = bugs[b]
+        let expected = PlantedBug.expected_violation(bug)
+        let ci: u64 = 0
+        while ci < configs.len() {
+            let seed: u64 = 0
+            while seed < 5 {
+                let cfg = configs[ci]
+                let cfg_with_bug = SimConfig {
+                    nodes: cfg.nodes
+                    node_count: cfg.node_count
+                    num_nodes: cfg.num_nodes
+                    cluster_size: cfg.cluster_size
+                    ops: cfg.ops
+                    bug: bug
+                    faults: cfg.faults
+                    fault_rate_permille: cfg.fault_rate_permille
+                    enable_s3: cfg.enable_s3
+                }
+                let r = run_simulation_with_config(seed, cfg_with_bug)
+                checked += 1
+                if r.violation == expected && r.violation_detail.len() > 0 && r.bug == bug {
+                    caught += 1
+                }
+                seed += 1
+            }
+            ci += 1
+        }
+        b += 1
+    }
+    assert checked == 175
+    assert caught == 175
+}
+
+test "reports are bit identical across repeated runs" {
+    assert SIM_VERSION == "0.1.0"
+    let bugs = [
+        PlantedBug.None,
+        PlantedBug.AckBeforeFlush,
+        PlantedBug.CommitOldTerm,
+        PlantedBug.DropIdempotence,
+        PlantedBug.PrematureObjectDelete,
+        PlantedBug.AllowSplitBrainCommit,
+    ]
+    let b: u64 = 0
+    while b < bugs.len() {
+        let bug = bugs[b]
+        let seed: u64 = 0
+        while seed < 4 {
+            let a = run_simulation(seed, 40, bug)
+            let b2 = run_simulation(seed, 40, bug)
+            assert a == b2
+            assert a.hash == b2.hash
+            assert a.events == b2.events
+            assert a.violation_detail == b2.violation_detail
+            let via_cfg = run_simulation_with_config(seed, SimConfig { ops: 40, bug })
+            assert a == via_cfg
+            let high = run_simulation_with_config(seed, SimConfig { ops: 40, bug, node_count: 5, fault_rate_permille: 1000 })
+            let high2 = run_simulation_with_config(seed, SimConfig { ops: 40, bug, node_count: 5, fault_rate_permille: 1000 })
+            assert high == high2
+            assert high.hash == high2.hash
+            seed += 1
+        }
+        b += 1
+    }
+}
+
+test "suite hash is reproducible for clean and planted runs" {
+    let clean_a = run_suite(7, 8, 35, PlantedBug.None)
+    let clean_b = run_suite(7, 8, 35, PlantedBug.None)
+    assert clean_a == clean_b
+    assert clean_a.hash == clean_b.hash
+    assert clean_a.ok
+    let caught_a = run_suite(7, 8, 35, PlantedBug.CommitOldTerm)
+    let caught_b = run_suite(7, 8, 35, PlantedBug.CommitOldTerm)
+    assert caught_a == caught_b
+    assert caught_a.hash == caught_b.hash
+    assert caught_a.caught == 8
+    assert caught_a.ok
+    let other = run_suite(8, 8, 35, PlantedBug.CommitOldTerm)
+    assert other.hash != caught_a.hash
+}
+
+test "cluster sim reports stay deterministic for varied configs" {
+    let cfg = SimConfig { nodes: 3, ops: 50, node_count: 5, fault_rate_permille: 750, faults: true, enable_s3: true }
+    let sim = ClusterSim.new(4242, cfg)
+    let a = sim.run()
+    let b = sim.simulate()
+    assert a == b
+    assert a.violation == SafetyViolation.None
+    assert a.hash == run_simulation_with_config(4242, cfg).hash
+    let quiet = run_simulation_with_config(4242, SimConfig { ops: 50, faults: false, enable_s3: false })
+    let quiet2 = run_simulation_with_config(4242, SimConfig { ops: 50, faults: false, enable_s3: false })
+    assert quiet == quiet2
+    assert quiet.violation == SafetyViolation.None
+    assert quiet.objects_uploaded == 0
+}
+
+test "none passes 100 seeds at 200 ops cleanly" {
+    let suite = run_suite(0, 100, 200, PlantedBug.None)
+    assert suite.ok
+    assert suite.total == 100
+    assert suite.seeds == 100
+    assert suite.passed == 100
+    assert suite.failed == 0
+    assert suite.clean == 100
+    assert suite.violations == 0
+    assert suite.caught == 0
+    assert suite.reports.len() == 100
+    let offset_commits: u64 = 0
+    let rebalances: u64 = 0
+    let wal_wraps: u64 = 0
+    let l1_compactions: u64 = 0
+    let crc_checks: u64 = 0
+    let i: u64 = 0
+    while i < suite.reports.len() {
+        let r = suite.reports[i]
+        assert r.violation == SafetyViolation.None
+        assert r.step_checks == 200
+        offset_commits += r.offset_commits
+        rebalances += r.rebalances
+        wal_wraps += r.wal_wraps
+        l1_compactions += r.l1_compactions
+        crc_checks += r.crc_checks
+        i += 1
+    }
+    assert offset_commits > 0
+    assert rebalances > 0
+    assert wal_wraps > 0
+    assert l1_compactions > 0
+    assert crc_checks > 0
+}
+
+test "all planted bugs are caught across 100 seeds at 200 ops" {
+    let bugs = [
+        PlantedBug.AckBeforeFlush,
+        PlantedBug.CommitOldTerm,
+        PlantedBug.DropIdempotence,
+        PlantedBug.PrematureObjectDelete,
+        PlantedBug.AllowSplitBrainCommit,
+    ]
+    let b: u64 = 0
+    let checked: u64 = 0
+    while b < bugs.len() {
+        let bug = bugs[b]
+        let expected = PlantedBug.expected_violation(bug)
+        let suite = run_suite(0, 100, 200, bug)
+        assert suite.ok
+        assert suite.passed == 100
+        assert suite.failed == 0
+        assert suite.violations == 100
+        assert suite.caught == 100
+        assert suite.reports.len() == 100
+        let i: u64 = 0
+        while i < suite.reports.len() {
+            let r = suite.reports[i]
+            assert r.bug == bug
+            assert r.violation == expected
+            assert r.violation_detail.len() > 0
+            checked += 1
+            i += 1
+        }
+        b += 1
+    }
+    assert bugs.len() == 5
+    assert checked == 500
+}
+
+test "distributed invariants are tracked every step across faults" {
+    let r = run_simulation_with_config(1234, SimConfig { ops: 100 })
+    assert r.violation == SafetyViolation.None
+    assert r.step_checks == 100
+    assert r.offset_commits > 0
+    assert r.offset_recoveries > 0
+    assert r.rebalances > 0
+    assert r.fenced_claims > 0
+    assert r.log_truncations > 0
+    assert r.wal_wraps > 0
+    assert r.l0_flushes > 0
+    assert r.l1_compactions > 0
+    assert r.gc_sweeps > 0
+    assert r.crc_checks > 0
+    assert r.crc_repairs > 0
+}
+
+test "new invariants hold across node counts and fault profiles" {
+    let configs = [
+        SimConfig { ops: 120, fault_rate_permille: 1000 },
+        SimConfig { ops: 120, node_count: 5, fault_rate_permille: 1000 },
+        SimConfig { ops: 120, node_count: 5, fault_rate_permille: 400 },
+        SimConfig { ops: 120, enable_s3: false },
+        SimConfig { ops: 120, faults: false },
+    ]
+    let checked: u64 = 0
+    let bad: u64 = 0
+    let ci: u64 = 0
+    while ci < configs.len() {
+        let cfg = configs[ci]
+        let seed: u64 = 0
+        while seed < 15 {
+            let r = run_simulation_with_config(seed, cfg)
+            checked += 1
+            if r.violation != SafetyViolation.None || r.step_checks != cfg.ops {
+                bad += 1
+            }
+            if cfg.faults && r.rebalances == 0 {
+                bad += 1
+            }
+            seed += 1
+        }
+        ci += 1
+    }
+    assert checked == 75
+    assert bad == 0
+}
+
+test "deterministic invariants survive repeated runs with new bookkeeping" {
+    let a = run_simulation_with_config(777, SimConfig { ops: 120, node_count: 5, fault_rate_permille: 1000 })
+    let b = run_simulation_with_config(777, SimConfig { ops: 120, node_count: 5, fault_rate_permille: 1000 })
+    assert a == b
+    assert a.hash == b.hash
+    assert a.offset_commits == b.offset_commits
+    assert a.rebalances == b.rebalances
+    assert a.log_truncations == b.log_truncations
+    assert a.crc_repairs == b.crc_repairs
+    assert a.step_checks == 120
+    assert a.violation == SafetyViolation.None
+}
+
+fn with_bug(cfg: SimConfig, bug: PlantedBug) -> SimConfig {
+    SimConfig {
+        nodes: cfg.nodes
+        node_count: cfg.node_count
+        num_nodes: cfg.num_nodes
+        cluster_size: cfg.cluster_size
+        ops: cfg.ops
+        bug
+        faults: cfg.faults
+        fault_rate_permille: cfg.fault_rate_permille
+        enable_s3: cfg.enable_s3
+    }
+}
+
+test "seven node clusters make progress and stay deterministic" {
+    let cfg5 = SimConfig { node_count: 5, ops: 80 }
+    let cfg7 = SimConfig { node_count: 7, ops: 80 }
+    let r5 = run_simulation_with_config(31, cfg5)
+    let r7 = run_simulation_with_config(31, cfg7)
+    assert r5.nodes == 5
+    assert r7.nodes == 7
+    assert r5.violation == SafetyViolation.None
+    assert r7.violation == SafetyViolation.None
+    assert r7.acked > 0
+    assert r7.committed > 0
+    assert r7.committed == r7.consumer_reads
+    assert r7.hash != r5.hash
+    let by_num = run_simulation_with_config(31, SimConfig { num_nodes: 7, ops: 80 })
+    let by_cluster = run_simulation_with_config(31, SimConfig { cluster_size: 7, ops: 80 })
+    assert by_num.nodes == 7
+    assert by_cluster.nodes == 7
+    assert by_num.hash == r7.hash
+    assert by_cluster.hash == r7.hash
+}
+
+test "five and seven node high fault clusters stay safe and deterministic" {
+    let configs = [
+        SimConfig { node_count: 5, ops: 120, fault_rate_permille: 800 },
+        SimConfig { node_count: 5, ops: 120, fault_rate_permille: 900 },
+        SimConfig { node_count: 5, ops: 120, fault_rate_permille: 1000 },
+        SimConfig { node_count: 7, ops: 120, fault_rate_permille: 800 },
+        SimConfig { node_count: 7, ops: 120, fault_rate_permille: 900 },
+        SimConfig { node_count: 7, ops: 120, fault_rate_permille: 1000 },
+        SimConfig { num_nodes: 7, ops: 100, fault_rate_permille: 950 },
+        SimConfig { cluster_size: 5, ops: 100, fault_rate_permille: 850 },
+    ]
+    let checked: u64 = 0
+    let bad: u64 = 0
+    let ci: u64 = 0
+    while ci < configs.len() {
+        let cfg = configs[ci]
+        let expected_nodes = if cfg.node_count != 0 { cfg.node_count } else if cfg.num_nodes != 0 { cfg.num_nodes } else { cfg.cluster_size }
+        let seed: u64 = 0
+        while seed < 6 {
+            let r = run_simulation_with_config(seed, cfg)
+            let again = run_simulation_with_config(seed, cfg)
+            checked += 1
+            if r.violation != SafetyViolation.None || r.violation_detail.len() != 0 { bad += 1 }
+            if r.nodes != expected_nodes || r.step_checks != cfg.ops { bad += 1 }
+            if r.committed != r.consumer_reads || r.committed == 0 || r.acked == 0 { bad += 1 }
+            if r.elections == 0 || r.crashes == 0 || r.restarts == 0 || r.pauses == 0 || r.partitions == 0 { bad += 1 }
+            if r.rebalances == 0 || r.offset_commits == 0 || r.crc_checks == 0 { bad += 1 }
+            if r != again || r.hash != again.hash || r.events != again.events { bad += 1 }
+            seed += 1
+        }
+        ci += 1
+    }
+    assert checked == 48
+    assert bad == 0
+}
+
+test "long five hundred op runs stay safe across five and seven nodes" {
+    let configs = [
+        SimConfig { node_count: 5, ops: 500, fault_rate_permille: 800 },
+        SimConfig { node_count: 5, ops: 500, fault_rate_permille: 1000 },
+        SimConfig { node_count: 7, ops: 500, fault_rate_permille: 800 },
+        SimConfig { node_count: 7, ops: 500, fault_rate_permille: 1000 },
+    ]
+    let checked: u64 = 0
+    let bad: u64 = 0
+    let ci: u64 = 0
+    while ci < configs.len() {
+        let cfg = configs[ci]
+        let seed: u64 = 0
+        while seed < 3 {
+            let r = run_simulation_with_config(seed, cfg)
+            let again = run_simulation_with_config(seed, cfg)
+            checked += 1
+            if r.violation != SafetyViolation.None || r.violation_detail.len() != 0 { bad += 1 }
+            if r.nodes != cfg.node_count || r.step_checks != 500 || r.ops != 500 { bad += 1 }
+            if r.committed == 0 || r.acked == 0 || r.committed != r.consumer_reads { bad += 1 }
+            if r.offset_commits == 0 || r.offset_recoveries == 0 || r.rebalances == 0 { bad += 1 }
+            if r.log_truncations == 0 || r.wal_wraps == 0 || r.fenced_claims == 0 { bad += 1 }
+            if r.l0_flushes == 0 || r.l1_compactions == 0 || r.gc_sweeps == 0 { bad += 1 }
+            if r.crc_checks == 0 || r.crc_repairs == 0 { bad += 1 }
+            if r != again || r.hash != again.hash || r.events != again.events { bad += 1 }
+            seed += 1
+        }
+        ci += 1
+    }
+    assert checked == 12
+    assert bad == 0
+}
+
+test "new invariant bugs are caught at one operation across configurations" {
+    let bugs = [
+        PlantedBug.CommittedOffsetRegression,
+        PlantedBug.StaleLogResurrection,
+        PlantedBug.PartitionOwnershipViolation,
+        PlantedBug.DataCorruption,
+        PlantedBug.DataDurabilityViolation,
+    ]
+    let configs = [
+        SimConfig { ops: 1 },
+        SimConfig { ops: 1, node_count: 5 },
+        SimConfig { ops: 1, node_count: 7 },
+        SimConfig { ops: 1, faults: false },
+        SimConfig { ops: 1, enable_s3: false },
+        SimConfig { ops: 1, node_count: 7, fault_rate_permille: 1000 },
+    ]
+    let checked: u64 = 0
+    let caught: u64 = 0
+    let b: u64 = 0
+    while b < bugs.len() {
+        let bug = bugs[b]
+        let expected = PlantedBug.expected_violation(bug)
+        let ci: u64 = 0
+        while ci < configs.len() {
+            let cfg = with_bug(configs[ci], bug)
+            let seed: u64 = 0
+            while seed < 5 {
+                let r = run_simulation_with_config(seed, cfg)
+                checked += 1
+                if r.violation == expected && r.violation_detail.len() > 0 && r.bug == bug && r.step_checks == 1 {
+                    caught += 1
+                }
+                seed += 1
+            }
+            ci += 1
+        }
+        b += 1
+    }
+    assert checked == 150
+    assert caught == 150
+}
+
+test "offset monotonicity catches injected regression" {
+    let bug = PlantedBug.CommittedOffsetRegression
+    let expected = SafetyViolation.CommittedOffsetRegression
+    let configs = [
+        SimConfig { ops: 30 },
+        SimConfig { ops: 30, node_count: 5, fault_rate_permille: 1000 },
+        SimConfig { ops: 30, node_count: 7, fault_rate_permille: 900 },
+    ]
+    let checked: u64 = 0
+    let caught: u64 = 0
+    let ci: u64 = 0
+    while ci < configs.len() {
+        let cfg = with_bug(configs[ci], bug)
+        let seed: u64 = 0
+        while seed < 5 {
+            let r = run_simulation_with_config(seed, cfg)
+            checked += 1
+            if r.violation == expected && r.violation_detail.len() > 0 && r.bug == bug {
+                caught += 1
+            }
+            seed += 1
+        }
+        ci += 1
+    }
+    assert checked == 15
+    assert caught == 15
+}
+
+test "wal wrap safety catches stale resurrection" {
+    let bug = PlantedBug.StaleLogResurrection
+    let expected = SafetyViolation.StaleLogResurrection
+    let configs = [
+        SimConfig { ops: 30 },
+        SimConfig { ops: 30, node_count: 5, fault_rate_permille: 1000 },
+        SimConfig { ops: 30, node_count: 7, fault_rate_permille: 900 },
+    ]
+    let checked: u64 = 0
+    let caught: u64 = 0
+    let ci: u64 = 0
+    while ci < configs.len() {
+        let cfg = with_bug(configs[ci], bug)
+        let seed: u64 = 0
+        while seed < 5 {
+            let r = run_simulation_with_config(seed, cfg)
+            checked += 1
+            if r.violation == expected && r.violation_detail.len() > 0 && r.bug == bug {
+                caught += 1
+            }
+            seed += 1
+        }
+        ci += 1
+    }
+    assert checked == 15
+    assert caught == 15
+}
+
+test "exclusive partition ownership catches injected duplicate owner" {
+    let bug = PlantedBug.PartitionOwnershipViolation
+    let expected = SafetyViolation.PartitionOwnershipViolation
+    let configs = [
+        SimConfig { ops: 30 },
+        SimConfig { ops: 30, node_count: 5, fault_rate_permille: 1000 },
+        SimConfig { ops: 30, node_count: 7, fault_rate_permille: 900 },
+    ]
+    let checked: u64 = 0
+    let caught: u64 = 0
+    let ci: u64 = 0
+    while ci < configs.len() {
+        let cfg = with_bug(configs[ci], bug)
+        let seed: u64 = 0
+        while seed < 5 {
+            let r = run_simulation_with_config(seed, cfg)
+            checked += 1
+            if r.violation == expected && r.violation_detail.len() > 0 && r.bug == bug {
+                caught += 1
+            }
+            seed += 1
+        }
+        ci += 1
+    }
+    assert checked == 15
+    assert caught == 15
+}
+
+test "crc32c durability catches injected corruption and durability loss" {
+    let bugs = [
+        PlantedBug.DataCorruption,
+        PlantedBug.DataDurabilityViolation,
+    ]
+    let configs = [
+        SimConfig { ops: 30 },
+        SimConfig { ops: 30, node_count: 5, fault_rate_permille: 1000 },
+        SimConfig { ops: 30, node_count: 7, fault_rate_permille: 900 },
+        SimConfig { ops: 30, enable_s3: false },
+    ]
+    let checked: u64 = 0
+    let caught: u64 = 0
+    let b: u64 = 0
+    while b < bugs.len() {
+        let bug = bugs[b]
+        let expected = PlantedBug.expected_violation(bug)
+        let ci: u64 = 0
+        while ci < configs.len() {
+            let cfg = with_bug(configs[ci], bug)
+            let seed: u64 = 0
+            while seed < 5 {
+                let r = run_simulation_with_config(seed, cfg)
+                checked += 1
+                if r.violation == expected && r.violation_detail.len() > 0 && r.bug == bug {
+                    caught += 1
+                }
+                seed += 1
+            }
+            ci += 1
+        }
+        b += 1
+    }
+    assert checked == 40
+    assert caught == 40
+}
+
+test "new invariant bugs pass through run_suite deterministically" {
+    let bugs = [
+        PlantedBug.CommittedOffsetRegression,
+        PlantedBug.StaleLogResurrection,
+        PlantedBug.PartitionOwnershipViolation,
+        PlantedBug.DataCorruption,
+        PlantedBug.DataDurabilityViolation,
+    ]
+    let reports_seen: u64 = 0
+    let b: u64 = 0
+    while b < bugs.len() {
+        let bug = bugs[b]
+        let expected = PlantedBug.expected_violation(bug)
+        let suite = run_suite(5, 6, 40, bug)
+        let repeat = run_suite(5, 6, 40, bug)
+        assert suite == repeat
+        assert suite.hash == repeat.hash
+        assert suite.ok
+        assert suite.total == 6
+        assert suite.passed == 6
+        assert suite.failed == 0
+        assert suite.violations == 6
+        assert suite.caught == 6
+        assert suite.reports.len() == 6
+        let i: u64 = 0
+        while i < suite.reports.len() {
+            let r = suite.reports[i]
+            assert r.bug == bug
+            assert r.violation == expected
+            assert r.violation_detail.len() > 0
+            assert r.step_checks == 40
+            reports_seen += 1
+            i += 1
+        }
+        b += 1
+    }
+    assert reports_seen == 30
+}

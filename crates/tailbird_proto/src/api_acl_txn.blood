@@ -1,0 +1,577 @@
+namespace tailbird_proto
+
+priv fn acl_txn_read_i64_vec(mut r: WireReader, flex: bool) -> Vec<i64> fails { ProtoError } {
+    let n: u32 = codec_read_array_len(mut r, flex)?
+    let out: Vec<i64> = Vec.with_capacity(codec_vec_cap(n))
+    let i: u32 = 0
+    while i < n {
+        out.push(r.read_i64()?)
+        i += 1
+    }
+    out
+}
+
+priv fn acl_txn_write_i64_vec(mut w: WireWriter, items: Vec<i64>, flex: bool) {
+    codec_write_array_len(mut w, items.len(), flex)
+    for x in items {
+        w.write_i64(x)
+    }
+}
+
+@derive(Eq, Show)
+pub struct DescribeAclsRequest {
+    pub resource_type_filter: i8
+    pub resource_name_filter: Option<str>
+    pub pattern_type_filter: i8 = 3
+    pub principal_filter: Option<str>
+    pub host_filter: Option<str>
+    pub operation: i8
+    pub permission_type: i8
+}
+
+pub fn DescribeAclsRequest.decode(mut r: WireReader, version: i16) -> DescribeAclsRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_DESCRIBE_ACLS, version)
+    let resource_type_filter: i8 = r.read_i8()?
+    let resource_name_filter: Option<str> = codec_read_nullable_str(mut r, flex)?
+    let pattern_type_filter: i8 = if version >= 1 { r.read_i8()? } else { 3 }
+    let principal_filter: Option<str> = codec_read_nullable_str(mut r, flex)?
+    let host_filter: Option<str> = codec_read_nullable_str(mut r, flex)?
+    let operation: i8 = r.read_i8()?
+    let permission_type: i8 = r.read_i8()?
+    codec_skip_tags(mut r, flex)?
+    DescribeAclsRequest {
+        resource_type_filter
+        resource_name_filter
+        pattern_type_filter
+        principal_filter
+        host_filter
+        operation
+        permission_type
+    }
+}
+
+pub fn DescribeAclsRequest.encode(req: DescribeAclsRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_DESCRIBE_ACLS, version)
+    w.write_i8(req.resource_type_filter)
+    codec_write_nullable_str(mut w, req.resource_name_filter, flex)
+    if version >= 1 { w.write_i8(req.pattern_type_filter) }
+    codec_write_nullable_str(mut w, req.principal_filter, flex)
+    codec_write_nullable_str(mut w, req.host_filter, flex)
+    w.write_i8(req.operation)
+    w.write_i8(req.permission_type)
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct AclDescription {
+    pub principal: str
+    pub host: str
+    pub operation: i8
+    pub permission_type: i8
+}
+
+@derive(Eq, Show)
+pub struct DescribeAclsResource {
+    pub resource_type: i8
+    pub resource_name: str
+    pub pattern_type: i8 = 3
+    pub acls: Vec<AclDescription>
+}
+
+@derive(Eq, Show)
+pub struct DescribeAclsResponse {
+    pub throttle_time_ms: i32
+    pub error_code: i16
+    pub error_message: Option<str>
+    pub resources: Vec<DescribeAclsResource>
+}
+
+pub fn DescribeAclsResponse.decode(mut r: WireReader, version: i16) -> DescribeAclsResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_DESCRIBE_ACLS, version)
+    let throttle_time_ms: i32 = r.read_i32()?
+    let error_code: i16 = r.read_i16()?
+    let error_message: Option<str> = codec_read_nullable_str(mut r, flex)?
+    let rn: u32 = codec_read_array_len(mut r, flex)?
+    let resources: Vec<DescribeAclsResource> = Vec.with_capacity(codec_vec_cap(rn))
+    let ri: u32 = 0
+    while ri < rn {
+        let resource_type: i8 = r.read_i8()?
+        let resource_name: str = codec_read_str(mut r, flex)?
+        let pattern_type: i8 = if version >= 1 { r.read_i8()? } else { 3 }
+        let an: u32 = codec_read_array_len(mut r, flex)?
+        let acls: Vec<AclDescription> = Vec.with_capacity(codec_vec_cap(an))
+        let ai: u32 = 0
+        while ai < an {
+            let principal: str = codec_read_str(mut r, flex)?
+            let host: str = codec_read_str(mut r, flex)?
+            let operation: i8 = r.read_i8()?
+            let permission_type: i8 = r.read_i8()?
+            codec_skip_tags(mut r, flex)?
+            acls.push(AclDescription { principal, host, operation, permission_type })
+            ai += 1
+        }
+        codec_skip_tags(mut r, flex)?
+        resources.push(DescribeAclsResource { resource_type, resource_name, pattern_type, acls })
+        ri += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    DescribeAclsResponse { throttle_time_ms, error_code, error_message, resources }
+}
+
+pub fn DescribeAclsResponse.encode(resp: DescribeAclsResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_DESCRIBE_ACLS, version)
+    w.write_i32(resp.throttle_time_ms)
+    w.write_i16(resp.error_code)
+    codec_write_nullable_str(mut w, resp.error_message, flex)
+    codec_write_array_len(mut w, resp.resources.len(), flex)
+    for res in resp.resources {
+        w.write_i8(res.resource_type)
+        codec_write_str(mut w, res.resource_name, flex)
+        if version >= 1 { w.write_i8(res.pattern_type) }
+        codec_write_array_len(mut w, res.acls.len(), flex)
+        for acl in res.acls {
+            codec_write_str(mut w, acl.principal, flex)
+            codec_write_str(mut w, acl.host, flex)
+            w.write_i8(acl.operation)
+            w.write_i8(acl.permission_type)
+            codec_write_tags(mut w, flex)
+        }
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct AclCreation {
+    pub resource_type: i8
+    pub resource_name: str
+    pub resource_pattern_type: i8 = 3
+    pub principal: str
+    pub host: str
+    pub operation: i8
+    pub permission_type: i8
+}
+
+@derive(Eq, Show)
+pub struct CreateAclsRequest {
+    pub creations: Vec<AclCreation>
+}
+
+pub fn CreateAclsRequest.decode(mut r: WireReader, version: i16) -> CreateAclsRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_CREATE_ACLS, version)
+    let n: u32 = codec_read_array_len(mut r, flex)?
+    let creations: Vec<AclCreation> = Vec.with_capacity(codec_vec_cap(n))
+    let i: u32 = 0
+    while i < n {
+        let resource_type: i8 = r.read_i8()?
+        let resource_name: str = codec_read_str(mut r, flex)?
+        let resource_pattern_type: i8 = if version >= 1 { r.read_i8()? } else { 3 }
+        let principal: str = codec_read_str(mut r, flex)?
+        let host: str = codec_read_str(mut r, flex)?
+        let operation: i8 = r.read_i8()?
+        let permission_type: i8 = r.read_i8()?
+        codec_skip_tags(mut r, flex)?
+        creations.push(AclCreation {
+            resource_type
+            resource_name
+            resource_pattern_type
+            principal
+            host
+            operation
+            permission_type
+        })
+        i += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    CreateAclsRequest { creations }
+}
+
+pub fn CreateAclsRequest.encode(req: CreateAclsRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_CREATE_ACLS, version)
+    codec_write_array_len(mut w, req.creations.len(), flex)
+    for c in req.creations {
+        w.write_i8(c.resource_type)
+        codec_write_str(mut w, c.resource_name, flex)
+        if version >= 1 { w.write_i8(c.resource_pattern_type) }
+        codec_write_str(mut w, c.principal, flex)
+        codec_write_str(mut w, c.host, flex)
+        w.write_i8(c.operation)
+        w.write_i8(c.permission_type)
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct AclCreationResult {
+    pub error_code: i16
+    pub error_message: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct CreateAclsResponse {
+    pub throttle_time_ms: i32
+    pub results: Vec<AclCreationResult>
+}
+
+pub fn CreateAclsResponse.decode(mut r: WireReader, version: i16) -> CreateAclsResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_CREATE_ACLS, version)
+    let throttle_time_ms: i32 = r.read_i32()?
+    let n: u32 = codec_read_array_len(mut r, flex)?
+    let results: Vec<AclCreationResult> = Vec.with_capacity(codec_vec_cap(n))
+    let i: u32 = 0
+    while i < n {
+        let error_code: i16 = r.read_i16()?
+        let error_message: Option<str> = codec_read_nullable_str(mut r, flex)?
+        codec_skip_tags(mut r, flex)?
+        results.push(AclCreationResult { error_code, error_message })
+        i += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    CreateAclsResponse { throttle_time_ms, results }
+}
+
+pub fn CreateAclsResponse.encode(resp: CreateAclsResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_CREATE_ACLS, version)
+    w.write_i32(resp.throttle_time_ms)
+    codec_write_array_len(mut w, resp.results.len(), flex)
+    for res in resp.results {
+        w.write_i16(res.error_code)
+        codec_write_nullable_str(mut w, res.error_message, flex)
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct DeleteAclsFilter {
+    pub resource_type_filter: i8
+    pub resource_name_filter: Option<str>
+    pub pattern_type_filter: i8 = 3
+    pub principal_filter: Option<str>
+    pub host_filter: Option<str>
+    pub operation: i8
+    pub permission_type: i8
+}
+
+@derive(Eq, Show)
+pub struct DeleteAclsRequest {
+    pub filters: Vec<DeleteAclsFilter>
+}
+
+pub fn DeleteAclsRequest.decode(mut r: WireReader, version: i16) -> DeleteAclsRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_DELETE_ACLS, version)
+    let n: u32 = codec_read_array_len(mut r, flex)?
+    let filters: Vec<DeleteAclsFilter> = Vec.with_capacity(codec_vec_cap(n))
+    let i: u32 = 0
+    while i < n {
+        let resource_type_filter: i8 = r.read_i8()?
+        let resource_name_filter: Option<str> = codec_read_nullable_str(mut r, flex)?
+        let pattern_type_filter: i8 = if version >= 1 { r.read_i8()? } else { 3 }
+        let principal_filter: Option<str> = codec_read_nullable_str(mut r, flex)?
+        let host_filter: Option<str> = codec_read_nullable_str(mut r, flex)?
+        let operation: i8 = r.read_i8()?
+        let permission_type: i8 = r.read_i8()?
+        codec_skip_tags(mut r, flex)?
+        filters.push(DeleteAclsFilter {
+            resource_type_filter
+            resource_name_filter
+            pattern_type_filter
+            principal_filter
+            host_filter
+            operation
+            permission_type
+        })
+        i += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    DeleteAclsRequest { filters }
+}
+
+pub fn DeleteAclsRequest.encode(req: DeleteAclsRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_DELETE_ACLS, version)
+    codec_write_array_len(mut w, req.filters.len(), flex)
+    for f in req.filters {
+        w.write_i8(f.resource_type_filter)
+        codec_write_nullable_str(mut w, f.resource_name_filter, flex)
+        if version >= 1 { w.write_i8(f.pattern_type_filter) }
+        codec_write_nullable_str(mut w, f.principal_filter, flex)
+        codec_write_nullable_str(mut w, f.host_filter, flex)
+        w.write_i8(f.operation)
+        w.write_i8(f.permission_type)
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct DeleteAclsMatchingAcl {
+    pub error_code: i16
+    pub error_message: Option<str>
+    pub resource_type: i8
+    pub resource_name: str
+    pub pattern_type: i8 = 3
+    pub principal: str
+    pub host: str
+    pub operation: i8
+    pub permission_type: i8
+}
+
+@derive(Eq, Show)
+pub struct DeleteAclsFilterResult {
+    pub error_code: i16
+    pub error_message: Option<str>
+    pub matching_acls: Vec<DeleteAclsMatchingAcl>
+}
+
+@derive(Eq, Show)
+pub struct DeleteAclsResponse {
+    pub throttle_time_ms: i32
+    pub filter_results: Vec<DeleteAclsFilterResult>
+}
+
+pub fn DeleteAclsResponse.decode(mut r: WireReader, version: i16) -> DeleteAclsResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_DELETE_ACLS, version)
+    let throttle_time_ms: i32 = r.read_i32()?
+    let rn: u32 = codec_read_array_len(mut r, flex)?
+    let filter_results: Vec<DeleteAclsFilterResult> = Vec.with_capacity(codec_vec_cap(rn))
+    let ri: u32 = 0
+    while ri < rn {
+        let error_code: i16 = r.read_i16()?
+        let error_message: Option<str> = codec_read_nullable_str(mut r, flex)?
+        let mn: u32 = codec_read_array_len(mut r, flex)?
+        let matching_acls: Vec<DeleteAclsMatchingAcl> = Vec.with_capacity(codec_vec_cap(mn))
+        let mi: u32 = 0
+        while mi < mn {
+            let m_error_code: i16 = r.read_i16()?
+            let m_error_message: Option<str> = codec_read_nullable_str(mut r, flex)?
+            let resource_type: i8 = r.read_i8()?
+            let resource_name: str = codec_read_str(mut r, flex)?
+            let pattern_type: i8 = if version >= 1 { r.read_i8()? } else { 3 }
+            let principal: str = codec_read_str(mut r, flex)?
+            let host: str = codec_read_str(mut r, flex)?
+            let operation: i8 = r.read_i8()?
+            let permission_type: i8 = r.read_i8()?
+            codec_skip_tags(mut r, flex)?
+            matching_acls.push(DeleteAclsMatchingAcl {
+                error_code: m_error_code
+                error_message: m_error_message
+                resource_type
+                resource_name
+                pattern_type
+                principal
+                host
+                operation
+                permission_type
+            })
+            mi += 1
+        }
+        codec_skip_tags(mut r, flex)?
+        filter_results.push(DeleteAclsFilterResult { error_code, error_message, matching_acls })
+        ri += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    DeleteAclsResponse { throttle_time_ms, filter_results }
+}
+
+pub fn DeleteAclsResponse.encode(resp: DeleteAclsResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_DELETE_ACLS, version)
+    w.write_i32(resp.throttle_time_ms)
+    codec_write_array_len(mut w, resp.filter_results.len(), flex)
+    for fr in resp.filter_results {
+        w.write_i16(fr.error_code)
+        codec_write_nullable_str(mut w, fr.error_message, flex)
+        codec_write_array_len(mut w, fr.matching_acls.len(), flex)
+        for acl in fr.matching_acls {
+            w.write_i16(acl.error_code)
+            codec_write_nullable_str(mut w, acl.error_message, flex)
+            w.write_i8(acl.resource_type)
+            codec_write_str(mut w, acl.resource_name, flex)
+            if version >= 1 { w.write_i8(acl.pattern_type) }
+            codec_write_str(mut w, acl.principal, flex)
+            codec_write_str(mut w, acl.host, flex)
+            w.write_i8(acl.operation)
+            w.write_i8(acl.permission_type)
+            codec_write_tags(mut w, flex)
+        }
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct DescribeTransactionsRequest {
+    pub transactional_ids: Vec<str>
+}
+
+pub fn DescribeTransactionsRequest.decode(mut r: WireReader, version: i16) -> DescribeTransactionsRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_DESCRIBE_TRANSACTIONS, version)
+    let transactional_ids: Vec<str> = codec_read_str_vec(mut r, flex)?
+    codec_skip_tags(mut r, flex)?
+    DescribeTransactionsRequest { transactional_ids }
+}
+
+pub fn DescribeTransactionsRequest.encode(req: DescribeTransactionsRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_DESCRIBE_TRANSACTIONS, version)
+    codec_write_str_vec(mut w, req.transactional_ids, flex)
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct TransactionTopicData {
+    pub topic: str
+    pub partitions: Vec<i32>
+}
+
+@derive(Eq, Show)
+pub struct TransactionState {
+    pub error_code: i16
+    pub transactional_id: str
+    pub transaction_state: str
+    pub transaction_timeout_ms: i32
+    pub transaction_start_time_ms: i64
+    pub producer_id: i64
+    pub producer_epoch: i16
+    pub topics: Vec<TransactionTopicData>
+}
+
+@derive(Eq, Show)
+pub struct DescribeTransactionsResponse {
+    pub throttle_time_ms: i32
+    pub transaction_states: Vec<TransactionState>
+}
+
+pub fn DescribeTransactionsResponse.decode(mut r: WireReader, version: i16) -> DescribeTransactionsResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_DESCRIBE_TRANSACTIONS, version)
+    let throttle_time_ms: i32 = r.read_i32()?
+    let n: u32 = codec_read_array_len(mut r, flex)?
+    let transaction_states: Vec<TransactionState> = Vec.with_capacity(codec_vec_cap(n))
+    let i: u32 = 0
+    while i < n {
+        let error_code: i16 = r.read_i16()?
+        let transactional_id: str = codec_read_str(mut r, flex)?
+        let transaction_state: str = codec_read_str(mut r, flex)?
+        let transaction_timeout_ms: i32 = r.read_i32()?
+        let transaction_start_time_ms: i64 = r.read_i64()?
+        let producer_id: i64 = r.read_i64()?
+        let producer_epoch: i16 = r.read_i16()?
+        let tn: u32 = codec_read_array_len(mut r, flex)?
+        let topics: Vec<TransactionTopicData> = Vec.with_capacity(codec_vec_cap(tn))
+        let ti: u32 = 0
+        while ti < tn {
+            let topic: str = codec_read_str(mut r, flex)?
+            let partitions: Vec<i32> = codec_read_i32_vec(mut r, flex)?
+            codec_skip_tags(mut r, flex)?
+            topics.push(TransactionTopicData { topic, partitions })
+            ti += 1
+        }
+        codec_skip_tags(mut r, flex)?
+        transaction_states.push(TransactionState {
+            error_code
+            transactional_id
+            transaction_state
+            transaction_timeout_ms
+            transaction_start_time_ms
+            producer_id
+            producer_epoch
+            topics
+        })
+        i += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    DescribeTransactionsResponse { throttle_time_ms, transaction_states }
+}
+
+pub fn DescribeTransactionsResponse.encode(resp: DescribeTransactionsResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_DESCRIBE_TRANSACTIONS, version)
+    w.write_i32(resp.throttle_time_ms)
+    codec_write_array_len(mut w, resp.transaction_states.len(), flex)
+    for ts in resp.transaction_states {
+        w.write_i16(ts.error_code)
+        codec_write_str(mut w, ts.transactional_id, flex)
+        codec_write_str(mut w, ts.transaction_state, flex)
+        w.write_i32(ts.transaction_timeout_ms)
+        w.write_i64(ts.transaction_start_time_ms)
+        w.write_i64(ts.producer_id)
+        w.write_i16(ts.producer_epoch)
+        codec_write_array_len(mut w, ts.topics.len(), flex)
+        for td in ts.topics {
+            codec_write_str(mut w, td.topic, flex)
+            codec_write_i32_vec(mut w, td.partitions, flex)
+            codec_write_tags(mut w, flex)
+        }
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct ListTransactionsRequest {
+    pub state_filters: Vec<str>
+    pub producer_id_filters: Vec<i64>
+}
+
+pub fn ListTransactionsRequest.decode(mut r: WireReader, version: i16) -> ListTransactionsRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_LIST_TRANSACTIONS, version)
+    let state_filters: Vec<str> = codec_read_str_vec(mut r, flex)?
+    let producer_id_filters: Vec<i64> = acl_txn_read_i64_vec(mut r, flex)?
+    codec_skip_tags(mut r, flex)?
+    ListTransactionsRequest { state_filters, producer_id_filters }
+}
+
+pub fn ListTransactionsRequest.encode(req: ListTransactionsRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_LIST_TRANSACTIONS, version)
+    codec_write_str_vec(mut w, req.state_filters, flex)
+    acl_txn_write_i64_vec(mut w, req.producer_id_filters, flex)
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct ListedTransactionState {
+    pub transactional_id: str
+    pub producer_id: i64
+    pub transaction_state: str
+}
+
+@derive(Eq, Show)
+pub struct ListTransactionsResponse {
+    pub throttle_time_ms: i32
+    pub error_code: i16
+    pub unknown_state_filters: Vec<str>
+    pub transaction_states: Vec<ListedTransactionState>
+}
+
+pub fn ListTransactionsResponse.decode(mut r: WireReader, version: i16) -> ListTransactionsResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_LIST_TRANSACTIONS, version)
+    let throttle_time_ms: i32 = r.read_i32()?
+    let error_code: i16 = r.read_i16()?
+    let unknown_state_filters: Vec<str> = codec_read_str_vec(mut r, flex)?
+    let n: u32 = codec_read_array_len(mut r, flex)?
+    let transaction_states: Vec<ListedTransactionState> = Vec.with_capacity(codec_vec_cap(n))
+    let i: u32 = 0
+    while i < n {
+        let transactional_id: str = codec_read_str(mut r, flex)?
+        let producer_id: i64 = r.read_i64()?
+        let transaction_state: str = codec_read_str(mut r, flex)?
+        codec_skip_tags(mut r, flex)?
+        transaction_states.push(ListedTransactionState { transactional_id, producer_id, transaction_state })
+        i += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    ListTransactionsResponse { throttle_time_ms, error_code, unknown_state_filters, transaction_states }
+}
+
+pub fn ListTransactionsResponse.encode(resp: ListTransactionsResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_LIST_TRANSACTIONS, version)
+    w.write_i32(resp.throttle_time_ms)
+    w.write_i16(resp.error_code)
+    codec_write_str_vec(mut w, resp.unknown_state_filters, flex)
+    codec_write_array_len(mut w, resp.transaction_states.len(), flex)
+    for ts in resp.transaction_states {
+        codec_write_str(mut w, ts.transactional_id, flex)
+        w.write_i64(ts.producer_id)
+        codec_write_str(mut w, ts.transaction_state, flex)
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}

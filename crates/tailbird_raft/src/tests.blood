@@ -1,0 +1,2000 @@
+namespace tailbird_raft
+
+priv struct QueuedAct {
+    pub from: u32
+    pub action: RaftAction
+}
+
+priv fn test_cluster(ids: Vec<u32>) -> Vec<RaftNode> {
+    let nodes: Vec<RaftNode> = []
+    for id in ids {
+        nodes.push(RaftNode.new(RaftConfig { node_id: id, peers: ids.clone() }))
+    }
+    nodes
+}
+
+priv fn cluster_pos(nodes: Vec<RaftNode>, id: u32) -> Option<u64> {
+    let i: u64 = 0
+    let n = nodes.len()
+    while i < n {
+        if nodes[i].node_id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn cluster_get(nodes: Vec<RaftNode>, id: u32) -> Option<RaftNode> {
+    let .Some(pos) = cluster_pos(nodes, id) else { return .None }
+    .Some(nodes[pos].clone())
+}
+
+priv fn cluster_last_index(nodes: Vec<RaftNode>, id: u32) -> u64 {
+    let .Some(pos) = cluster_pos(nodes, id) else { return 0 }
+    nodes[pos].last_index()
+}
+
+priv fn cluster_step(mut nodes: Vec<RaftNode>, id: u32, move ev: RaftEvent) -> Vec<RaftAction> {
+    let .Some(pos) = cluster_pos(nodes, id) else { return [] }
+    let node = nodes[pos].clone()
+    let actions = node.step(move ev)
+    nodes[pos] = node
+    actions
+}
+
+priv fn cluster_pump_limited(mut nodes: Vec<RaftNode>, start_from: u32, move initial: Vec<RaftAction>, blocked: u32) {
+    let queue: Vec<QueuedAct> = []
+    for a in move initial {
+        queue.push(QueuedAct { from: start_from, action: a })
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let from = queue[head].from
+        let act = queue[head].action.clone()
+        head += 1
+        match move act {
+            .Send { to, msg } => {
+                if blocked == 0 || (from != blocked && to != blocked) {
+                    let acts = cluster_step(mut nodes, to, .Message { from, msg })
+                    for na in move acts {
+                        queue.push(QueuedAct { from: to, action: na })
+                    }
+                }
+            },
+            .Persist { term, .. } => {
+                let li = cluster_last_index(nodes, from)
+                let acts = cluster_step(mut nodes, from, .Flushed { term, last_index: li })
+                for na in move acts {
+                    queue.push(QueuedAct { from, action: na })
+                }
+            },
+            .Commit { .. } | .ReadReady { .. } | .InstallSnapshot { .. } => {},
+        }
+    }
+}
+
+priv fn cluster_pump(mut nodes: Vec<RaftNode>, start_from: u32, move initial: Vec<RaftAction>) {
+    cluster_pump_limited(mut nodes, start_from, move initial, 0)
+}
+
+priv fn tick_and_pump_limited(mut nodes: Vec<RaftNode>, id: u32, ticks: u64, blocked: u32) {
+    let t: u64 = 0
+    while t < ticks {
+        let acts = cluster_step(mut nodes, id, .Tick)
+        if acts.len() > 0 {
+            cluster_pump_limited(mut nodes, id, move acts, blocked)
+        }
+        t += 1
+    }
+}
+
+priv fn tick_and_pump(mut nodes: Vec<RaftNode>, id: u32, ticks: u64) {
+    tick_and_pump_limited(mut nodes, id, ticks, 0)
+}
+
+priv fn elect_node(mut nodes: Vec<RaftNode>, id: u32) {
+    tick_and_pump(mut nodes, id, 10)
+}
+
+priv fn find_send_to(actions: Vec<RaftAction>, id: u32) -> Option<RaftMsg> {
+    let found: Option<RaftMsg> = .None
+    for a in actions {
+        if a is .Send { to, msg } {
+            if to == id { found = .Some(msg.clone()) }
+        }
+    }
+    found
+}
+
+test "single node election propose flush commit readindex" {
+    let node = RaftNode.new(RaftConfig { node_id: 1, peers: [1] })
+    let t: u64 = 0
+    while t < 10 {
+        let acts = node.step(.Tick)
+        if t == 9 {
+            let persisted = false
+            for a in acts {
+                if a is .Persist { .. } { persisted = true }
+            }
+            assert persisted
+        }
+        t += 1
+    }
+    assert node.role == RaftRole.Leader
+    assert node.current_term == 1
+    assert node.leader_id == .Some(1)
+    let fl0 = node.step(.Flushed { term: 1, last_index: 0 })
+    assert fl0.len() == 0
+
+    let pa = node.step(.Propose { payload: std.bytes.of_str("hello") })
+    let saw_persist = false
+    for a in pa {
+        if a is .Persist { .. } { saw_persist = true }
+    }
+    assert saw_persist
+    assert node.last_index() == 1
+    assert node.commit_index == 0
+
+    let fl1 = node.step(.Flushed { term: 1, last_index: 1 })
+    let saw_commit = false
+    let commit_len: u64 = 0
+    for a in fl1 {
+        if a is .Commit { entries } {
+            saw_commit = true
+            commit_len = entries.len()
+        }
+    }
+    assert saw_commit
+    assert commit_len == 1
+    assert node.commit_index == 1
+
+    let ra = node.step(.ReadIndex { req_id: 9 })
+    assert ra.len() == 1
+    assert ra[0] is .ReadReady { req_id: 9, index: 1 }
+}
+
+test "uncommitted cap rejects proposals" {
+    let node = RaftNode.new(RaftConfig { node_id: 1, peers: [1], max_uncommitted: 2 })
+    let t: u64 = 0
+    while t < 10 {
+        let _ = node.step(.Tick)
+        t += 1
+    }
+    let _ = node.step(.Flushed { term: 1, last_index: 0 })
+    assert node.role == RaftRole.Leader
+    let p1 = node.step(.Propose { payload: std.bytes.of_str("one") })
+    assert p1.len() >= 1
+    let p2 = node.step(.Propose { payload: std.bytes.of_str("two") })
+    assert p2.len() >= 1
+    assert node.last_index() == 2
+    let p3 = node.step(.Propose { payload: std.bytes.of_str("three") })
+    assert p3.len() == 0
+    assert node.last_index() == 2
+    assert node.proposal_was_rejected()
+    assert node.take_proposal_rejection()
+    assert !node.proposal_was_rejected()
+    assert node.rejected_proposals == 1
+}
+
+test "safe post crash voting requires recovery check" {
+    let node = RaftNode.new(RaftConfig { node_id: 2, peers: [1, 2, 3], awaiting_recovery_check: true })
+    let t: u64 = 0
+    while t < 20 {
+        let acts = node.step(.Tick)
+        assert acts.len() == 0
+        t += 1
+    }
+    assert node.role == RaftRole.Follower
+    assert node.current_term == 0
+
+    let pv = RaftMsg.PreVoteReq { term: 1, candidate_id: 1, last_log_index: 0, last_log_term: 0 }
+    let pva = node.step(.Message { from: 1, msg: pv })
+    let .Some(pvm) = find_send_to(pva, 1) else { assert false; return }
+    match pvm {
+        .PreVoteResp { term, vote_granted } => {
+            assert term == 1
+            assert !vote_granted
+        },
+        _ => { assert false },
+    }
+
+    let rv = RaftMsg.RequestVoteReq { term: 1, candidate_id: 1, last_log_index: 0, last_log_term: 0 }
+    let rva = node.step(.Message { from: 1, msg: rv })
+    let saw_persist = false
+    for a in rva {
+        if a is .Persist { .. } { saw_persist = true }
+    }
+    assert saw_persist
+    assert node.awaiting_recovery_check
+    let rvfl = node.step(.Flushed { term: 1, last_index: 0 })
+    let .Some(rvm) = find_send_to(rvfl, 1) else { assert false; return }
+    match rvm {
+        .RequestVoteResp { term, vote_granted } => {
+            assert term == 1
+            assert !vote_granted
+        },
+        _ => { assert false },
+    }
+
+    node.complete_recovery_check()
+    assert !node.awaiting_recovery_check
+    let rv2 = RaftMsg.RequestVoteReq { term: 1, candidate_id: 1, last_log_index: 0, last_log_term: 0 }
+    let _ = node.step(.Message { from: 1, msg: rv2 })
+    let fl2 = node.step(.Flushed { term: 1, last_index: 0 })
+    let .Some(rvm2) = find_send_to(fl2, 1) else { assert false; return }
+    match rvm2 {
+        .RequestVoteResp { term, vote_granted } => {
+            assert term == 1
+            assert vote_granted
+        },
+        _ => { assert false },
+    }
+    assert node.voted_for == .Some(1)
+
+    let node2 = RaftNode.new(RaftConfig { node_id: 3, peers: [1, 2, 3], awaiting_recovery_check: true })
+    let ae = RaftMsg.AppendEntriesReq { term: 1, leader_id: 1, prev_log_index: 0, prev_log_term: 0, leader_commit: 0, entries: [] }
+    let _ = node2.step(.Message { from: 1, msg: ae })
+    assert !node2.awaiting_recovery_check
+    let _ = node2.step(.Flushed { term: 1, last_index: 0 })
+}
+
+test "3-node cluster election replication failover" {
+    let nodes = test_cluster([1, 2, 3])
+    elect_node(mut nodes, 1)
+    let .Some(n1) = cluster_get(nodes, 1) else { assert false; return }
+    assert n1.role == RaftRole.Leader
+    assert n1.current_term == 1
+
+    let pa = cluster_step(mut nodes, 1, .Propose { payload: std.bytes.of_str("hello") })
+    cluster_pump(mut nodes, 1, move pa)
+    tick_and_pump(mut nodes, 1, 3)
+    let .Some(l1) = cluster_get(nodes, 1) else { assert false; return }
+    let .Some(f2) = cluster_get(nodes, 2) else { assert false; return }
+    let .Some(f3) = cluster_get(nodes, 3) else { assert false; return }
+    assert l1.commit_index == 1
+    assert f2.commit_index == 1
+    assert f3.commit_index == 1
+    assert f2.log.len() == 1
+    assert f3.log.len() == 1
+    assert f2.log[0].payload == std.bytes.of_str("hello")
+    assert f3.log[0].payload == std.bytes.of_str("hello")
+
+    tick_and_pump(mut nodes, 2, 10)
+    let .Some(n2a) = cluster_get(nodes, 2) else { assert false; return }
+    assert n2a.role == RaftRole.PreCandidate
+    assert n2a.current_term == 1
+    tick_and_pump(mut nodes, 3, 10)
+    let .Some(n3) = cluster_get(nodes, 3) else { assert false; return }
+    assert n3.role == RaftRole.Leader
+    assert n3.current_term == 2
+    let .Some(n1b) = cluster_get(nodes, 1) else { assert false; return }
+    assert n1b.role == RaftRole.Follower
+
+    let pa2 = cluster_step(mut nodes, 3, .Propose { payload: std.bytes.of_str("after-failover") })
+    cluster_pump(mut nodes, 3, move pa2)
+    tick_and_pump(mut nodes, 3, 3)
+    let .Some(n3b) = cluster_get(nodes, 3) else { assert false; return }
+    let .Some(n1c) = cluster_get(nodes, 1) else { assert false; return }
+    let .Some(n2b) = cluster_get(nodes, 2) else { assert false; return }
+    assert n3b.commit_index == 2
+    assert n1c.commit_index == 2
+    assert n2b.commit_index == 2
+    assert n3b.log[1].payload == std.bytes.of_str("after-failover")
+}
+
+test "3-node partition healing replicates to lagging follower" {
+    let nodes = test_cluster([1, 2, 3])
+    elect_node(mut nodes, 1)
+    let pa0 = cluster_step(mut nodes, 1, .Propose { payload: std.bytes.of_str("one") })
+    cluster_pump(mut nodes, 1, move pa0)
+    tick_and_pump(mut nodes, 1, 3)
+
+    let pa1 = cluster_step(mut nodes, 1, .Propose { payload: std.bytes.of_str("two") })
+    cluster_pump_limited(mut nodes, 1, move pa1, 3)
+    let pa2 = cluster_step(mut nodes, 1, .Propose { payload: std.bytes.of_str("three") })
+    cluster_pump_limited(mut nodes, 1, move pa2, 3)
+    tick_and_pump_limited(mut nodes, 1, 3, 3)
+
+    let .Some(leader) = cluster_get(nodes, 1) else { assert false; return }
+    let .Some(n2) = cluster_get(nodes, 2) else { assert false; return }
+    let .Some(n3) = cluster_get(nodes, 3) else { assert false; return }
+    assert leader.commit_index == 3
+    assert n2.commit_index == 3
+    assert n3.last_index() == 1
+    assert n3.commit_index == 1
+
+    tick_and_pump(mut nodes, 1, 3)
+    let .Some(n3b) = cluster_get(nodes, 3) else { assert false; return }
+    assert n3b.last_index() == 3
+    assert n3b.commit_index == 3
+    assert n3b.log[1].payload == std.bytes.of_str("two")
+    assert n3b.log[2].payload == std.bytes.of_str("three")
+}
+
+test "pre-vote prevents term inflation by partitioned follower" {
+    let nodes = test_cluster([1, 2, 3])
+    elect_node(mut nodes, 1)
+    let .Some(before) = cluster_get(nodes, 3) else { assert false; return }
+    let term_before = before.current_term
+    assert term_before == 1
+
+    tick_and_pump_limited(mut nodes, 3, 30, 3)
+    let .Some(after) = cluster_get(nodes, 3) else { assert false; return }
+    assert after.current_term == term_before
+    assert after.role == RaftRole.PreCandidate
+    let acts = cluster_step(mut nodes, 3, .Tick)
+    let saw_persist = false
+    for a in acts {
+        if a is .Persist { .. } { saw_persist = true }
+    }
+    assert !saw_persist
+    let .Some(after2) = cluster_get(nodes, 3) else { assert false; return }
+    assert after2.current_term == term_before
+}
+
+test "leader steps down when isolated from majority" {
+    let nodes = test_cluster([1, 2, 3])
+    elect_node(mut nodes, 1)
+    let .Some(l1) = cluster_get(nodes, 1) else { assert false; return }
+    assert l1.role == RaftRole.Leader
+    tick_and_pump_limited(mut nodes, 1, 20, 1)
+    let .Some(l2) = cluster_get(nodes, 1) else { assert false; return }
+    assert l2.role == RaftRole.Follower
+    assert l2.leader_id == .None
+}
+
+test "readindex waits for majority in 3-node cluster" {
+    let nodes = test_cluster([1, 2, 3])
+    elect_node(mut nodes, 1)
+    let pa = cluster_step(mut nodes, 1, .Propose { payload: std.bytes.of_str("read-val") })
+    cluster_pump(mut nodes, 1, move pa)
+    tick_and_pump(mut nodes, 1, 3)
+    let .Some(l) = cluster_get(nodes, 1) else { assert false; return }
+    assert l.commit_index == 1
+
+    let ra = cluster_step(mut nodes, 1, .ReadIndex { req_id: 77 })
+    let immediate = false
+    for a in ra {
+        if a is .ReadReady { .. } { immediate = true }
+    }
+    assert !immediate
+    let .Some(m2) = find_send_to(ra, 2) else { assert false; return }
+    let a2 = cluster_step(mut nodes, 2, .Message { from: 1, msg: m2 })
+    let .Some(resp) = find_send_to(a2, 1) else { assert false; return }
+    let la = cluster_step(mut nodes, 1, .Message { from: 2, msg: resp })
+    let ready = false
+    let ready_index: u64 = 0
+    for a in la {
+        if a is .ReadReady { req_id, index } {
+            if req_id == 77 {
+                ready = true
+                ready_index = index
+            }
+        }
+    }
+    assert ready
+    assert ready_index == 1
+}
+
+test "snapshot compaction and install snapshot to lagging follower" {
+    let nodes = test_cluster([1, 2, 3])
+    elect_node(mut nodes, 1)
+    let pa = cluster_step(mut nodes, 1, .Propose { payload: std.bytes.of_str("a") })
+    cluster_pump_limited(mut nodes, 1, move pa, 3)
+    let pb = cluster_step(mut nodes, 1, .Propose { payload: std.bytes.of_str("b") })
+    cluster_pump_limited(mut nodes, 1, move pb, 3)
+    let pc = cluster_step(mut nodes, 1, .Propose { payload: std.bytes.of_str("c") })
+    cluster_pump_limited(mut nodes, 1, move pc, 3)
+    let pd = cluster_step(mut nodes, 1, .Propose { payload: std.bytes.of_str("d") })
+    cluster_pump_limited(mut nodes, 1, move pd, 3)
+
+    let snap_bytes = std.bytes.of_str("snapdata")
+    let .Some(pos) = cluster_pos(nodes, 1) else { assert false; return }
+    let leader = nodes[pos].clone()
+    assert leader.create_snapshot(2, snap_bytes)
+    assert !leader.create_snapshot(2, snap_bytes)
+    assert leader.snapshot_index == 2
+    assert leader.snapshot_data == snap_bytes
+    assert leader.last_index() == 4
+    assert leader.log.len() == 2
+    assert leader.log[0].index == 3
+    nodes[pos] = leader
+
+    let .Some(leader2) = cluster_get(nodes, 1) else { assert false; return }
+    assert leader2.commit_index == 4
+    let .Some(lag) = cluster_get(nodes, 3) else { assert false; return }
+    assert lag.last_index() == 0
+    assert lag.snapshot_index == 0
+
+    let req_msg: Option<RaftMsg> = .None
+    let t: u64 = 0
+    while t < 3 {
+        let acts = cluster_step(mut nodes, 1, .Tick)
+        if t == 2 {
+            req_msg = find_send_to(acts, 3)
+        }
+        cluster_pump_limited(mut nodes, 1, move acts, 3)
+        t += 1
+    }
+    let .Some(req) = req_msg else { assert false; return }
+    let snap_idx_ok = match req {
+        .InstallSnapshotReq { term, leader_id, snapshot } => {
+            assert term == 1
+            assert leader_id == 1
+            assert snapshot.last_included_index == 2
+            assert snapshot.data == snap_bytes
+            true
+        },
+        _ => false,
+    }
+    assert snap_idx_ok
+
+    let n3a = cluster_step(mut nodes, 3, .Message { from: 1, msg: req })
+    let installed = false
+    let installed_data_ok = false
+    for a in n3a {
+        if a is .InstallSnapshot { snapshot } {
+            installed = true
+            if snapshot.last_included_index == 2 && snapshot.data == snap_bytes {
+                installed_data_ok = true
+            }
+        }
+    }
+    assert installed
+    assert installed_data_ok
+    cluster_pump(mut nodes, 3, move n3a)
+
+    let .Some(n3b) = cluster_get(nodes, 3) else { assert false; return }
+    assert n3b.snapshot_index == 2
+    assert n3b.snapshot_data == snap_bytes
+    assert n3b.last_index() == 4
+    assert n3b.commit_index == 4
+    assert n3b.log.len() == 2
+    assert n3b.log[0].payload == std.bytes.of_str("c")
+    assert n3b.log[1].payload == std.bytes.of_str("d")
+}
+
+test "multiraft manages control and data groups" {
+    let mr = MultiRaft.new(7)
+    let cfg = RaftConfig { peers: [7] }
+    mr.create_group(0, cfg)
+    mr.create_group(1, cfg)
+    mr.create_group(2, cfg)
+
+    let groups_seen: Set<u32> = Set.new<u32>()
+    let round: u64 = 0
+    while round < 10 {
+        let gas = mr.tick()
+        for ga in move gas {
+            groups_seen.insert(ga.group_id)
+            match move ga.action {
+                .Persist { term, .. } => {
+                    let flush_acts = mr.step(ga.group_id, .Flushed { term, last_index: 0 })
+                    let _ = flush_acts
+                },
+                _ => {},
+            }
+        }
+        round += 1
+    }
+    assert groups_seen.len() == 3
+    assert groups_seen.contains(0)
+    assert groups_seen.contains(1)
+    assert groups_seen.contains(2)
+    assert mr.is_leader(0)
+    assert mr.is_leader(1)
+    assert mr.is_leader(2)
+    assert mr.leader_of(0) == .Some(7)
+    assert mr.leader_of(1) == .Some(7)
+    assert mr.leader_of(2) == .Some(7)
+    assert !mr.is_leader(9)
+
+    let p1 = mr.propose(1, std.bytes.of_str("data-one"))
+    assert p1.len() > 0
+    let f1 = mr.step(1, .Flushed { term: 1, last_index: 1 })
+    let committed = false
+    for a in f1 {
+        if a is .Commit { .. } { committed = true }
+    }
+    assert committed
+    let p2 = mr.propose(2, std.bytes.of_str("data-two"))
+    assert p2.len() > 0
+    let f2 = mr.step(2, .Flushed { term: 1, last_index: 1 })
+    let _ = f2
+    let p0 = mr.propose(0, std.bytes.of_str("control"))
+    assert p0.len() > 0
+    let f0 = mr.step(0, .Flushed { term: 1, last_index: 1 })
+    let _ = f0
+
+    let .Some(g0) = mr.group(0) else { assert false; return }
+    let .Some(g1) = mr.group(1) else { assert false; return }
+    let .Some(g2) = mr.group(2) else { assert false; return }
+    assert g0.log.len() == 1
+    assert g1.log.len() == 1
+    assert g2.log.len() == 1
+    assert g0.log[0].payload == std.bytes.of_str("control")
+    assert g1.log[0].payload == std.bytes.of_str("data-one")
+    assert g2.log[0].payload == std.bytes.of_str("data-two")
+    assert g0.commit_index == 1
+    assert g1.commit_index == 1
+    assert g2.commit_index == 1
+    assert mr.group(9) is .None
+}
+
+test "non member messages cannot disrupt or inflate quorum" {
+    let node = RaftNode.new(RaftConfig { node_id: 2, peers: [1, 2, 3] })
+    let rv = RaftMsg.RequestVoteReq { term: 9, candidate_id: 99, last_log_index: 0, last_log_term: 0 }
+    let rva = node.step(.Message { from: 99, msg: rv })
+    assert rva.len() == 0
+    assert node.current_term == 0
+    assert node.voted_for == .None
+    let ae = RaftMsg.AppendEntriesReq { term: 9, leader_id: 99, prev_log_index: 0, prev_log_term: 0, leader_commit: 0, entries: [] }
+    let aea = node.step(.Message { from: 99, msg: ae })
+    assert aea.len() == 0
+    assert node.current_term == 0
+    let pv = RaftMsg.PreVoteReq { term: 9, candidate_id: 99, last_log_index: 0, last_log_term: 0 }
+    let pva = node.step(.Message { from: 99, msg: pv })
+    assert pva.len() == 0
+
+    let nodes = test_cluster([1, 2, 3])
+    elect_node(mut nodes, 1)
+    let _ = cluster_step(mut nodes, 1, .ReadIndex { req_id: 5 })
+    let resp = RaftMsg.AppendEntriesResp { term: 1, success: true, match_index: 0 }
+    let la = cluster_step(mut nodes, 1, .Message { from: 99, msg: resp })
+    let ready = false
+    for a in la {
+        if a is .ReadReady { .. } { ready = true }
+    }
+    assert !ready
+    let .Some(l2) = cluster_get(nodes, 1) else { assert false; return }
+    assert !l2.active_peers.contains(99)
+    assert !l2.read_acks.contains(99)
+    let inv = RaftMsg.AppendEntriesResp { term: 9, success: true, match_index: 0 }
+    let ia = cluster_step(mut nodes, 1, .Message { from: 101, msg: inv })
+    assert ia.len() == 0
+    let .Some(l3) = cluster_get(nodes, 1) else { assert false; return }
+    assert l3.current_term == 1
+    assert l3.role == RaftRole.Leader
+}
+
+test "prevote requires exact term and ignores stale grants" {
+    let node = RaftNode.new(RaftConfig { node_id: 1, peers: [1, 2, 3] })
+    let t: u64 = 0
+    while t < 10 {
+        let _ = node.step(.Tick)
+        t += 1
+    }
+    assert node.role == RaftRole.PreCandidate
+    assert node.current_term == 0
+    let stale = RaftMsg.PreVoteResp { term: 0, vote_granted: true }
+    let _ = node.step(.Message { from: 2, msg: stale })
+    assert node.role == RaftRole.PreCandidate
+    assert node.current_term == 0
+    let outsider = RaftMsg.PreVoteResp { term: 1, vote_granted: true }
+    let _ = node.step(.Message { from: 99, msg: outsider })
+    assert node.role == RaftRole.PreCandidate
+    assert node.current_term == 0
+    let valid = RaftMsg.PreVoteResp { term: 1, vote_granted: true }
+    let acts = node.step(.Message { from: 2, msg: valid })
+    assert node.role == RaftRole.Candidate
+    assert node.current_term == 1
+    assert node.voted_for == .Some(1)
+    let persisted = false
+    for a in acts {
+        if a is .Persist { .. } { persisted = true }
+    }
+    assert persisted
+    let fake_vote = RaftMsg.RequestVoteResp { term: 1, vote_granted: true }
+    let _ = node.step(.Message { from: 99, msg: fake_vote })
+    assert node.role == RaftRole.Candidate
+    let real_vote = RaftMsg.RequestVoteResp { term: 1, vote_granted: true }
+    let _ = node.step(.Message { from: 2, msg: real_vote })
+    assert node.role == RaftRole.Leader
+    let h = RaftNode.new(RaftConfig { node_id: 1, peers: [1, 2, 3] })
+    let ht: u64 = 0
+    while ht < 10 {
+        let _ = h.step(.Tick)
+        ht += 1
+    }
+    assert h.role == RaftRole.PreCandidate
+    let high = RaftMsg.PreVoteResp { term: 2, vote_granted: false }
+    let ha = h.step(.Message { from: 2, msg: high })
+    assert h.current_term == 2
+    assert h.role == RaftRole.Follower
+    let high_persisted = false
+    for a in ha {
+        if a is .Persist { .. } { high_persisted = true }
+    }
+    assert high_persisted
+}
+
+test "leader holds append entries until its log is durable" {
+    let nodes = test_cluster([1, 2, 3])
+    elect_node(mut nodes, 1)
+    let pa = cluster_step(mut nodes, 1, .Propose { payload: std.bytes.of_str("x") })
+    let saw_persist = false
+    let sent_before = false
+    for a in pa {
+        if a is .Persist { .. } { saw_persist = true }
+        if a is .Send { .. } { sent_before = true }
+    }
+    assert saw_persist
+    assert !sent_before
+    let fl = cluster_step(mut nodes, 1, .Flushed { term: 1, last_index: 1 })
+    let sent_after = false
+    for a in fl {
+        if a is .Send { to, msg } {
+            if to == 2 || to == 3 {
+                if msg is .AppendEntriesReq { .. } { sent_after = true }
+            }
+        }
+    }
+    assert sent_after
+}
+
+test "durable index ignores stale flushes and lower term updates" {
+    let n = RaftNode.new(RaftConfig { node_id: 1, peers: [1] })
+    let t: u64 = 0
+    while t < 10 {
+        let _ = n.step(.Tick)
+        t += 1
+    }
+    assert n.role == RaftRole.Leader
+    let _ = n.step(.Propose { payload: std.bytes.of_str("a") })
+    let _ = n.step(.Propose { payload: std.bytes.of_str("b") })
+    let _ = n.step(.Flushed { term: 1, last_index: 2 })
+    assert n.durable_index == 2
+    assert n.commit_index == 2
+    let _ = n.step(.Flushed { term: 1, last_index: 1 })
+    assert n.durable_index == 2
+    assert n.commit_index == 2
+
+    let f = RaftNode.new(RaftConfig { node_id: 3, peers: [1, 2, 3] })
+    let e1 = RaftLogEntry { index: 1, term: 1, payload: std.bytes.of_str("a") }
+    let e2 = RaftLogEntry { index: 2, term: 1, payload: std.bytes.of_str("b") }
+    let ae1 = RaftMsg.AppendEntriesReq { term: 1, leader_id: 1, prev_log_index: 0, prev_log_term: 0, leader_commit: 0, entries: [e1, e2] }
+    let _ = f.step(.Message { from: 1, msg: ae1 })
+    assert f.last_index() == 2
+    assert f.durable_index == 0
+    let rv = RaftMsg.RequestVoteReq { term: 2, candidate_id: 2, last_log_index: 0, last_log_term: 0 }
+    let _ = f.step(.Message { from: 2, msg: rv })
+    assert f.current_term == 2
+    let _ = f.step(.Flushed { term: 2, last_index: 0 })
+    assert f.durable_index == 0
+    let _ = f.step(.Flushed { term: 1, last_index: 2 })
+    assert f.durable_index == 2
+
+    let g = RaftNode.new(RaftConfig { node_id: 3, peers: [1, 2, 3] })
+    let old_e = RaftLogEntry { index: 1, term: 1, payload: std.bytes.of_str("old") }
+    let ae_old = RaftMsg.AppendEntriesReq { term: 1, leader_id: 1, prev_log_index: 0, prev_log_term: 0, leader_commit: 0, entries: [old_e] }
+    let _ = g.step(.Message { from: 1, msg: ae_old })
+    let new_e = RaftLogEntry { index: 1, term: 2, payload: std.bytes.of_str("new") }
+    let ae_new = RaftMsg.AppendEntriesReq { term: 2, leader_id: 2, prev_log_index: 0, prev_log_term: 0, leader_commit: 0, entries: [new_e] }
+    let _ = g.step(.Message { from: 2, msg: ae_new })
+    assert g.last_index() == 1
+    assert g.log[0].term == 2
+    let _ = g.step(.Flushed { term: 1, last_index: 1 })
+    assert g.durable_index == 0
+    let _ = g.step(.Flushed { term: 2, last_index: 1 })
+    assert g.durable_index == 1
+}
+
+test "snapshot install clamps durable index and rejects stale snapshot" {
+    let f = RaftNode.new(RaftConfig { node_id: 3, peers: [1, 2, 3] })
+    let entries: Vec<RaftLogEntry> = [
+        RaftLogEntry { index: 1, term: 1, payload: std.bytes.of_str("a") },
+        RaftLogEntry { index: 2, term: 1, payload: std.bytes.of_str("b") },
+        RaftLogEntry { index: 3, term: 1, payload: std.bytes.of_str("c") },
+        RaftLogEntry { index: 4, term: 1, payload: std.bytes.of_str("d") },
+    ]
+    let ae = RaftMsg.AppendEntriesReq { term: 1, leader_id: 1, prev_log_index: 0, prev_log_term: 0, leader_commit: 0, entries }
+    let _ = f.step(.Message { from: 1, msg: ae })
+    let _ = f.step(.Flushed { term: 1, last_index: 4 })
+    assert f.durable_index == 4
+    assert f.last_index() == 4
+    let snap = RaftSnapshot { last_included_index: 3, last_included_term: 2, data: std.bytes.of_str("snap3") }
+    let _ = f.step(.Message { from: 2, msg: .InstallSnapshotReq { term: 2, leader_id: 2, snapshot: snap } })
+    assert f.snapshot_index == 3
+    assert f.snapshot_term == 2
+    assert f.commit_index == 3
+    assert f.last_index() == 3
+    assert f.durable_index == 3
+    assert f.log.len() == 0
+
+    let s = RaftNode.new(RaftConfig { node_id: 3, peers: [1, 2, 3] })
+    let committed: Vec<RaftLogEntry> = [
+        RaftLogEntry { index: 1, term: 1, payload: std.bytes.of_str("a") },
+        RaftLogEntry { index: 2, term: 1, payload: std.bytes.of_str("b") },
+        RaftLogEntry { index: 3, term: 1, payload: std.bytes.of_str("c") },
+    ]
+    let aec = RaftMsg.AppendEntriesReq { term: 1, leader_id: 1, prev_log_index: 0, prev_log_term: 0, leader_commit: 3, entries: committed }
+    let _ = s.step(.Message { from: 1, msg: aec })
+    let _ = s.step(.Flushed { term: 1, last_index: 3 })
+    assert s.commit_index == 3
+    let stale = RaftSnapshot { last_included_index: 2, last_included_term: 1, data: std.bytes.of_str("stale") }
+    let acts = s.step(.Message { from: 1, msg: .InstallSnapshotReq { term: 1, leader_id: 1, snapshot: stale } })
+    assert s.snapshot_index == 0
+    assert s.snapshot_data.len() == 0
+    assert s.commit_index == 3
+    assert s.last_index() == 3
+    assert s.log.len() == 3
+    let installed = false
+    let resp_ok = false
+    for a in acts {
+        if a is .InstallSnapshot { .. } { installed = true }
+        if a is .Send { to, msg } {
+            if to == 1 {
+                if msg is .InstallSnapshotResp { term, last_included_index } {
+                    if term == 1 && last_included_index == 0 { resp_ok = true }
+                }
+            }
+        }
+    }
+    assert !installed
+    assert resp_ok
+
+    let k = RaftNode.new(RaftConfig { node_id: 3, peers: [1, 2, 3] })
+    let suffix: Vec<RaftLogEntry> = [
+        RaftLogEntry { index: 1, term: 1, payload: std.bytes.of_str("a") },
+        RaftLogEntry { index: 2, term: 1, payload: std.bytes.of_str("b") },
+        RaftLogEntry { index: 3, term: 1, payload: std.bytes.of_str("c") },
+        RaftLogEntry { index: 4, term: 1, payload: std.bytes.of_str("d") },
+    ]
+    let aek = RaftMsg.AppendEntriesReq { term: 1, leader_id: 1, prev_log_index: 0, prev_log_term: 0, leader_commit: 0, entries: suffix }
+    let _ = k.step(.Message { from: 1, msg: aek })
+    let _ = k.step(.Flushed { term: 1, last_index: 4 })
+    assert k.durable_index == 4
+    let keep_snap = RaftSnapshot { last_included_index: 2, last_included_term: 1, data: std.bytes.of_str("keep") }
+    let _ = k.step(.Message { from: 1, msg: .InstallSnapshotReq { term: 1, leader_id: 1, snapshot: keep_snap } })
+    assert k.snapshot_index == 2
+    assert k.log.len() == 2
+    assert k.log[0].index == 3
+    assert k.log[1].index == 4
+    assert k.last_index() == 4
+    assert k.commit_index == 2
+    assert k.durable_index == 4
+}
+
+test "snapshot creation requires committed index" {
+    let n = RaftNode.new(RaftConfig { node_id: 1, peers: [1] })
+    let t: u64 = 0
+    while t < 10 {
+        let _ = n.step(.Tick)
+        t += 1
+    }
+    let _ = n.step(.Flushed { term: 1, last_index: 0 })
+    let _ = n.step(.Propose { payload: std.bytes.of_str("a") })
+    assert n.last_index() == 1
+    assert n.commit_index == 0
+    assert !n.create_snapshot(1, std.bytes.of_str("snap"))
+    assert n.snapshot_index == 0
+    assert n.log.len() == 1
+    let _ = n.step(.Flushed { term: 1, last_index: 1 })
+    assert n.commit_index == 1
+    assert n.create_snapshot(1, std.bytes.of_str("snap"))
+    assert n.snapshot_index == 1
+    assert n.log.len() == 0
+    assert !n.create_snapshot(2, std.bytes.of_str("snap"))
+}
+
+test "append entries cannot truncate committed or pending entries" {
+    let n = RaftNode.new(RaftConfig { node_id: 3, peers: [1, 2, 3] })
+    let entries: Vec<RaftLogEntry> = [
+        RaftLogEntry { index: 1, term: 1, payload: std.bytes.of_str("a") },
+        RaftLogEntry { index: 2, term: 1, payload: std.bytes.of_str("b") },
+        RaftLogEntry { index: 3, term: 1, payload: std.bytes.of_str("c") },
+    ]
+    let ae = RaftMsg.AppendEntriesReq { term: 1, leader_id: 1, prev_log_index: 0, prev_log_term: 0, leader_commit: 3, entries }
+    let _ = n.step(.Message { from: 1, msg: ae })
+    let _ = n.step(.Flushed { term: 1, last_index: 3 })
+    assert n.commit_index == 3
+    let bad_entries: Vec<RaftLogEntry> = [
+        RaftLogEntry { index: 1, term: 2, payload: std.bytes.of_str("bad") },
+    ]
+    let bad = RaftMsg.AppendEntriesReq { term: 2, leader_id: 2, prev_log_index: 0, prev_log_term: 0, leader_commit: 1, entries: bad_entries }
+    let _ = n.step(.Message { from: 2, msg: bad })
+    assert n.current_term == 2
+    assert n.commit_index == 3
+    assert n.last_index() == 3
+    assert n.log.len() == 3
+    assert n.log[0].term == 1
+    assert n.log[0].payload == std.bytes.of_str("a")
+
+    let p = RaftNode.new(RaftConfig { node_id: 3, peers: [1, 2, 3] })
+    let pending: Vec<RaftLogEntry> = [
+        RaftLogEntry { index: 1, term: 1, payload: std.bytes.of_str("p1") },
+        RaftLogEntry { index: 2, term: 1, payload: std.bytes.of_str("p2") },
+    ]
+    let aep = RaftMsg.AppendEntriesReq { term: 1, leader_id: 1, prev_log_index: 0, prev_log_term: 0, leader_commit: 2, entries: pending }
+    let _ = p.step(.Message { from: 1, msg: aep })
+    assert p.commit_index == 0
+    assert p.pending_commit == 2
+    assert p.durable_index == 0
+    let badp_entries: Vec<RaftLogEntry> = [
+        RaftLogEntry { index: 1, term: 2, payload: std.bytes.of_str("bad") },
+    ]
+    let badp = RaftMsg.AppendEntriesReq { term: 2, leader_id: 2, prev_log_index: 0, prev_log_term: 0, leader_commit: 2, entries: badp_entries }
+    let _ = p.step(.Message { from: 2, msg: badp })
+    assert p.log.len() == 2
+    assert p.log[0].term == 1
+    assert p.pending_commit == 2
+    assert p.commit_index == 0
+}
+
+test "append entries rejects conflicts at snapshot boundary" {
+    let n = RaftNode.new(RaftConfig { node_id: 3, peers: [1, 2, 3] })
+    let snap = RaftSnapshot { last_included_index: 2, last_included_term: 2, data: std.bytes.of_str("s") }
+    let _ = n.step(.Message { from: 1, msg: .InstallSnapshotReq { term: 2, leader_id: 1, snapshot: snap } })
+    assert n.snapshot_index == 2
+    assert n.snapshot_term == 2
+    assert n.commit_index == 2
+    let _ = n.step(.Flushed { term: 2, last_index: 2 })
+    let bad_entries: Vec<RaftLogEntry> = [
+        RaftLogEntry { index: 2, term: 1, payload: std.bytes.of_str("bad") },
+    ]
+    let bad = RaftMsg.AppendEntriesReq { term: 2, leader_id: 1, prev_log_index: 1, prev_log_term: 1, leader_commit: 2, entries: bad_entries }
+    let acts = n.step(.Message { from: 1, msg: bad })
+    assert n.snapshot_index == 2
+    assert n.last_index() == 2
+    assert n.commit_index == 2
+    assert n.log.len() == 0
+    let rejected = false
+    for a in acts {
+        if a is .Send { to, msg } {
+            if to == 1 {
+                if msg is .AppendEntriesResp { success, .. } {
+                    if !success { rejected = true }
+                }
+            }
+        }
+    }
+    assert rejected
+}
+
+test "stale failure response does not lower next below match" {
+    let nodes = test_cluster([1, 2, 3])
+    elect_node(mut nodes, 1)
+    let pa = cluster_step(mut nodes, 1, .Propose { payload: std.bytes.of_str("one") })
+    cluster_pump(mut nodes, 1, move pa)
+    let pb = cluster_step(mut nodes, 1, .Propose { payload: std.bytes.of_str("two") })
+    cluster_pump(mut nodes, 1, move pb)
+    let pc = cluster_step(mut nodes, 1, .Propose { payload: std.bytes.of_str("three") })
+    cluster_pump(mut nodes, 1, move pc)
+    let .Some(pos2) = cluster_pos(nodes, 2) else { assert false; return }
+    let .Some(leader) = cluster_get(nodes, 1) else { assert false; return }
+    assert leader.last_index() == 3
+    assert leader.match_index[pos2] == 3
+    assert leader.next_index[pos2] == 4
+    let stale = RaftMsg.AppendEntriesResp { term: 1, success: false, match_index: 0 }
+    let acts = cluster_step(mut nodes, 1, .Message { from: 2, msg: stale })
+    let .Some(l2) = cluster_get(nodes, 1) else { assert false; return }
+    assert l2.match_index[pos2] == 3
+    assert l2.next_index[pos2] == 4
+    let .Some(sent) = find_send_to(acts, 2) else { assert false; return }
+    assert sent is .AppendEntriesReq { .. }
+}
+
+test "read index waits for current term commit" {
+    let nodes = test_cluster([1, 2, 3])
+    elect_node(mut nodes, 1)
+    let ra = cluster_step(mut nodes, 1, .ReadIndex { req_id: 42 })
+    let immediate = false
+    for a in ra {
+        if a is .ReadReady { .. } { immediate = true }
+    }
+    assert !immediate
+    let .Some(m2) = find_send_to(ra, 2) else { assert false; return }
+    let a2 = cluster_step(mut nodes, 2, .Message { from: 1, msg: m2 })
+    let .Some(resp) = find_send_to(a2, 1) else { assert false; return }
+    let la = cluster_step(mut nodes, 1, .Message { from: 2, msg: resp })
+    let ready = false
+    for a in la {
+        if a is .ReadReady { .. } { ready = true }
+    }
+    assert !ready
+    let .Some(l) = cluster_get(nodes, 1) else { assert false; return }
+    assert l.commit_index == 0
+    assert l.role == RaftRole.Leader
+    assert l.pending_reads.len() == 1
+    let pa = cluster_step(mut nodes, 1, .Propose { payload: std.bytes.of_str("v") })
+    cluster_pump(mut nodes, 1, move pa)
+    let .Some(l2) = cluster_get(nodes, 1) else { assert false; return }
+    assert l2.commit_index == 1
+    assert l2.pending_reads.len() == 0
+}
+
+test "responses wait for durable term" {
+    let n = RaftNode.new(RaftConfig { node_id: 2, peers: [1, 2, 3], awaiting_recovery_check: true })
+    let rv = RaftMsg.RequestVoteReq { term: 1, candidate_id: 1, last_log_index: 0, last_log_term: 0 }
+    let _ = n.step(.Message { from: 1, msg: rv })
+    assert n.current_term == 1
+    assert n.persist_pending
+    let pv = RaftMsg.PreVoteReq { term: 1, candidate_id: 3, last_log_index: 0, last_log_term: 0 }
+    let pva = n.step(.Message { from: 3, msg: pv })
+    let sent = false
+    for a in pva {
+        if a is .Send { .. } { sent = true }
+    }
+    assert !sent
+    let fl = n.step(.Flushed { term: 1, last_index: 0 })
+    let .Some(resp) = find_send_to(fl, 3) else { assert false; return }
+    match resp {
+        .PreVoteResp { term, vote_granted } => {
+            assert term == 1
+            assert !vote_granted
+        },
+        _ => { assert false },
+    }
+
+    let n2 = RaftNode.new(RaftConfig { node_id: 3, peers: [1, 2, 3] })
+    let snap = RaftSnapshot { last_included_index: 1, last_included_term: 2, data: std.bytes.of_str("s") }
+    let sa = n2.step(.Message { from: 1, msg: .InstallSnapshotReq { term: 2, leader_id: 1, snapshot: snap } })
+    let saw_persist = false
+    let saw_install = false
+    let sent2 = false
+    for a in sa {
+        if a is .Persist { .. } { saw_persist = true }
+        if a is .InstallSnapshot { .. } { saw_install = true }
+        if a is .Send { .. } { sent2 = true }
+    }
+    assert saw_persist
+    assert saw_install
+    assert !sent2
+    assert n2.snapshot_index == 1
+    assert n2.commit_index == 1
+    assert n2.durable_index == 1
+    let sfl = n2.step(.Flushed { term: 2, last_index: 1 })
+    let .Some(resp2) = find_send_to(sfl, 1) else { assert false; return }
+    match resp2 {
+        .InstallSnapshotResp { term, last_included_index } => {
+            assert term == 2
+            assert last_included_index == 1
+        },
+        _ => { assert false },
+    }
+}
+
+test "zero election timeout does not spin elections" {
+    let n = RaftNode.new(RaftConfig { node_id: 1, peers: [1], election_timeout_ticks: 0 })
+    let acts = n.step(.Tick)
+    assert acts.len() == 0
+    assert n.role == RaftRole.Follower
+    assert n.current_term == 0
+}
+
+test "multiraft accessors read log index and current term" {
+    let mr = MultiRaft.new(3)
+    let cfg = RaftConfig { peers: [3] }
+    mr.create_group(0, cfg)
+    assert mr.last_index_of(0) == .Some(0)
+    assert mr.current_term_of(0) == .Some(0)
+    assert mr.last_index_of(42) == .None
+    assert mr.current_term_of(42) == .None
+    let t: u64 = 0
+    while t < 10 {
+        let gas = mr.tick()
+        for ga in move gas {
+            match move ga.action {
+                .Persist { term, .. } => {
+                    let li = mr.last_index_of(ga.group_id) ?? 0
+                    let _ = mr.step(ga.group_id, .Flushed { term, last_index: li })
+                },
+                _ => {},
+            }
+        }
+        t += 1
+    }
+    assert mr.current_term_of(0) == .Some(1)
+    assert mr.last_index_of(0) == .Some(0)
+    let _ = mr.propose(0, std.bytes.of_str("abc"))
+    assert mr.last_index_of(0) == .Some(1)
+    let _ = mr.step(0, .Flushed { term: 1, last_index: 1 })
+    assert mr.last_index_of(0) == .Some(1)
+    assert mr.current_term_of(0) == .Some(1)
+}
+
+test "commit single local matches propose and flush" {
+    let a = MultiRaft.new(5)
+    let b = MultiRaft.new(5)
+    let cfg = RaftConfig { peers: [5] }
+    a.create_group(0, cfg)
+    b.create_group(0, cfg)
+    assert a.commit_single_local(9, std.bytes.of_str("missing"), 0) == 0
+    assert a.last_index_of(9) == .None
+    assert a.current_term_of(9) == .None
+
+    let follower_payload = std.bytes.of_str("follower")
+    let f_last = a.commit_single_local(0, follower_payload, 0)
+    let _ = b.propose(0, follower_payload)
+    let b_fl = b.last_index_of(0) ?? 0
+    let _ = b.step(0, .Flushed { term: b.current_term_of(0) ?? 0, last_index: b_fl })
+    assert f_last == 0
+    assert a.last_index_of(0) == .Some(0)
+    let .Some(fa) = a.group(0) else { assert false; return }
+    let .Some(fb) = b.group(0) else { assert false; return }
+    assert fa.proposal_rejected == fb.proposal_rejected
+    assert fa.rejected_proposals == fb.rejected_proposals
+    assert fa.commit_index == fb.commit_index
+    assert fa.durable_index == fb.durable_index
+
+    let t: u64 = 0
+    while t < 10 {
+        let ga = a.tick()
+        for gact in move ga {
+            match move gact.action {
+                .Persist { term, .. } => {
+                    let li = a.last_index_of(gact.group_id) ?? 0
+                    let _ = a.step(gact.group_id, .Flushed { term, last_index: li })
+                },
+                _ => {},
+            }
+        }
+        let gb = b.tick()
+        for gact in move gb {
+            match move gact.action {
+                .Persist { term, .. } => {
+                    let li = b.last_index_of(gact.group_id) ?? 0
+                    let _ = b.step(gact.group_id, .Flushed { term, last_index: li })
+                },
+                _ => {},
+            }
+        }
+        t += 1
+    }
+    assert a.is_leader(0)
+    assert b.is_leader(0)
+
+    let i: u64 = 0
+    while i < 8 {
+        let p = std.bytes.of_str("entry-payload")
+        let got = a.commit_single_local(0, p, 0)
+        let _ = b.propose(0, p)
+        let bl = b.last_index_of(0) ?? 0
+        let _ = b.step(0, .Flushed { term: b.current_term_of(0) ?? 0, last_index: bl })
+        assert got == bl
+        assert got == i + 1
+        let .Some(na) = a.group(0) else { assert false; return }
+        let .Some(nb) = b.group(0) else { assert false; return }
+        assert na.last_index() == nb.last_index()
+        assert na.current_term == nb.current_term
+        assert na.role == nb.role
+        assert na.commit_index == nb.commit_index
+        assert na.durable_index == nb.durable_index
+        assert na.durable_term == nb.durable_term
+        assert na.snapshot_index == nb.snapshot_index
+        assert na.snapshot_term == nb.snapshot_term
+        assert na.persist_pending == nb.persist_pending
+        assert na.last_persist_term == nb.last_persist_term
+        assert na.log_change_term == nb.log_change_term
+        assert na.pending_commit == nb.pending_commit
+        assert na.proposal_rejected == nb.proposal_rejected
+        assert na.rejected_proposals == nb.rejected_proposals
+        assert na.log.len() == nb.log.len()
+        let k: u64 = 0
+        while k < na.log.len() {
+            assert na.log[k].index == nb.log[k].index
+            assert na.log[k].term == nb.log[k].term
+            assert na.log[k].payload == nb.log[k].payload
+            k += 1
+        }
+        i += 1
+    }
+}
+
+test "commit single local compacts log at threshold" {
+    let mr = MultiRaft.new(1)
+    mr.create_group(0, RaftConfig { peers: [1] })
+    let t: u64 = 0
+    while t < 10 {
+        let gas = mr.tick()
+        for ga in move gas {
+            match move ga.action {
+                .Persist { term, .. } => {
+                    let li = mr.last_index_of(ga.group_id) ?? 0
+                    let _ = mr.step(ga.group_id, .Flushed { term, last_index: li })
+                },
+                _ => {},
+            }
+        }
+        t += 1
+    }
+    assert mr.is_leader(0)
+    let i: u64 = 0
+    while i < 6 {
+        let li = mr.commit_single_local(0, std.bytes.of_str("x"), 3)
+        assert li == i + 1
+        if i == 2 {
+            let .Some(g) = mr.group(0) else { assert false; return }
+            assert g.snapshot_index == 3
+            assert g.snapshot_term == 1
+            assert g.snapshot_data.len() == 0
+            assert g.commit_index == 3
+            assert g.durable_index == 3
+            assert g.log.len() == 0
+            assert g.last_index() == 3
+        }
+        i += 1
+    }
+    let .Some(final_node) = mr.group(0) else { assert false; return }
+    assert final_node.snapshot_index == 6
+    assert final_node.commit_index == 6
+    assert final_node.durable_index == 6
+    assert final_node.log.len() == 0
+    assert final_node.last_index() == 6
+    assert mr.last_index_of(0) == .Some(6)
+}
+
+test "same term vote grant clears leader id and persists vote" {
+    let n = RaftNode.new(RaftConfig { node_id: 3, peers: [1, 2, 3] })
+    let ae = RaftMsg.AppendEntriesReq { term: 1, leader_id: 1, prev_log_index: 0, prev_log_term: 0, leader_commit: 0, entries: [] }
+    let _ = n.step(.Message { from: 1, msg: ae })
+    assert n.current_term == 1
+    assert n.leader_id == .Some(1)
+    let _ = n.step(.Flushed { term: 1, last_index: 0 })
+    assert !n.persist_pending
+    let rv = RaftMsg.RequestVoteReq { term: 1, candidate_id: 2, last_log_index: 0, last_log_term: 0 }
+    let rva = n.step(.Message { from: 2, msg: rv })
+    assert n.voted_for == .Some(2)
+    assert n.leader_id is .None
+    assert n.persist_pending
+    let sent_early = false
+    for a in rva {
+        if a is .Send { .. } { sent_early = true }
+    }
+    assert !sent_early
+    let fl = n.step(.Flushed { term: 1, last_index: 0 })
+    let .Some(resp) = find_send_to(fl, 2) else { assert false; return }
+    match resp {
+        .RequestVoteResp { term, vote_granted } => {
+            assert term == 1
+            assert vote_granted
+        },
+        _ => { assert false },
+    }
+}
+
+test "single node read index waits for durable election state" {
+    let n = RaftNode.new(RaftConfig { node_id: 1, peers: [1] })
+    let t: u64 = 0
+    while t < 10 {
+        let _ = n.step(.Tick)
+        t += 1
+    }
+    assert n.role == RaftRole.Leader
+    assert n.persist_pending
+    let ra = n.step(.ReadIndex { req_id: 5 })
+    let immediate = false
+    for a in ra {
+        if a is .ReadReady { .. } { immediate = true }
+    }
+    assert !immediate
+    assert n.pending_reads.len() == 1
+    let fl = n.step(.Flushed { term: n.current_term, last_index: 0 })
+    let ready = false
+    let ready_index: u64 = 99
+    for a in fl {
+        if a is .ReadReady { req_id, index } {
+            if req_id == 5 {
+                ready = true
+                ready_index = index
+            }
+        }
+    }
+    assert ready
+    assert ready_index == 0
+    assert n.pending_reads.len() == 0
+}
+
+test "read index pending is cleared when leader steps down" {
+    let nodes = test_cluster([1, 2, 3])
+    elect_node(mut nodes, 1)
+    let ra = cluster_step(mut nodes, 1, .ReadIndex { req_id: 11 })
+    let immediate = false
+    for a in ra {
+        if a is .ReadReady { .. } { immediate = true }
+    }
+    assert !immediate
+    let .Some(before) = cluster_get(nodes, 1) else { assert false; return }
+    assert before.pending_reads.len() == 1
+    tick_and_pump_limited(mut nodes, 1, 20, 1)
+    let .Some(after) = cluster_get(nodes, 1) else { assert false; return }
+    assert after.role == RaftRole.Follower
+    assert after.pending_reads.len() == 0
+    assert after.read_acks.len() == 0
+    let fl = cluster_step(mut nodes, 1, .Flushed { term: after.current_term, last_index: after.last_index() })
+    let ready = false
+    for a in fl {
+        if a is .ReadReady { .. } { ready = true }
+    }
+    assert !ready
+}
+
+test "same term snapshot persists before reply" {
+    let n = RaftNode.new(RaftConfig { node_id: 3, peers: [1, 2, 3] })
+    let ae = RaftMsg.AppendEntriesReq { term: 1, leader_id: 1, prev_log_index: 0, prev_log_term: 0, leader_commit: 0, entries: [] }
+    let _ = n.step(.Message { from: 1, msg: ae })
+    let _ = n.step(.Flushed { term: 1, last_index: 0 })
+    assert n.current_term == 1
+    assert n.leader_id == .Some(1)
+    assert !n.persist_pending
+    let snap = RaftSnapshot { last_included_index: 2, last_included_term: 1, data: std.bytes.of_str("same") }
+    let acts = n.step(.Message { from: 1, msg: .InstallSnapshotReq { term: 1, leader_id: 1, snapshot: snap } })
+    assert n.snapshot_index == 2
+    assert n.snapshot_term == 1
+    assert n.commit_index == 2
+    assert n.durable_index == 2
+    let saw_persist = false
+    let saw_install = false
+    let sent_early = false
+    for a in acts {
+        if a is .Persist { .. } { saw_persist = true }
+        if a is .InstallSnapshot { .. } { saw_install = true }
+        if a is .Send { .. } { sent_early = true }
+    }
+    assert saw_persist
+    assert saw_install
+    assert !sent_early
+    let fl = n.step(.Flushed { term: 1, last_index: 2 })
+    let .Some(resp) = find_send_to(fl, 1) else { assert false; return }
+    match resp {
+        .InstallSnapshotResp { term, last_included_index } => {
+            assert term == 1
+            assert last_included_index == 2
+        },
+        _ => { assert false },
+    }
+}
+
+test "conflicting snapshot clears stale pending commit" {
+    let n = RaftNode.new(RaftConfig { node_id: 3, peers: [1, 2, 3] })
+    let entries: Vec<RaftLogEntry> = [
+        RaftLogEntry { index: 1, term: 1, payload: std.bytes.of_str("a") },
+        RaftLogEntry { index: 2, term: 1, payload: std.bytes.of_str("b") },
+        RaftLogEntry { index: 3, term: 1, payload: std.bytes.of_str("c") },
+        RaftLogEntry { index: 4, term: 1, payload: std.bytes.of_str("d") },
+    ]
+    let ae = RaftMsg.AppendEntriesReq { term: 1, leader_id: 1, prev_log_index: 0, prev_log_term: 0, leader_commit: 4, entries }
+    let _ = n.step(.Message { from: 1, msg: ae })
+    assert n.pending_commit == 4
+    assert n.commit_index == 0
+    let _ = n.step(.Flushed { term: 1, last_index: 0 })
+    assert n.pending_commit == 4
+    let snap = RaftSnapshot { last_included_index: 2, last_included_term: 2, data: std.bytes.of_str("conflict") }
+    let acts = n.step(.Message { from: 2, msg: .InstallSnapshotReq { term: 2, leader_id: 2, snapshot: snap } })
+    assert n.snapshot_index == 2
+    assert n.snapshot_term == 2
+    assert n.commit_index == 2
+    assert n.last_index() == 2
+    assert n.durable_index == 2
+    assert n.log.len() == 0
+    assert n.pending_commit == 0
+    let saw_install = false
+    let sent_early = false
+    for a in acts {
+        if a is .InstallSnapshot { .. } { saw_install = true }
+        if a is .Send { .. } { sent_early = true }
+    }
+    assert saw_install
+    assert !sent_early
+    let fl = n.step(.Flushed { term: 2, last_index: 2 })
+    let .Some(resp) = find_send_to(fl, 2) else { assert false; return }
+    match resp {
+        .InstallSnapshotResp { term, last_included_index } => {
+            assert term == 2
+            assert last_included_index == 2
+        },
+        _ => { assert false },
+    }
+}
+
+test "spoofed member identity messages are ignored" {
+    let n = RaftNode.new(RaftConfig { node_id: 3, peers: [1, 2, 3] })
+    let rv = RaftMsg.RequestVoteReq { term: 5, candidate_id: 2, last_log_index: 0, last_log_term: 0 }
+    let rva = n.step(.Message { from: 1, msg: rv })
+    assert rva.len() == 0
+    assert n.current_term == 0
+    assert n.voted_for is .None
+    let ae = RaftMsg.AppendEntriesReq { term: 5, leader_id: 2, prev_log_index: 0, prev_log_term: 0, leader_commit: 0, entries: [] }
+    let aea = n.step(.Message { from: 1, msg: ae })
+    assert aea.len() == 0
+    assert n.current_term == 0
+    let pv = RaftMsg.PreVoteReq { term: 5, candidate_id: 2, last_log_index: 0, last_log_term: 0 }
+    let pva = n.step(.Message { from: 1, msg: pv })
+    assert pva.len() == 0
+    assert n.current_term == 0
+}
+
+test "empty peers form a single node cluster" {
+    let n = RaftNode.new(RaftConfig { node_id: 9 })
+    assert n.members.len() == 1
+    assert n.is_single_node()
+    assert n.quorum_size() == 1
+    let t: u64 = 0
+    while t < 10 {
+        let _ = n.step(.Tick)
+        t += 1
+    }
+    assert n.role == RaftRole.Leader
+    assert n.current_term == 1
+    let pa = n.step(.Propose { payload: std.bytes.of_str("only") })
+    let saw_persist = false
+    for a in pa {
+        if a is .Persist { .. } { saw_persist = true }
+    }
+    assert saw_persist
+    assert n.last_index() == 1
+    let fl = n.step(.Flushed { term: 1, last_index: 1 })
+    let committed = false
+    for a in fl {
+        if a is .Commit { entries } {
+            if entries.len() == 1 && entries[0].payload == std.bytes.of_str("only") {
+                committed = true
+            }
+        }
+    }
+    assert committed
+    assert n.commit_index == 1
+}
+
+test "leader does not apply stale pending commit without quorum" {
+    let nodes = test_cluster([1, 2, 3])
+    elect_node(mut nodes, 1)
+    let .Some(leader) = cluster_get(nodes, 1) else { assert false; return }
+    assert leader.role == RaftRole.Leader
+    assert leader.match_index.len() == 3
+    leader.log.push(RaftLogEntry { index: 1, term: leader.current_term, payload: std.bytes.of_str("uncommitted") })
+    leader.log_change_term = leader.current_term
+    leader.pending_commit = 1
+    let acts = leader.step(.Flushed { term: leader.current_term, last_index: 1 })
+    assert leader.commit_index == 0
+    assert leader.durable_index == 1
+    let saw_commit = false
+    for a in acts {
+        if a is .Commit { .. } { saw_commit = true }
+    }
+    assert !saw_commit
+}
+
+test "failure response recovers zero next index without overflow" {
+    let nodes = test_cluster([1, 2, 3])
+    elect_node(mut nodes, 1)
+    let .Some(leader) = cluster_get(nodes, 1) else { assert false; return }
+    let .Some(pos2) = cluster_pos(nodes, 2) else { assert false; return }
+    leader.next_index[pos2] = 0
+    leader.match_index[pos2] = std.u64.MAX
+    let resp = RaftMsg.AppendEntriesResp { term: leader.current_term, success: false, match_index: std.u64.MAX }
+    let _ = leader.step(.Message { from: 2, msg: resp })
+    assert leader.next_index[pos2] == 1
+    let ok = RaftMsg.AppendEntriesResp { term: leader.current_term, success: true, match_index: std.u64.MAX }
+    let _ = leader.step(.Message { from: 2, msg: ok })
+    assert leader.match_index[pos2] == std.u64.MAX
+    assert leader.next_index[pos2] <= leader.last_index() + 1
+}
+
+test "uncommitted durable conflicts truncate and clamp durable index" {
+    let n = RaftNode.new(RaftConfig { node_id: 3, peers: [1, 2, 3] })
+    let entries: Vec<RaftLogEntry> = [
+        RaftLogEntry { index: 1, term: 1, payload: std.bytes.of_str("a") },
+        RaftLogEntry { index: 2, term: 1, payload: std.bytes.of_str("b") },
+        RaftLogEntry { index: 3, term: 1, payload: std.bytes.of_str("c") },
+    ]
+    let ae = RaftMsg.AppendEntriesReq { term: 1, leader_id: 1, prev_log_index: 0, prev_log_term: 0, leader_commit: 0, entries }
+    let _ = n.step(.Message { from: 1, msg: ae })
+    let _ = n.step(.Flushed { term: 1, last_index: 3 })
+    assert n.durable_index == 3
+    assert n.commit_index == 0
+    let conflict: Vec<RaftLogEntry> = [
+        RaftLogEntry { index: 2, term: 2, payload: std.bytes.of_str("new") },
+    ]
+    let aec = RaftMsg.AppendEntriesReq { term: 2, leader_id: 2, prev_log_index: 1, prev_log_term: 1, leader_commit: 0, entries: conflict }
+    let acts = n.step(.Message { from: 2, msg: aec })
+    assert n.last_index() == 2
+    assert n.log.len() == 2
+    assert n.log[0].term == 1
+    assert n.log[1].term == 2
+    assert n.log[1].payload == std.bytes.of_str("new")
+    assert n.durable_index == 1
+    assert n.commit_index == 0
+    let saw_persist = false
+    for a in acts {
+        if a is .Persist { entries } {
+            if entries.len() == 1 && entries[0].index == 2 && entries[0].term == 2 {
+                saw_persist = true
+            }
+        }
+    }
+    assert saw_persist
+    let _ = n.step(.Flushed { term: 2, last_index: 2 })
+    assert n.durable_index == 2
+}
+
+test "stale shorter append entries preserves matching suffix" {
+    let n = RaftNode.new(RaftConfig { node_id: 3, peers: [1, 2, 3] })
+    let entries: Vec<RaftLogEntry> = [
+        RaftLogEntry { index: 1, term: 1, payload: std.bytes.of_str("a") },
+        RaftLogEntry { index: 2, term: 1, payload: std.bytes.of_str("b") },
+        RaftLogEntry { index: 3, term: 1, payload: std.bytes.of_str("c") },
+    ]
+    let ae = RaftMsg.AppendEntriesReq { term: 1, leader_id: 1, prev_log_index: 0, prev_log_term: 0, leader_commit: 2, entries }
+    let _ = n.step(.Message { from: 1, msg: ae })
+    let _ = n.step(.Flushed { term: 1, last_index: 3 })
+    assert n.commit_index == 2
+    assert n.last_index() == 3
+    let short: Vec<RaftLogEntry> = [
+        RaftLogEntry { index: 1, term: 1, payload: std.bytes.of_str("a") },
+        RaftLogEntry { index: 2, term: 1, payload: std.bytes.of_str("b") },
+    ]
+    let stale = RaftMsg.AppendEntriesReq { term: 1, leader_id: 1, prev_log_index: 0, prev_log_term: 0, leader_commit: 2, entries: short }
+    let acts = n.step(.Message { from: 1, msg: stale })
+    assert n.last_index() == 3
+    assert n.log.len() == 3
+    assert n.log[2].index == 3
+    assert n.log[2].term == 1
+    assert n.log[2].payload == std.bytes.of_str("c")
+    assert n.commit_index == 2
+    let ok = false
+    for a in acts {
+        if a is .Send { to, msg } {
+            if to == 1 && msg is .AppendEntriesResp { success, match_index } {
+                if success && match_index == 2 { ok = true }
+            }
+        }
+    }
+    assert ok
+    let middle: Vec<RaftLogEntry> = [
+        RaftLogEntry { index: 2, term: 1, payload: std.bytes.of_str("b") },
+    ]
+    let stale2 = RaftMsg.AppendEntriesReq { term: 1, leader_id: 1, prev_log_index: 1, prev_log_term: 1, leader_commit: 1, entries: middle }
+    let _ = n.step(.Message { from: 1, msg: stale2 })
+    assert n.last_index() == 3
+    assert n.log[2].payload == std.bytes.of_str("c")
+    assert n.commit_index == 2
+}
+
+test "append entries replaces uncommitted suffix without truncating committed prefix" {
+    let n = RaftNode.new(RaftConfig { node_id: 3, peers: [1, 2, 3] })
+    let entries: Vec<RaftLogEntry> = [
+        RaftLogEntry { index: 1, term: 1, payload: std.bytes.of_str("a") },
+        RaftLogEntry { index: 2, term: 1, payload: std.bytes.of_str("b") },
+        RaftLogEntry { index: 3, term: 1, payload: std.bytes.of_str("c") },
+        RaftLogEntry { index: 4, term: 1, payload: std.bytes.of_str("d") },
+    ]
+    let ae = RaftMsg.AppendEntriesReq { term: 1, leader_id: 1, prev_log_index: 0, prev_log_term: 0, leader_commit: 3, entries }
+    let _ = n.step(.Message { from: 1, msg: ae })
+    let _ = n.step(.Flushed { term: 1, last_index: 4 })
+    assert n.commit_index == 3
+    assert n.durable_index == 4
+    assert n.last_index() == 4
+    let replacement: Vec<RaftLogEntry> = [
+        RaftLogEntry { index: 4, term: 2, payload: std.bytes.of_str("new") },
+    ]
+    let conflict = RaftMsg.AppendEntriesReq { term: 2, leader_id: 2, prev_log_index: 3, prev_log_term: 1, leader_commit: 3, entries: replacement }
+    let _ = n.step(.Message { from: 2, msg: conflict })
+    assert n.current_term == 2
+    assert n.commit_index == 3
+    assert n.last_index() == 4
+    assert n.log.len() == 4
+    assert n.log[0].term == 1 && n.log[1].term == 1 && n.log[2].term == 1
+    assert n.log[0].payload == std.bytes.of_str("a")
+    assert n.log[1].payload == std.bytes.of_str("b")
+    assert n.log[2].payload == std.bytes.of_str("c")
+    assert n.log[3].term == 2
+    assert n.log[3].payload == std.bytes.of_str("new")
+    assert n.durable_index == 3
+}
+
+test "leader does not commit old term entries until current term entry commits" {
+    let nodes = test_cluster([1, 2, 3])
+    elect_node(mut nodes, 1)
+    let .Some(leader) = cluster_get(nodes, 1) else { assert false; return }
+    assert leader.role == RaftRole.Leader
+    leader.log.push(RaftLogEntry { index: 1, term: 1, payload: std.bytes.of_str("old") })
+    leader.log_change_term = 1
+    leader.current_term = 2
+    leader.durable_term = 2
+    leader.last_persist_term = 2
+    leader.persist_pending = false
+    leader.durable_index = 1
+    leader.match_index[0] = 1
+    leader.match_index[1] = 1
+    leader.match_index[2] = 1
+    let fl1 = leader.step(.Flushed { term: 2, last_index: 1 })
+    assert leader.commit_index == 0
+    let saw_commit = false
+    for a in fl1 {
+        if a is .Commit { .. } { saw_commit = true }
+    }
+    assert !saw_commit
+    leader.log.push(RaftLogEntry { index: 2, term: 2, payload: std.bytes.of_str("new") })
+    leader.log_change_term = 2
+    leader.match_index[1] = 2
+    leader.match_index[2] = 2
+    let fl2 = leader.step(.Flushed { term: 2, last_index: 2 })
+    assert leader.commit_index == 2
+    let saw_commit2 = false
+    let commit_len: u64 = 0
+    let first_term: u64 = 0
+    let second_term: u64 = 0
+    for a in fl2 {
+        if a is .Commit { entries } {
+            saw_commit2 = true
+            commit_len = entries.len()
+            if entries.len() == 2 {
+                first_term = entries[0].term
+                second_term = entries[1].term
+            }
+        }
+    }
+    assert saw_commit2
+    assert commit_len == 2
+    assert first_term == 1
+    assert second_term == 2
+}
+
+test "duplicate and stale append responses do not regress match index" {
+    let nodes = test_cluster([1, 2, 3])
+    elect_node(mut nodes, 1)
+    let pa = cluster_step(mut nodes, 1, .Propose { payload: std.bytes.of_str("one") })
+    cluster_pump(mut nodes, 1, move pa)
+    let pb = cluster_step(mut nodes, 1, .Propose { payload: std.bytes.of_str("two") })
+    cluster_pump(mut nodes, 1, move pb)
+    let .Some(pos2) = cluster_pos(nodes, 2) else { assert false; return }
+    let .Some(leader) = cluster_get(nodes, 1) else { assert false; return }
+    assert leader.match_index[pos2] == 2
+    let next_before = leader.next_index[pos2]
+    assert next_before == 3
+    let stale_ok = RaftMsg.AppendEntriesResp { term: leader.current_term, success: true, match_index: 1 }
+    let _ = leader.step(.Message { from: 2, msg: stale_ok })
+    assert leader.match_index[pos2] == 2
+    assert leader.next_index[pos2] == next_before
+    let stale_fail = RaftMsg.AppendEntriesResp { term: leader.current_term, success: false, match_index: 0 }
+    let _ = leader.step(.Message { from: 2, msg: stale_fail })
+    assert leader.match_index[pos2] == 2
+    assert leader.next_index[pos2] == next_before
+    let duplicate_ok = RaftMsg.AppendEntriesResp { term: leader.current_term, success: true, match_index: 2 }
+    let _ = leader.step(.Message { from: 2, msg: duplicate_ok })
+    assert leader.match_index[pos2] == 2
+    assert leader.next_index[pos2] == next_before
+}
+
+test "request vote rejects stale term and stale log and resets vote on higher term" {
+    let n = RaftNode.new(RaftConfig { node_id: 3, peers: [1, 2, 3] })
+    let entries: Vec<RaftLogEntry> = [
+        RaftLogEntry { index: 1, term: 2, payload: std.bytes.of_str("a") },
+        RaftLogEntry { index: 2, term: 2, payload: std.bytes.of_str("b") },
+    ]
+    let ae = RaftMsg.AppendEntriesReq { term: 2, leader_id: 1, prev_log_index: 0, prev_log_term: 0, leader_commit: 2, entries }
+    let _ = n.step(.Message { from: 1, msg: ae })
+    let _ = n.step(.Flushed { term: 2, last_index: 2 })
+    assert n.current_term == 2
+    assert n.commit_index == 2
+    let stale_term = RaftMsg.RequestVoteReq { term: 1, candidate_id: 2, last_log_index: 9, last_log_term: 9 }
+    let a1 = n.step(.Message { from: 2, msg: stale_term })
+    let .Some(m1) = find_send_to(a1, 2) else { assert false; return }
+    match m1 {
+        .RequestVoteResp { term, vote_granted } => {
+            assert term == 2
+            assert !vote_granted
+        },
+        _ => { assert false },
+    }
+    assert n.voted_for is .None
+    let behind = RaftMsg.RequestVoteReq { term: 2, candidate_id: 2, last_log_index: 1, last_log_term: 2 }
+    let a2 = n.step(.Message { from: 2, msg: behind })
+    let .Some(m2) = find_send_to(a2, 2) else { assert false; return }
+    match m2 {
+        .RequestVoteResp { term, vote_granted } => {
+            assert term == 2
+            assert !vote_granted
+        },
+        _ => { assert false },
+    }
+    assert n.voted_for is .None
+    let fresh = RaftMsg.RequestVoteReq { term: 2, candidate_id: 2, last_log_index: 2, last_log_term: 2 }
+    let a3 = n.step(.Message { from: 2, msg: fresh })
+    assert n.voted_for == .Some(2)
+    assert n.persist_pending
+    let sent_early = false
+    for a in a3 {
+        if a is .Send { .. } { sent_early = true }
+    }
+    assert !sent_early
+    let fl3 = n.step(.Flushed { term: 2, last_index: 2 })
+    let .Some(m3) = find_send_to(fl3, 2) else { assert false; return }
+    match m3 {
+        .RequestVoteResp { term, vote_granted } => {
+            assert term == 2
+            assert vote_granted
+        },
+        _ => { assert false },
+    }
+    let other = RaftMsg.RequestVoteReq { term: 2, candidate_id: 1, last_log_index: 2, last_log_term: 2 }
+    let a4 = n.step(.Message { from: 1, msg: other })
+    let .Some(m4) = find_send_to(a4, 1) else { assert false; return }
+    match m4 {
+        .RequestVoteResp { term, vote_granted } => {
+            assert term == 2
+            assert !vote_granted
+        },
+        _ => { assert false },
+    }
+    assert n.voted_for == .Some(2)
+    let higher_behind = RaftMsg.RequestVoteReq { term: 3, candidate_id: 1, last_log_index: 1, last_log_term: 2 }
+    let a5 = n.step(.Message { from: 1, msg: higher_behind })
+    assert n.current_term == 3
+    assert n.voted_for is .None
+    assert n.persist_pending
+    let held_resp = false
+    for a in a5 {
+        if a is .Send { .. } { held_resp = true }
+    }
+    assert !held_resp
+    let fl5 = n.step(.Flushed { term: 3, last_index: 2 })
+    let .Some(m5) = find_send_to(fl5, 1) else { assert false; return }
+    match m5 {
+        .RequestVoteResp { term, vote_granted } => {
+            assert term == 3
+            assert !vote_granted
+        },
+        _ => { assert false },
+    }
+    let higher_ok = RaftMsg.RequestVoteReq { term: 3, candidate_id: 1, last_log_index: 2, last_log_term: 2 }
+    let a6 = n.step(.Message { from: 1, msg: higher_ok })
+    assert n.voted_for == .Some(1)
+    assert n.persist_pending
+    assert a6.len() >= 1
+    let fl6 = n.step(.Flushed { term: 3, last_index: 2 })
+    let .Some(m6) = find_send_to(fl6, 1) else { assert false; return }
+    match m6 {
+        .RequestVoteResp { term, vote_granted } => {
+            assert term == 3
+            assert vote_granted
+        },
+        _ => { assert false },
+    }
+}
+
+test "empty peers single node commit single local commits immediately" {
+    let mr = MultiRaft.new(4)
+    mr.create_group(0, RaftConfig { peers: [], election_timeout_ticks: 1 })
+    let gas = mr.tick()
+    for ga in move gas {
+        match move ga.action {
+            .Persist { term, .. } => {
+                let li = mr.last_index_of(ga.group_id) ?? 0
+                let _ = mr.step(ga.group_id, .Flushed { term, last_index: li })
+            },
+            _ => {},
+        }
+    }
+    assert mr.is_leader(0)
+    let idx = mr.commit_single_local(0, std.bytes.of_str("solo"), 0)
+    assert idx == 1
+    let .Some(n) = mr.group(0) else { assert false; return }
+    assert n.role == RaftRole.Leader
+    assert n.log.len() == 1
+    assert n.log[0].payload == std.bytes.of_str("solo")
+    assert n.commit_index == 1
+    assert n.durable_index == 1
+    assert n.pending_commit == 0
+}
+
+test "commit single local routes to selected group in multi group raft" {
+    let mr = MultiRaft.new(5)
+    mr.create_group(9, RaftConfig { peers: [5] })
+    mr.create_group(3, RaftConfig { peers: [5] })
+    let t: u64 = 0
+    while t < 10 {
+        let gas = mr.tick()
+        for ga in move gas {
+            match move ga.action {
+                .Persist { term, .. } => {
+                    let li = mr.last_index_of(ga.group_id) ?? 0
+                    let _ = mr.step(ga.group_id, .Flushed { term, last_index: li })
+                },
+                _ => {},
+            }
+        }
+        t += 1
+    }
+    assert mr.is_leader(9)
+    assert mr.is_leader(3)
+    let idx = mr.commit_single_local(3, std.bytes.of_str("three"), 0)
+    assert idx == 1
+    let .Some(g3) = mr.group(3) else { assert false; return }
+    let .Some(g9) = mr.group(9) else { assert false; return }
+    assert g3.log.len() == 1
+    assert g3.log[0].payload == std.bytes.of_str("three")
+    assert g3.commit_index == 1
+    assert g9.log.len() == 0
+    assert g9.commit_index == 0
+    assert mr.last_index_of(3) == .Some(1)
+    assert mr.last_index_of(9) == .Some(0)
+    let idx9 = mr.commit_single_local(9, std.bytes.of_str("nine"), 0)
+    assert idx9 == 1
+    let .Some(g9b) = mr.group(9) else { assert false; return }
+    assert g9b.log.len() == 1
+    assert g9b.log[0].payload == std.bytes.of_str("nine")
+    assert g9b.commit_index == 1
+    assert mr.last_index_of(9) == .Some(1)
+}
+
+test "five node split vote recovers and elects leader" {
+    let nodes = test_cluster([1, 2, 3, 4, 5])
+    let id: u32 = 1
+    while id <= 3 {
+        let t: u64 = 0
+        while t < 10 {
+            let _ = cluster_step(mut nodes, id, .Tick)
+            t += 1
+        }
+        let .Some(n) = cluster_get(nodes, id) else { assert false; return }
+        assert n.role == RaftRole.PreCandidate
+        assert n.current_term == 0
+        assert n.prevotes_received.len() == 1
+        id += 1
+    }
+    id = 1
+    while id <= 3 {
+        let _ = cluster_step(mut nodes, id, .Message { from: 4, msg: .PreVoteResp { term: 1, vote_granted: true } })
+        let _ = cluster_step(mut nodes, id, .Message { from: 5, msg: .PreVoteResp { term: 1, vote_granted: true } })
+        let _ = cluster_step(mut nodes, id, .Flushed { term: 1, last_index: 0 })
+        let .Some(n) = cluster_get(nodes, id) else { assert false; return }
+        assert n.role == RaftRole.Candidate
+        assert n.current_term == 1
+        assert n.voted_for == .Some(id)
+        id += 1
+    }
+    let _ = cluster_step(mut nodes, 4, .Message { from: 1, msg: .RequestVoteReq { term: 1, candidate_id: 1, last_log_index: 0, last_log_term: 0 } })
+    let _ = cluster_step(mut nodes, 4, .Message { from: 3, msg: .RequestVoteReq { term: 1, candidate_id: 3, last_log_index: 0, last_log_term: 0 } })
+    let _ = cluster_step(mut nodes, 5, .Message { from: 2, msg: .RequestVoteReq { term: 1, candidate_id: 2, last_log_index: 0, last_log_term: 0 } })
+    let _ = cluster_step(mut nodes, 4, .Flushed { term: 1, last_index: 0 })
+    let _ = cluster_step(mut nodes, 5, .Flushed { term: 1, last_index: 0 })
+    let _ = cluster_step(mut nodes, 1, .Message { from: 4, msg: .RequestVoteResp { term: 1, vote_granted: true } })
+    let _ = cluster_step(mut nodes, 2, .Message { from: 5, msg: .RequestVoteResp { term: 1, vote_granted: true } })
+    let _ = cluster_step(mut nodes, 3, .Message { from: 4, msg: .RequestVoteResp { term: 1, vote_granted: false } })
+    let check: u32 = 1
+    while check <= 5 {
+        let .Some(n) = cluster_get(nodes, check) else { assert false; return }
+        assert n.role != RaftRole.Leader
+        assert n.current_term == 1
+        check += 1
+    }
+    let t2: u64 = 0
+    while t2 < 10 {
+        let acts = cluster_step(mut nodes, 1, .Tick)
+        if t2 == 9 {
+            cluster_pump(mut nodes, 1, move acts)
+        }
+        t2 += 1
+    }
+    let .Some(leader) = cluster_get(nodes, 1) else { assert false; return }
+    assert leader.role == RaftRole.Leader
+    assert leader.current_term == 2
+    assert leader.leader_id == .Some(1)
+    let join: u32 = 2
+    while join <= 5 {
+        let .Some(n) = cluster_get(nodes, join) else { assert false; return }
+        assert n.current_term == 2
+        assert n.leader_id == .Some(1)
+        join += 1
+    }
+    let pa = cluster_step(mut nodes, 1, .Propose { payload: std.bytes.of_str("after-split") })
+    cluster_pump(mut nodes, 1, move pa)
+    tick_and_pump(mut nodes, 1, 3)
+    let check2: u32 = 1
+    while check2 <= 5 {
+        let .Some(n) = cluster_get(nodes, check2) else { assert false; return }
+        assert n.commit_index == 1
+        assert n.log.len() == 1
+        assert n.log[0].payload == std.bytes.of_str("after-split")
+        check2 += 1
+    }
+}
+
+test "leader steps down on higher term append and vote responses" {
+    let nodes = test_cluster([1, 2, 3])
+    elect_node(mut nodes, 1)
+    let _ = cluster_step(mut nodes, 1, .ReadIndex { req_id: 8 })
+    let .Some(before) = cluster_get(nodes, 1) else { assert false; return }
+    assert before.role == RaftRole.Leader
+    assert before.pending_reads.len() == 1
+    assert before.read_acks.len() == 1
+    let acts = cluster_step(mut nodes, 1, .Message { from: 2, msg: .AppendEntriesResp { term: 4, success: true, match_index: 0 } })
+    let .Some(after) = cluster_get(nodes, 1) else { assert false; return }
+    assert after.role == RaftRole.Follower
+    assert after.current_term == 4
+    assert after.voted_for is .None
+    assert after.leader_id is .None
+    assert after.pending_reads.len() == 0
+    assert after.read_acks.len() == 0
+    assert after.active_peers.len() == 0
+    assert after.persist_pending
+    let saw_persist = false
+    let saw_ready = false
+    let saw_send = false
+    for a in acts {
+        if a is .Persist { term, entries } {
+            if term == 4 && entries.len() == 0 { saw_persist = true }
+        }
+        if a is .ReadReady { .. } { saw_ready = true }
+        if a is .Send { .. } { saw_send = true }
+    }
+    assert saw_persist
+    assert !saw_ready
+    assert !saw_send
+    let _ = cluster_step(mut nodes, 1, .Flushed { term: 4, last_index: after.last_index() })
+    let nodes2 = test_cluster([1, 2, 3])
+    elect_node(mut nodes2, 1)
+    let acts2 = cluster_step(mut nodes2, 1, .Message { from: 2, msg: .RequestVoteResp { term: 6, vote_granted: false } })
+    let .Some(after2) = cluster_get(nodes2, 1) else { assert false; return }
+    assert after2.role == RaftRole.Follower
+    assert after2.current_term == 6
+    assert after2.voted_for is .None
+    assert after2.leader_id is .None
+    assert after2.persist_pending
+    let saw_persist2 = false
+    for a in acts2 {
+        if a is .Persist { term, .. } {
+            if term == 6 { saw_persist2 = true }
+        }
+    }
+    assert saw_persist2
+    let _ = cluster_step(mut nodes2, 1, .Flushed { term: 6, last_index: 0 })
+    let .Some(settled) = cluster_get(nodes2, 1) else { assert false; return }
+    assert !settled.persist_pending
+}
+
+test "readindex pending cleared on stepdown and waits for current term commit" {
+    let nodes = test_cluster([1, 2, 3])
+    elect_node(mut nodes, 1)
+    let pa = cluster_step(mut nodes, 1, .Propose { payload: std.bytes.of_str("r1") })
+    cluster_pump(mut nodes, 1, move pa)
+    tick_and_pump(mut nodes, 1, 3)
+    let .Some(leader) = cluster_get(nodes, 1) else { assert false; return }
+    assert leader.commit_index == 1
+    let ra = cluster_step(mut nodes, 1, .ReadIndex { req_id: 21 })
+    let .Some(m2) = find_send_to(ra, 2) else { assert false; return }
+    let a2 = cluster_step(mut nodes, 2, .Message { from: 1, msg: m2 })
+    let .Some(resp) = find_send_to(a2, 1) else { assert false; return }
+    let down = cluster_step(mut nodes, 1, .Message { from: 3, msg: .AppendEntriesResp { term: 7, success: true, match_index: 1 } })
+    let .Some(stepped) = cluster_get(nodes, 1) else { assert false; return }
+    assert stepped.role == RaftRole.Follower
+    assert stepped.current_term == 7
+    assert stepped.pending_reads.len() == 0
+    assert stepped.read_acks.len() == 0
+    let ready_early = false
+    for a in down {
+        if a is .ReadReady { .. } { ready_early = true }
+    }
+    assert !ready_early
+    let stale = cluster_step(mut nodes, 1, .Message { from: 2, msg: resp })
+    let ready_stale = false
+    for a in stale {
+        if a is .ReadReady { .. } { ready_stale = true }
+    }
+    assert !ready_stale
+    let _ = cluster_step(mut nodes, 1, .Flushed { term: 7, last_index: stepped.last_index() })
+
+    let n = RaftNode.new(RaftConfig { node_id: 1, peers: [1, 2, 3] })
+    n.role = .Leader
+    n.current_term = 2
+    n.voted_for = .Some(1)
+    n.leader_id = .Some(1)
+    n.durable_term = 2
+    n.last_persist_term = 2
+    n.log.push(RaftLogEntry { index: 1, term: 1, payload: std.bytes.of_str("old") })
+    n.commit_index = 1
+    n.durable_index = 1
+    n.match_index[0] = 1
+    n.match_index[1] = 1
+    n.match_index[2] = 1
+    n.next_index[0] = 2
+    n.next_index[1] = 2
+    n.next_index[2] = 2
+    let read_acts = n.step(.ReadIndex { req_id: 33 })
+    let .Some(resp2) = find_send_to(read_acts, 2) else { assert false; return }
+    assert resp2 is .AppendEntriesReq { .. }
+    let ack_acts = n.step(.Message { from: 2, msg: .AppendEntriesResp { term: 2, success: true, match_index: 1 } })
+    let ready_old_term = false
+    for a in ack_acts {
+        if a is .ReadReady { .. } { ready_old_term = true }
+    }
+    assert !ready_old_term
+    assert n.pending_reads.len() == 1
+    assert n.commit_index == 1
+    n.log.push(RaftLogEntry { index: 2, term: 2, payload: std.bytes.of_str("new") })
+    n.log_change_term = 2
+    n.durable_index = 2
+    n.match_index[0] = 2
+    n.match_index[1] = 2
+    n.match_index[2] = 2
+    let finish = n.step(.Flushed { term: 2, last_index: 2 })
+    let got_ready = false
+    let got_id: u64 = 0
+    let got_index: u64 = 0
+    for a in finish {
+        if a is .ReadReady { req_id, index } {
+            got_ready = true
+            got_id = req_id
+            got_index = index
+        }
+    }
+    assert got_ready
+    assert got_id == 33
+    assert got_index == 1
+    assert n.commit_index == 2
+    assert n.pending_reads.len() == 0
+}
+
+test "snapshot compaction truncates uncommitted suffix safely" {
+    let f = RaftNode.new(RaftConfig { node_id: 3, peers: [1, 2, 3] })
+    let snap = RaftSnapshot { last_included_index: 2, last_included_term: 2, data: std.bytes.of_str("snap2") }
+    let _ = f.step(.Message { from: 1, msg: .InstallSnapshotReq { term: 2, leader_id: 1, snapshot: snap } })
+    let _ = f.step(.Flushed { term: 2, last_index: 2 })
+    assert f.snapshot_index == 2
+    assert f.snapshot_term == 2
+    assert f.last_index() == 2
+    assert f.commit_index == 2
+    assert f.durable_index == 2
+    let entries: Vec<RaftLogEntry> = [
+        RaftLogEntry { index: 3, term: 2, payload: std.bytes.of_str("a") },
+        RaftLogEntry { index: 4, term: 2, payload: std.bytes.of_str("b") },
+    ]
+    let _ = f.step(.Message { from: 1, msg: .AppendEntriesReq { term: 2, leader_id: 1, prev_log_index: 2, prev_log_term: 2, leader_commit: 0, entries } })
+    let _ = f.step(.Flushed { term: 2, last_index: 4 })
+    assert f.log.len() == 2
+    assert f.last_index() == 4
+    assert f.durable_index == 4
+    assert f.term_at(2) == 2
+    assert f.term_at(3) == 2
+    assert f.term_at(4) == 2
+    let conflict: Vec<RaftLogEntry> = [
+        RaftLogEntry { index: 3, term: 3, payload: std.bytes.of_str("x") },
+    ]
+    let _ = f.step(.Message { from: 2, msg: .AppendEntriesReq { term: 3, leader_id: 2, prev_log_index: 2, prev_log_term: 2, leader_commit: 2, entries: conflict } })
+    assert f.current_term == 3
+    assert f.snapshot_index == 2
+    assert f.snapshot_term == 2
+    assert f.last_index() == 3
+    assert f.log.len() == 1
+    assert f.log[0].index == 3
+    assert f.log[0].term == 3
+    assert f.log[0].payload == std.bytes.of_str("x")
+    assert f.durable_index == 2
+    assert f.commit_index == 2
+    let _ = f.step(.Flushed { term: 3, last_index: 3 })
+    assert f.durable_index == 3
+    let next: Vec<RaftLogEntry> = [
+        RaftLogEntry { index: 4, term: 3, payload: std.bytes.of_str("y") },
+    ]
+    let _ = f.step(.Message { from: 2, msg: .AppendEntriesReq { term: 3, leader_id: 2, prev_log_index: 3, prev_log_term: 3, leader_commit: 3, entries: next } })
+    assert f.commit_index == 3
+    assert f.last_index() == 4
+    assert f.log.len() == 2
+    let _ = f.step(.Flushed { term: 3, last_index: 4 })
+    assert f.durable_index == 4
+    assert f.create_snapshot(3, std.bytes.of_str("snap3"))
+    assert f.snapshot_index == 3
+    assert f.snapshot_term == 3
+    assert f.last_index() == 4
+    assert f.log.len() == 1
+    assert f.log[0].index == 4
+    assert f.term_at(3) == 3
+    assert f.term_at(4) == 3
+    let bad: Vec<RaftLogEntry> = [
+        RaftLogEntry { index: 4, term: 2, payload: std.bytes.of_str("bad") },
+    ]
+    let acts = f.step(.Message { from: 2, msg: .AppendEntriesReq { term: 3, leader_id: 2, prev_log_index: 3, prev_log_term: 4, leader_commit: 4, entries: bad } })
+    assert f.last_index() == 4
+    assert f.log.len() == 1
+    assert f.log[0].payload == std.bytes.of_str("y")
+    let rejected = false
+    for a in acts {
+        if a is .Send { to, msg } {
+            if to == 2 && msg is .AppendEntriesResp { success, .. } {
+                if !success { rejected = true }
+            }
+        }
+    }
+    assert rejected
+}

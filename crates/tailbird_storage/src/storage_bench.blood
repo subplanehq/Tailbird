@@ -1,0 +1,238 @@
+namespace tailbird_storage
+
+priv fn make_l0_object() -> L0Object {
+    let batches: Vec<L0BatchEntry> = Vec.with_capacity<L0BatchEntry>(8)
+    let groups: Vec<u32> = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32]
+    let i: u64 = 0
+    while i < 8 {
+        let raw = Vec.with_capacity<u8>(512)
+        let j: u64 = 0
+        while j < 512 {
+            raw.push(((i * 17 + j * 5) % 251).to_u8())
+            j += 1
+        }
+        batches.push(L0BatchEntry {
+            topic: if i % 2 == 0 { "orders" } else { "events" },
+            partition: (i % 4).to_i32(),
+            log_group_id: (i + 1).to_u32(),
+            base_offset: (i * 100).to_i64(),
+            record_count: 10,
+            producer_id: 42,
+            producer_epoch: 3,
+            base_sequence: 7,
+            base_timestamp: 1000 + i.to_i64() * 10,
+            max_timestamp: 2000 + i.to_i64() * 10,
+            is_transactional: i % 4 == 3,
+            is_control: false,
+            raw_bytes: raw,
+        })
+        i += 1
+    }
+    L0Object {
+        edge_session: 99,
+        upload_seq: 12,
+        log_group_ids: groups,
+        batches: batches,
+    }
+}
+
+pub fn bench_l0_encode_decode(mut b: std.perf.Bencher) -> u64 {
+    let obj = make_l0_object()
+    let acc: u64 = 0
+    while b.step() {
+        let encoded = encode_l0_object(obj)
+        let decoded_sum = try {
+            let decoded = decode_l0_object(encoded)?
+            let sum = decoded.batches.len().wrapping_add(decoded.upload_seq)
+            for batch in decoded.batches {
+                sum = sum.wrapping_add(batch.raw_bytes.len()).wrapping_add(batch.base_offset.to_u64())
+                if batch.raw_bytes.len() > 0 {
+                    sum = sum.wrapping_add(batch.raw_bytes.byte(0).to_u64())
+                }
+            }
+            sum
+        } catch {
+            _ => {
+                assert false
+                0u64
+            }
+        }
+        acc = acc.wrapping_add(encoded.len()).wrapping_add(decoded_sum)
+    }
+    acc
+}
+
+priv fn make_l1_object() -> L1Object {
+    let batches: Vec<tailbird_types.StoredBatch> = Vec.with_capacity<tailbird_types.StoredBatch>(16)
+    let i: u64 = 0
+    while i < 16 {
+        let raw = Vec.with_capacity<u8>(128)
+        let j: u64 = 0
+        while j < 128 {
+            raw.push(((i * 23 + j * 7 + 5) % 251).to_u8())
+            j += 1
+        }
+        batches.push(tailbird_types.StoredBatch {
+            base_offset: (i * 10).to_i64(),
+            record_count: 10,
+            producer_id: 42,
+            producer_epoch: 3,
+            base_sequence: 7,
+            base_timestamp: 1000 + i.to_i64() * 10,
+            max_timestamp: 2000 + i.to_i64() * 10,
+            is_transactional: i % 5 == 4,
+            is_control: false,
+            is_aborted: false,
+            raw_bytes: raw,
+        })
+        i += 1
+    }
+    L1Object.new("orders", 0, batches)
+}
+
+pub fn bench_l1_encode_decode(mut b: std.perf.Bencher) -> u64 {
+    let obj = make_l1_object()
+    let acc: u64 = 0
+    let step: u64 = 0
+    while b.step() {
+        step += 1
+        let offset = ((step % 16) * 10).to_i64()
+        let encoded = encode_l1_object(obj)
+        let decoded_sum = try {
+            let decoded = decode_l1_object(encoded)?
+            let read = decoded.read_from_offset(offset, 512)
+            let sum = decoded.batches.len().wrapping_add(decoded.index.len()).wrapping_add(read.len())
+            for batch in read {
+                sum = sum.wrapping_add(batch.base_offset.to_u64()).wrapping_add(batch.raw_bytes.len())
+                if batch.raw_bytes.len() > 0 {
+                    sum = sum.wrapping_add(batch.raw_bytes.byte(0).to_u64())
+                }
+            }
+            sum
+        } catch {
+            _ => {
+                assert false
+                0u64
+            }
+        }
+        acc = acc.wrapping_add(encoded.len()).wrapping_add(decoded_sum)
+    }
+    acc
+}
+
+priv fn make_keyed_records() -> Vec<KeyedRecord> {
+    let records: Vec<KeyedRecord> = Vec.with_capacity<KeyedRecord>(256)
+    let i: u64 = 0
+    while i < 256 {
+        let key_id = i % 96
+        let key = Vec.with_capacity<u8>(6)
+        key.push('k')
+        key.push('e')
+        key.push('y')
+        key.push('-')
+        key.push(48u8 + (key_id / 10).to_u8())
+        key.push(48u8 + (key_id % 10).to_u8())
+        let tombstone = i % 7 == 0 || i % 11 == 0
+        let value: Option<Vec<u8>> = if tombstone {
+            .None
+        } else {
+            let raw = Vec.with_capacity<u8>(48)
+            let j: u64 = 0
+            while j < 48 {
+                raw.push(((i * 13 + j * 3 + key_id) % 251).to_u8())
+                j += 1
+            }
+            .Some(raw)
+        }
+        records.push(KeyedRecord {
+            offset: (i + 1).to_i64(),
+            timestamp_ms: 1000 + i.to_i64() * 4,
+            key: key,
+            value: value,
+        })
+        i += 1
+    }
+    records
+}
+
+pub fn bench_compaction_keyed(mut b: std.perf.Bencher) -> u64 {
+    let records = make_keyed_records()
+    let acc: u64 = 0
+    while b.step() {
+        let out = compact_keyed_records(records, 1500)
+        let sum = out.len()
+        for r in out {
+            sum = sum.wrapping_add(r.offset.to_u64())
+                .wrapping_add(r.timestamp_ms.to_u64())
+                .wrapping_add(r.key.len())
+            match r.value {
+                .Some(v) => {
+                    sum = sum.wrapping_add(v.len()).wrapping_add(v.byte(0).to_u64())
+                },
+                .None => {
+                    sum = sum.wrapping_add(1)
+                },
+            }
+        }
+        acc = acc.wrapping_add(sum)
+    }
+    acc
+}
+
+priv fn make_gc_tracker() -> UploadGcTracker {
+    let t = UploadGcTracker.new()
+    let i: u64 = 0
+    while i < 32 {
+        let session = i / 4 + 1
+        let key = "l0/${session}/${i}"
+        let seq = i % 3 + 1
+        let g1 = (i % 8 + 1).to_u32()
+        let g2 = ((i + 3) % 8 + 1).to_u32()
+        let groups: Vec<u32> = [g1, g2]
+        if i % 4 == 0 {
+            t.register_edge_session(session)
+        }
+        t.track_l0_object(key, session, seq, groups)
+        t.record_upload_closure(session, g1, seq + 2)
+        if i % 3 != 0 {
+            t.record_upload_closure(session, g2, seq + 2)
+        }
+        if i % 5 == 0 {
+            t.add_l0_reference(key)
+        }
+        if i % 9 == 8 {
+            t.end_edge_session(session)
+            t.record_session_end(session, g1)
+            t.record_session_end(session, g2)
+        }
+        i += 1
+    }
+    let m: u64 = 0
+    while m < 8 {
+        let manifest_key = "manifest/${m}"
+        let l1_keys: Vec<str> = ["l1/${m}", "l1/${m + 1}"]
+        t.commit_manifest("orders", 0, manifest_key, m + 1, l1_keys)
+        if m % 3 == 0 {
+            t.acquire_reader_lease(manifest_key, "reader-${m}")
+        }
+        m += 1
+    }
+    t
+}
+
+pub fn bench_gc_plan(mut b: std.perf.Bencher) -> u64 {
+    let tracker = make_gc_tracker()
+    let acc: u64 = 0
+    while b.step() {
+        let plan = tracker.plan_gc()
+        let sum = plan.l0_keys.len().wrapping_add(plan.l1_keys.len())
+        for k in plan.l0_keys {
+            sum = sum.wrapping_add(k.len()).wrapping_add(k.byte(0).to_u64())
+        }
+        for k in plan.l1_keys {
+            sum = sum.wrapping_add(k.len()).wrapping_add(k.byte(0).to_u64())
+        }
+        acc = acc.wrapping_add(sum)
+    }
+    acc
+}

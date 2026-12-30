@@ -1,0 +1,151 @@
+namespace tailbird_wal
+
+pub linear struct WalDisk {
+    pub cfg: WalConfig
+    priv fds: Vec<std.os.Fd>
+}
+
+priv fn extent_path(dir: str, i: u64) -> str {
+    std.path.join(dir, "ext${i}")
+}
+
+priv fn close_fds(move fds: Vec<std.os.Fd>) needs { std.sys.Fs } {
+    fds.drain_with { move fd => std.sys.Fs.close_quiet(move fd) }
+}
+
+priv fn checked_ring_size(cfg: WalConfig) -> u64 fails { std.sys.IoError } {
+    if cfg.extent_size == 0 || cfg.num_extents == 0 {
+        fail std.sys.io(.Invalid, cfg.dir)
+    }
+    if cfg.extent_size > std.sys.MAX_FILE_LEN {
+        fail std.sys.io(.Invalid, cfg.dir)
+    }
+    if cfg.extent_size > std.u64.MAX / cfg.num_extents {
+        fail std.sys.io(.Invalid, cfg.dir)
+    }
+    cfg.extent_size * cfg.num_extents
+}
+
+priv fn fill_zeros(fd: std.os.Fd, from: u64, len: u64, path: str, mut zeros: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if from >= len { return }
+    let want = std.num.min(len - from, 1048576)
+    if zeros.len() < want {
+        zeros.resize(want, 0)
+    }
+    let at = from
+    while at < len {
+        let n = std.num.min(zeros.len(), len - at)
+        let wrote = std.sys.Fs.write_at(fd, at, zeros.view_range(0, n))?
+        if wrote == 0 || wrote > n {
+            fail std.sys.io(.Other { code: 0 }, path)
+        }
+        at += wrote
+    }
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+priv fn open_one(path: str, len: u64, mut zeros: std.bytes.Bytes) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let cur = std.sys.Fs.size(fd)?
+    if cur > len {
+        std.sys.Fs.truncate(fd, len)?
+        std.sys.Fs.sync(fd, .Stable)?
+    } else if cur < len {
+        fill_zeros(fd, cur, len, path, mut zeros)?
+    }
+    fd
+}
+
+pub fn WalDisk.open(cfg: WalConfig) -> WalDisk needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = checked_ring_size(cfg)?
+    std.sys.Fs.make_dir_all(cfg.dir)?
+    let fds = Vec.new_linear<std.os.Fd>()
+    errdefer close_fds(move fds)
+    let zeros = std.bytes.Bytes.with_capacity(0)
+    for i in 0..cfg.num_extents {
+        let fd = open_one(extent_path(cfg.dir, i), cfg.extent_size, mut zeros)?
+        fds.push_linear(move fd)
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(cfg.dir))?
+    let owned_cfg = WalConfig { extent_size: cfg.extent_size, num_extents: cfg.num_extents, dir: cfg.dir.clone() }
+    WalDisk { cfg: owned_cfg, fds }
+}
+
+pub fn WalDisk.write_batch(d: WalDisk, batch: WalBatch) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = batch.data.view_of()
+    let n = data.len()
+    if n > std.u64.MAX - batch.base_lsn {
+        fail std.sys.io(.Other { code: 0 }, d.cfg.dir)
+    }
+    let ext = d.cfg.extent_size
+    let n_ext = d.cfg.num_extents
+    if ext == 0 || n_ext == 0 || d.fds.len() != n_ext {
+        fail std.sys.io(.Invalid, d.cfg.dir)
+    }
+    let at: u64 = 0
+    while at < n {
+        let pos = batch.base_lsn + at
+        let off = pos % ext
+        let k = std.num.min(ext - off, n - at)
+        let f = (pos / ext) % n_ext
+        let done: u64 = 0
+        while done < k {
+            let remaining = k - done
+            let wrote = std.sys.Fs.write_at(d.fds[f], off + done, data[at + done..at + k])?
+            if wrote == 0 || wrote > remaining {
+                fail std.sys.io(.Other { code: 0 }, extent_path(d.cfg.dir, f))
+            }
+            done += wrote
+        }
+        std.sys.Fs.sync(d.fds[f], .Stable)?
+        at += k
+    }
+    batch.base_lsn + n
+}
+
+priv fn load_extent(path: str, extent_size: u64, end: u64, mut img: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            img.resize(end, 0)
+            return
+        }
+        err => { fail err }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    while img.len() < end {
+        let want = end - img.len()
+        let got = std.sys.Fs.read_at(fd, extent_size - want, want, mut img)?
+        if got > want {
+            fail std.sys.io(.Other { code: 0 }, path)
+        }
+        if got == 0 {
+            img.resize(end, 0)
+        }
+    }
+}
+
+pub fn WalDisk.load_ring(cfg: WalConfig) -> WalRing needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = checked_ring_size(cfg)?
+    let img = std.bytes.Bytes.with_capacity(size)
+    for i in 0..cfg.num_extents {
+        let end = (i + 1) * cfg.extent_size
+        load_extent(extent_path(cfg.dir, i), cfg.extent_size, end, mut img)?
+    }
+    WalRing {
+        img: move img,
+        extent_size: cfg.extent_size,
+        num_extents: cfg.num_extents,
+        size,
+        checkpoint_lsn: 0,
+        flushed_lsn: 0,
+        write_lsn: 0,
+    }
+}
+
+pub fn WalDisk.close(move d: WalDisk) needs { std.sys.Fs } {
+    let WalDisk { cfg: _, fds } = move d
+    close_fds(move fds)
+}

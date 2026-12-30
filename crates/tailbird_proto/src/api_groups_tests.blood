@@ -1,0 +1,534 @@
+namespace tailbird_proto
+
+test "offset commit v2 v8 v9 roundtrip" {
+    let parts: Vec<OffsetCommitRequestPartition> = []
+    parts.push(OffsetCommitRequestPartition {
+        partition_index: 0
+        committed_offset: 100
+        committed_metadata: .Some("meta-0")
+    })
+    parts.push(OffsetCommitRequestPartition {
+        partition_index: 1
+        committed_offset: 200
+        committed_metadata: .None
+    })
+    let topics: Vec<OffsetCommitRequestTopic> = []
+    topics.push(OffsetCommitRequestTopic { name: "orders", partitions: parts })
+
+    let req2 = OffsetCommitRequest {
+        group_id: "g1"
+        generation_id_or_member_epoch: 5
+        member_id: "m1"
+        retention_time_ms: 60000
+        topics: topics.clone()
+    }
+    assert req_ok(API_OFFSET_COMMIT, 2, .OffsetCommit(req2))?
+
+    let rparts: Vec<OffsetCommitResponsePartition> = []
+    rparts.push(OffsetCommitResponsePartition { partition_index: 0, error_code: 0 })
+    let rtopics: Vec<OffsetCommitResponseTopic> = []
+    rtopics.push(OffsetCommitResponseTopic { name: "orders", partitions: rparts })
+    let resp2 = OffsetCommitResponse { throttle_time_ms: 0, topics: rtopics.clone() }
+    assert resp_ok(API_OFFSET_COMMIT, 2, .OffsetCommit(resp2))?
+
+    let parts8: Vec<OffsetCommitRequestPartition> = []
+    parts8.push(OffsetCommitRequestPartition {
+        partition_index: 0
+        committed_offset: 300
+        committed_leader_epoch: 9
+        committed_metadata: .Some("meta")
+    })
+    let topics8: Vec<OffsetCommitRequestTopic> = []
+    topics8.push(OffsetCommitRequestTopic { name: "orders", partitions: parts8 })
+    let req8 = OffsetCommitRequest {
+        group_id: "g2"
+        generation_id_or_member_epoch: 8
+        member_id: "m2"
+        group_instance_id: .Some("inst")
+        retention_time_ms: -1
+        topics: topics8
+    }
+    assert req_ok(API_OFFSET_COMMIT, 8, .OffsetCommit(req8.clone()))?
+    assert req_ok(API_OFFSET_COMMIT, 9, .OffsetCommit(req8))?
+
+    let resp8 = OffsetCommitResponse { throttle_time_ms: 25, topics: rtopics }
+    assert resp_ok(API_OFFSET_COMMIT, 8, .OffsetCommit(resp8.clone()))?
+    assert resp_ok(API_OFFSET_COMMIT, 9, .OffsetCommit(resp8))?
+}
+
+test "offset fetch v1 v6 v9 roundtrip" {
+    let ltopics: Vec<OffsetFetchRequestTopic> = []
+    ltopics.push(OffsetFetchRequestTopic { name: "orders", partition_indexes: i32s2(0, 1) })
+    let req1 = OffsetFetchRequest { group_id: "g1", topics: .Some(ltopics.clone()) }
+    assert req_ok(API_OFFSET_FETCH, 1, .OffsetFetch(req1))?
+
+    let lparts: Vec<OffsetFetchResponsePartition> = []
+    lparts.push(OffsetFetchResponsePartition {
+        partition_index: 0
+        committed_offset: 55
+        metadata: .Some("m0")
+        error_code: 0
+    })
+    lparts.push(OffsetFetchResponsePartition {
+        partition_index: 1
+        committed_offset: -1
+        metadata: .None
+        error_code: 3
+    })
+    let lrtopics: Vec<OffsetFetchResponseTopic> = []
+    lrtopics.push(OffsetFetchResponseTopic { name: "orders", partitions: lparts.clone() })
+    let resp1 = OffsetFetchResponse { topics: lrtopics.clone() }
+    assert resp_ok(API_OFFSET_FETCH, 1, .OffsetFetch(resp1))?
+
+    let req6 = OffsetFetchRequest { group_id: "g1", topics: .Some(ltopics.clone()) }
+    assert req_ok(API_OFFSET_FETCH, 6, .OffsetFetch(req6))?
+
+    let lparts6: Vec<OffsetFetchResponsePartition> = []
+    lparts6.push(OffsetFetchResponsePartition {
+        partition_index: 0
+        committed_offset: 55
+        committed_leader_epoch: 4
+        metadata: .Some("m0")
+        error_code: 0
+    })
+    let lrtopics6: Vec<OffsetFetchResponseTopic> = []
+    lrtopics6.push(OffsetFetchResponseTopic { name: "orders", partitions: lparts6 })
+    let resp6 = OffsetFetchResponse { throttle_time_ms: 12, topics: lrtopics6, error_code: 14 }
+    assert resp_ok(API_OFFSET_FETCH, 6, .OffsetFetch(resp6.clone()))?
+
+    let gtopics: Vec<OffsetFetchRequestGroupTopic> = []
+    gtopics.push(OffsetFetchRequestGroupTopic { name: "orders", partition_indexes: i32s2(0, 1) })
+    let groups: Vec<OffsetFetchRequestGroup> = []
+    groups.push(OffsetFetchRequestGroup { group_id: "g1", member_id: .Some("m1"), member_epoch: 7, topics: .Some(gtopics) })
+    groups.push(OffsetFetchRequestGroup { group_id: "g2", topics: .None })
+    let req9 = OffsetFetchRequest { groups, require_stable: true }
+    assert req_ok(API_OFFSET_FETCH, 9, .OffsetFetch(req9))?
+
+    let gparts: Vec<OffsetFetchResponsePartition> = []
+    gparts.push(OffsetFetchResponsePartition {
+        partition_index: 0
+        committed_offset: 77
+        committed_leader_epoch: 3
+        metadata: .Some("gm")
+        error_code: 0
+    })
+    let rgt: Vec<OffsetFetchResponseGroupTopic> = []
+    rgt.push(OffsetFetchResponseGroupTopic { name: "orders", partitions: gparts })
+    let rgroups: Vec<OffsetFetchResponseGroup> = []
+    rgroups.push(OffsetFetchResponseGroup { group_id: "g1", topics: rgt, error_code: 0 })
+    rgroups.push(OffsetFetchResponseGroup { group_id: "g2", topics: [], error_code: 16 })
+    let resp9 = OffsetFetchResponse { throttle_time_ms: 5, groups: rgroups }
+    assert resp_ok(API_OFFSET_FETCH, 9, .OffsetFetch(resp9.clone()))?
+}
+
+test "find coordinator v0 v3 v6 roundtrip" {
+    let req0 = FindCoordinatorRequest { key: "g1", key_type: 0, coordinator_keys: [] }
+    assert req_ok(API_FIND_COORDINATOR, 0, .FindCoordinator(req0))?
+
+    let resp0 = FindCoordinatorResponse { node_id: 1, host: "h1", port: 9092 }
+    assert resp_ok(API_FIND_COORDINATOR, 0, .FindCoordinator(resp0))?
+
+    let req3 = FindCoordinatorRequest { key: "g1", key_type: 1, coordinator_keys: [] }
+    assert req_ok(API_FIND_COORDINATOR, 3, .FindCoordinator(req3))?
+
+    let resp3 = FindCoordinatorResponse {
+        throttle_time_ms: 10
+        error_code: 15
+        error_message: .Some("not coordinator")
+        node_id: 2
+        host: "h2"
+        port: 9093
+    }
+    assert resp_ok(API_FIND_COORDINATOR, 3, .FindCoordinator(resp3))?
+
+    let keys: Vec<str> = []
+    keys.push("g1")
+    keys.push("g2")
+    let req6 = FindCoordinatorRequest { key_type: 0, coordinator_keys: keys }
+    assert req_ok(API_FIND_COORDINATOR, 6, .FindCoordinator(req6))?
+
+    let coords: Vec<Coordinator> = []
+    coords.push(Coordinator { key: "g1", node_id: 1, host: "h1", port: 9092, error_code: 0, error_message: .None })
+    coords.push(Coordinator { key: "g2", node_id: 2, host: "h2", port: 9093, error_code: 15, error_message: .Some("err") })
+    let resp6 = FindCoordinatorResponse { throttle_time_ms: 11, coordinators: coords.clone() }
+    assert resp_ok(API_FIND_COORDINATOR, 6, .FindCoordinator(resp6))?
+
+    let req4 = FindCoordinatorRequest { key_type: 1, coordinator_keys: strs1("g1") }
+    assert req_ok(API_FIND_COORDINATOR, 4, .FindCoordinator(req4))?
+
+    let resp4 = FindCoordinatorResponse { throttle_time_ms: 0, coordinators: coords }
+    assert resp_ok(API_FIND_COORDINATOR, 4, .FindCoordinator(resp4))?
+}
+
+test "join group v2 v6 v9 roundtrip" {
+    let protocols: Vec<JoinGroupRequestProtocol> = []
+    protocols.push(JoinGroupRequestProtocol { name: "range", metadata: b"meta" })
+    let req2 = JoinGroupRequest {
+        group_id: "g1"
+        session_timeout_ms: 10000
+        rebalance_timeout_ms: 20000
+        member_id: "m1"
+        protocol_type: "consumer"
+        protocols: protocols.clone()
+    }
+    assert req_ok(API_JOIN_GROUP, 2, .JoinGroup(req2))?
+
+    let members2: Vec<JoinGroupResponseMember> = []
+    let mdata: Vec<u8> = b"mdata"
+    members2.push(JoinGroupResponseMember { member_id: "m1", metadata: mdata.clone() })
+    let resp2 = JoinGroupResponse {
+        throttle_time_ms: 5
+        error_code: 0
+        generation_id: 1
+        protocol_name: .Some("range")
+        leader: "l1"
+        member_id: "m1"
+        members: members2
+    }
+    assert resp_ok(API_JOIN_GROUP, 2, .JoinGroup(resp2))?
+
+    let req6 = JoinGroupRequest {
+        group_id: "g1"
+        session_timeout_ms: 10000
+        rebalance_timeout_ms: 20000
+        member_id: "m1"
+        group_instance_id: .Some("inst1")
+        protocol_type: "consumer"
+        protocols: protocols.clone()
+    }
+    assert req_ok(API_JOIN_GROUP, 6, .JoinGroup(req6))?
+
+    let members6: Vec<JoinGroupResponseMember> = []
+    members6.push(JoinGroupResponseMember { member_id: "m1", group_instance_id: .Some("i1"), metadata: mdata.clone() })
+    let resp6 = JoinGroupResponse {
+        throttle_time_ms: 6
+        error_code: 0
+        generation_id: 2
+        protocol_name: .Some("range")
+        leader: "m1"
+        member_id: "m1"
+        members: members6
+    }
+    assert resp_ok(API_JOIN_GROUP, 6, .JoinGroup(resp6))?
+
+    let req9 = JoinGroupRequest {
+        group_id: "g1"
+        session_timeout_ms: 10000
+        rebalance_timeout_ms: 20000
+        member_id: "m1"
+        group_instance_id: .Some("inst1")
+        protocol_type: "consumer"
+        protocols
+        reason: .Some("rebalance")
+    }
+    assert req_ok(API_JOIN_GROUP, 9, .JoinGroup(req9))?
+
+    let members9: Vec<JoinGroupResponseMember> = []
+    members9.push(JoinGroupResponseMember { member_id: "m2", metadata: mdata })
+    let resp9 = JoinGroupResponse {
+        throttle_time_ms: 7
+        error_code: 27
+        generation_id: 3
+        protocol_type: .Some("consumer")
+        protocol_name: .Some("range")
+        leader: "m1"
+        skip_assignment: true
+        member_id: "m2"
+        members: members9
+    }
+    assert resp_ok(API_JOIN_GROUP, 9, .JoinGroup(resp9))?
+}
+
+test "heartbeat v1 and v4 roundtrip" {
+    let req1 = HeartbeatRequest { group_id: "g1", generation_id: 5, member_id: "m1" }
+    assert req_ok(API_HEARTBEAT, 1, .Heartbeat(req1))?
+    let resp1 = HeartbeatResponse { throttle_time_ms: 7, error_code: 0 }
+    assert resp_ok(API_HEARTBEAT, 1, .Heartbeat(resp1))?
+
+    let req4 = HeartbeatRequest { group_id: "g1", generation_id: 6, member_id: "m1", group_instance_id: .Some("inst") }
+    assert req_ok(API_HEARTBEAT, 4, .Heartbeat(req4))?
+    let resp4 = HeartbeatResponse { throttle_time_ms: 8, error_code: 27 }
+    assert resp_ok(API_HEARTBEAT, 4, .Heartbeat(resp4))?
+}
+
+test "leave group v1 v4 v5 roundtrip" {
+    let req1 = LeaveGroupRequest { group_id: "g1", member_id: "m1" }
+    assert req_ok(API_LEAVE_GROUP, 1, .LeaveGroup(req1))?
+    let resp1 = LeaveGroupResponse { throttle_time_ms: 4, error_code: 0 }
+    assert resp_ok(API_LEAVE_GROUP, 1, .LeaveGroup(resp1))?
+
+    let members4: Vec<LeaveGroupRequestMember> = []
+    members4.push(LeaveGroupRequestMember { member_id: "m1", group_instance_id: .Some("i1") })
+    members4.push(LeaveGroupRequestMember { member_id: "m2", group_instance_id: .None })
+    let req4 = LeaveGroupRequest { group_id: "g1", members: members4 }
+    assert req_ok(API_LEAVE_GROUP, 4, .LeaveGroup(req4.clone()))?
+
+    let rmembers4: Vec<LeaveGroupResponseMember> = []
+    rmembers4.push(LeaveGroupResponseMember { member_id: "m1", group_instance_id: .Some("i1"), error_code: 25 })
+    rmembers4.push(LeaveGroupResponseMember { member_id: "m2", group_instance_id: .None, error_code: 0 })
+    let resp4 = LeaveGroupResponse { throttle_time_ms: 5, error_code: 0, members: rmembers4.clone() }
+    assert resp_ok(API_LEAVE_GROUP, 4, .LeaveGroup(resp4))?
+
+    let members5: Vec<LeaveGroupRequestMember> = []
+    members5.push(LeaveGroupRequestMember { member_id: "m1", group_instance_id: .Some("i1"), reason: .Some("bye") })
+    let req5 = LeaveGroupRequest { group_id: "g1", members: members5 }
+    assert req_ok(API_LEAVE_GROUP, 5, .LeaveGroup(req5))?
+
+    let resp5 = LeaveGroupResponse { throttle_time_ms: 6, error_code: 0, members: rmembers4 }
+    assert resp_ok(API_LEAVE_GROUP, 5, .LeaveGroup(resp5))?
+}
+
+test "sync group v1 v4 v5 roundtrip" {
+    let assigns: Vec<SyncGroupRequestAssignment> = []
+    assigns.push(SyncGroupRequestAssignment { member_id: "m1", assignment: b"a1" })
+    assigns.push(SyncGroupRequestAssignment { member_id: "m2", assignment: b"" })
+    let req1 = SyncGroupRequest { group_id: "g1", generation_id: 1, member_id: "m1", assignments: assigns.clone() }
+    assert req_ok(API_SYNC_GROUP, 1, .SyncGroup(req1))?
+
+    let resp1 = SyncGroupResponse { throttle_time_ms: 2, error_code: 0, assignment: b"assign" }
+    assert resp_ok(API_SYNC_GROUP, 1, .SyncGroup(resp1))?
+
+    let req4 = SyncGroupRequest {
+        group_id: "g1"
+        generation_id: 1
+        member_id: "m1"
+        group_instance_id: .Some("inst")
+        assignments: assigns.clone()
+    }
+    assert req_ok(API_SYNC_GROUP, 4, .SyncGroup(req4))?
+
+    let resp4 = SyncGroupResponse { throttle_time_ms: 3, error_code: 0, assignment: b"assign" }
+    assert resp_ok(API_SYNC_GROUP, 4, .SyncGroup(resp4))?
+
+    let req5 = SyncGroupRequest {
+        group_id: "g1"
+        generation_id: 1
+        member_id: "m1"
+        group_instance_id: .Some("inst")
+        protocol_type: .Some("consumer")
+        protocol_name: .Some("range")
+        assignments: assigns
+    }
+    assert req_ok(API_SYNC_GROUP, 5, .SyncGroup(req5))?
+
+    let resp5 = SyncGroupResponse {
+        throttle_time_ms: 4
+        error_code: 0
+        protocol_type: .Some("consumer")
+        protocol_name: .Some("range")
+        assignment: b"assign"
+    }
+    assert resp_ok(API_SYNC_GROUP, 5, .SyncGroup(resp5))?
+}
+
+test "describe groups v0 and v5 roundtrip" {
+    let groups = strs1("g1")
+    let req0 = DescribeGroupsRequest { groups: groups.clone() }
+    assert req_ok(API_DESCRIBE_GROUPS, 0, .DescribeGroups(req0))?
+
+    let members: Vec<DescribedGroupMember> = []
+    members.push(DescribedGroupMember {
+        member_id: "m1"
+        client_id: "c1"
+        client_host: "/127.0.0.1"
+        member_metadata: b"mm"
+        member_assignment: b"ma"
+    })
+    let dgroups: Vec<DescribedGroup> = []
+    dgroups.push(DescribedGroup {
+        error_code: 0
+        group_id: "g1"
+        group_state: "Stable"
+        protocol_type: "consumer"
+        protocol_data: "range"
+        members: members.clone()
+    })
+    let resp0 = DescribeGroupsResponse { groups: dgroups.clone() }
+    assert resp_ok(API_DESCRIBE_GROUPS, 0, .DescribeGroups(resp0))?
+
+    let req5 = DescribeGroupsRequest { groups, include_authorized_operations: true }
+    assert req_ok(API_DESCRIBE_GROUPS, 5, .DescribeGroups(req5))?
+
+    let members5: Vec<DescribedGroupMember> = []
+    members5.push(DescribedGroupMember {
+        member_id: "m1"
+        group_instance_id: .Some("inst")
+        client_id: "c1"
+        client_host: "/127.0.0.1"
+        member_metadata: b"mm"
+        member_assignment: b"ma"
+    })
+    let dgroups5: Vec<DescribedGroup> = []
+    dgroups5.push(DescribedGroup {
+        error_code: 0
+        group_id: "g1"
+        group_state: "Stable"
+        protocol_type: "consumer"
+        protocol_data: "range"
+        members: members5
+        authorized_operations: 99
+    })
+    let resp5 = DescribeGroupsResponse { throttle_time_ms: 12, groups: dgroups5 }
+    assert resp_ok(API_DESCRIBE_GROUPS, 5, .DescribeGroups(resp5))?
+}
+
+test "list groups v0 v3 v4 v5 roundtrip" {
+    let req0 = ListGroupsRequest {}
+    assert req_ok(API_LIST_GROUPS, 0, .ListGroups(req0))?
+
+    let groups0: Vec<ListedGroup> = []
+    groups0.push(ListedGroup { group_id: "g1", protocol_type: "consumer" })
+    let resp0 = ListGroupsResponse { groups: groups0.clone() }
+    assert resp_ok(API_LIST_GROUPS, 0, .ListGroups(resp0))?
+
+    let req3 = ListGroupsRequest {}
+    assert req_ok(API_LIST_GROUPS, 3, .ListGroups(req3))?
+
+    let resp3 = ListGroupsResponse { throttle_time_ms: 6, error_code: 0, groups: groups0.clone() }
+    assert resp_ok(API_LIST_GROUPS, 3, .ListGroups(resp3))?
+
+    let req4 = ListGroupsRequest { states_filter: strs1("Stable") }
+    assert req_ok(API_LIST_GROUPS, 4, .ListGroups(req4))?
+
+    let groups4: Vec<ListedGroup> = []
+    groups4.push(ListedGroup { group_id: "g1", protocol_type: "consumer", group_state: "Stable" })
+    let resp4 = ListGroupsResponse { throttle_time_ms: 7, error_code: 0, groups: groups4 }
+    assert resp_ok(API_LIST_GROUPS, 4, .ListGroups(resp4))?
+
+    let req5 = ListGroupsRequest { states_filter: strs1("Stable"), types_filter: strs1("classic") }
+    assert req_ok(API_LIST_GROUPS, 5, .ListGroups(req5))?
+
+    let groups5: Vec<ListedGroup> = []
+    groups5.push(ListedGroup { group_id: "g1", protocol_type: "consumer", group_state: "Stable", group_type: "classic" })
+    let resp5 = ListGroupsResponse { throttle_time_ms: 8, error_code: 0, groups: groups5 }
+    assert resp_ok(API_LIST_GROUPS, 5, .ListGroups(resp5))?
+}
+
+test "offset fetch v1 rejects null topics array" {
+    let w = WireWriter.new()
+    w.write_string("g1")
+    w.write_i32(-1)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = OffsetFetchRequest.decode(mut r, 1)? } catch { ProtoError { kind, .. } => { k = kind } }
+    assert k == .InvalidLength
+}
+
+test "consumer group heartbeat response treats negative assignment byte as null" {
+    let w = WireWriter.new()
+    w.write_i32(5)
+    w.write_i16(0)
+    w.write_compact_nullable_string(.None)
+    w.write_compact_nullable_string(.None)
+    w.write_i32(2)
+    w.write_i32(3000)
+    w.write_i8(-2)
+    w.write_u8(0)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let resp = ConsumerGroupHeartbeatResponse.decode(mut r, 1)?
+    assert resp.assignment == .None
+    assert resp.throttle_time_ms == 5
+    assert resp.member_epoch == 2
+    assert r.remaining() == 0
+}
+
+test "consumer group heartbeat v0 and v1 roundtrip" {
+    let tps: Vec<TopicPartitions> = []
+    tps.push(TopicPartitions { topic_id: sample_uuid(), partitions: i32s2(0, 1) })
+    let names: Vec<str> = []
+    names.push("orders")
+    names.push("payments")
+    let req0 = ConsumerGroupHeartbeatRequest {
+        group_id: "g1"
+        member_id: "m1"
+        member_epoch: 0
+        instance_id: .Some("inst")
+        rack_id: .Some("rack-a")
+        rebalance_timeout_ms: 30000
+        subscribed_topic_names: .Some(names)
+        server_assignor: .Some("range")
+        topic_partitions: .Some(tps.clone())
+    }
+    assert req_ok(API_CONSUMER_GROUP_HEARTBEAT, 0, .ConsumerGroupHeartbeat(req0))?
+
+    let assign = Assignment { topic_partitions: tps.clone() }
+    let resp0 = ConsumerGroupHeartbeatResponse {
+        throttle_time_ms: 0
+        error_code: 0
+        error_message: .None
+        member_id: .Some("m-new")
+        member_epoch: 1
+        heartbeat_interval_ms: 5000
+        assignment: .Some(assign)
+    }
+    assert resp_ok(API_CONSUMER_GROUP_HEARTBEAT, 0, .ConsumerGroupHeartbeat(resp0))?
+
+    let req1 = ConsumerGroupHeartbeatRequest {
+        group_id: "g1"
+        member_id: "m1"
+        member_epoch: 2
+        subscribed_topic_regex: .Some("^orders.*")
+    }
+    assert req_ok(API_CONSUMER_GROUP_HEARTBEAT, 1, .ConsumerGroupHeartbeat(req1))?
+
+    let resp1 = ConsumerGroupHeartbeatResponse {
+        throttle_time_ms: 3
+        error_code: 0
+        error_message: .Some("warning")
+        member_id: .None
+        member_epoch: 3
+        heartbeat_interval_ms: 4000
+        assignment: .None
+    }
+    assert resp_ok(API_CONSUMER_GROUP_HEARTBEAT, 1, .ConsumerGroupHeartbeat(resp1))?
+}
+
+test "offset commit v1 includes commit timestamp" {
+    let parts: Vec<OffsetCommitRequestPartition> = []
+    parts.push(OffsetCommitRequestPartition {
+        partition_index: 0
+        committed_offset: 42
+        commit_timestamp: 1700000000000
+        committed_metadata: .Some("m")
+    })
+    let topics: Vec<OffsetCommitRequestTopic> = []
+    topics.push(OffsetCommitRequestTopic { name: "t", partitions: parts })
+    let req = OffsetCommitRequest {
+        group_id: "g"
+        generation_id_or_member_epoch: 3
+        member_id: "m1"
+        topics
+    }
+    let w = WireWriter.with_capacity(128)
+    req.encode(mut w, 1)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec = OffsetCommitRequest.decode(mut r, 1)?
+    assert dec == req
+    assert r.remaining() == 0
+}
+
+test "describe groups v6 includes error message" {
+    let members: Vec<DescribedGroupMember> = []
+    let groups: Vec<DescribedGroup> = []
+    groups.push(DescribedGroup {
+        error_code: 0
+        error_message: .Some("detail")
+        group_id: "g"
+        group_state: "Stable"
+        protocol_type: "consumer"
+        protocol_data: "range"
+        members
+        authorized_operations: -2147483648
+    })
+    let resp = DescribeGroupsResponse { throttle_time_ms: 5, groups }
+    let w = WireWriter.with_capacity(128)
+    resp.encode(mut w, 6)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec = DescribeGroupsResponse.decode(mut r, 6)?
+    assert dec == resp
+    assert r.remaining() == 0
+}

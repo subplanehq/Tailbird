@@ -1,0 +1,1320 @@
+namespace tailbird_proto
+
+priv fn kip_dq_req_roundtrip(req: DescribeQuorumRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(128)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: DescribeQuorumRequest = DescribeQuorumRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn kip_dq_resp_roundtrip(resp: DescribeQuorumResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(256)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: DescribeQuorumResponse = DescribeQuorumResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+priv fn kip_cgd_req_roundtrip(req: ConsumerGroupDescribeRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(64)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: ConsumerGroupDescribeRequest = ConsumerGroupDescribeRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn kip_cgd_resp_roundtrip(resp: ConsumerGroupDescribeResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(256)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: ConsumerGroupDescribeResponse = ConsumerGroupDescribeResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+priv fn kip_gt_req_roundtrip(req: GetTelemetrySubscriptionsRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(32)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: GetTelemetrySubscriptionsRequest = GetTelemetrySubscriptionsRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn kip_gt_resp_roundtrip(resp: GetTelemetrySubscriptionsResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(128)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: GetTelemetrySubscriptionsResponse = GetTelemetrySubscriptionsResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+priv fn kip_pt_req_roundtrip(req: PushTelemetryRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(64)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: PushTelemetryRequest = PushTelemetryRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn kip_pt_resp_roundtrip(resp: PushTelemetryResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(16)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: PushTelemetryResponse = PushTelemetryResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+priv fn kip_sgd_req_roundtrip(req: ShareGroupDescribeRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(64)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: ShareGroupDescribeRequest = ShareGroupDescribeRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn kip_sgd_resp_roundtrip(resp: ShareGroupDescribeResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(256)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: ShareGroupDescribeResponse = ShareGroupDescribeResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+priv fn kip_dq_req_sample() -> DescribeQuorumRequest {
+    let p0: Vec<DescribeQuorumRequestPartition> = []
+    p0.push(DescribeQuorumRequestPartition { partition_index: 0 })
+    p0.push(DescribeQuorumRequestPartition { partition_index: 2 })
+    let p1: Vec<DescribeQuorumRequestPartition> = []
+    p1.push(DescribeQuorumRequestPartition { partition_index: 1 })
+    let topics: Vec<DescribeQuorumRequestTopic> = []
+    topics.push(DescribeQuorumRequestTopic { topic_name: "orders", partitions: p0 })
+    topics.push(DescribeQuorumRequestTopic { topic_name: "events", partitions: p1 })
+    DescribeQuorumRequest { topics }
+}
+
+priv fn kip_dq_resp_sample() -> DescribeQuorumResponse {
+    let voter = ReplicaState {
+        replica_id: 1
+        replica_directory_id: sample_uuid()
+        log_end_offset: 50
+        last_fetch_timestamp: 1000
+        last_caught_up_timestamp: 900
+    }
+    let voters: Vec<ReplicaState> = []
+    voters.push(voter)
+    let partitions: Vec<DescribeQuorumResponsePartition> = []
+    partitions.push(DescribeQuorumResponsePartition {
+        partition_index: 0
+        error_code: 0
+        error_message: .None
+        leader_id: 2
+        leader_epoch: 3
+        high_watermark: 100
+        current_voters: voters
+        observers: []
+    })
+    let topics: Vec<DescribeQuorumResponseTopic> = []
+    topics.push(DescribeQuorumResponseTopic { topic_name: "t", partitions })
+    let listeners: Vec<DescribeQuorumListener> = []
+    listeners.push(DescribeQuorumListener { name: "CONTROLLER", host: "localhost", port: 9092 })
+    let nodes: Vec<DescribeQuorumNode> = []
+    nodes.push(DescribeQuorumNode { node_id: 1, listeners })
+    DescribeQuorumResponse {
+        error_code: 0
+        error_message: .None
+        topics
+        nodes
+    }
+}
+
+priv fn kip_cgd_req_sample() -> ConsumerGroupDescribeRequest {
+    let ids: Vec<str> = []
+    ids.push("g1")
+    ConsumerGroupDescribeRequest { group_ids: ids, include_authorized_operations: true }
+}
+
+priv fn kip_cgd_resp_sample(member_type: i8) -> ConsumerGroupDescribeResponse {
+    let tps: Vec<ConsumerGroupDescribeTopicPartitions> = []
+    tps.push(ConsumerGroupDescribeTopicPartitions {
+        topic_id: sample_uuid()
+        topic_name: "t"
+        partitions: [0]
+    })
+    let assignment = ConsumerGroupDescribeAssignment { topic_partitions: tps }
+    let target_assignment = ConsumerGroupDescribeAssignment { topic_partitions: [] }
+    let subscribed: Vec<str> = []
+    subscribed.push("t")
+    let members: Vec<ConsumerGroupDescribeMember> = []
+    members.push(ConsumerGroupDescribeMember {
+        member_id: "m1"
+        instance_id: .None
+        rack_id: .None
+        member_epoch: 7
+        client_id: "c1"
+        client_host: "h1"
+        subscribed_topic_names: subscribed
+        subscribed_topic_regex: .None
+        assignment
+        target_assignment
+        member_type
+    })
+    let groups: Vec<ConsumerGroupDescribeGroup> = []
+    groups.push(ConsumerGroupDescribeGroup {
+        error_code: 0
+        error_message: .None
+        group_id: "g1"
+        group_state: "Stable"
+        group_epoch: 5
+        assignment_epoch: 4
+        assignor_name: "range"
+        members
+        authorized_operations: 4096
+    })
+    ConsumerGroupDescribeResponse { throttle_time_ms: 11, groups }
+}
+
+priv fn kip_gt_req_sample() -> GetTelemetrySubscriptionsRequest {
+    GetTelemetrySubscriptionsRequest { client_instance_id: sample_uuid() }
+}
+
+priv fn kip_gt_resp_sample() -> GetTelemetrySubscriptionsResponse {
+    let comp: Vec<i8> = []
+    comp.push(0)
+    comp.push(2)
+    let reqs: Vec<str> = []
+    reqs.push("m")
+    GetTelemetrySubscriptionsResponse {
+        throttle_time_ms: 7
+        error_code: 0
+        client_instance_id: sample_uuid()
+        subscription_id: 3
+        accepted_compression_types: comp
+        push_interval_ms: 1000
+        telemetry_max_bytes: 4096
+        delta_temporality: true
+        requested_metrics: reqs
+    }
+}
+
+priv fn kip_pt_req_sample() -> PushTelemetryRequest {
+    PushTelemetryRequest {
+        client_instance_id: sample_uuid()
+        subscription_id: 5
+        terminating: true
+        compression_type: 1
+        metrics: b"\xaa\xbb"
+    }
+}
+
+priv fn kip_pt_resp_sample() -> PushTelemetryResponse {
+    PushTelemetryResponse { throttle_time_ms: 8, error_code: 0 }
+}
+
+priv fn kip_sgd_req_sample() -> ShareGroupDescribeRequest {
+    let ids: Vec<str> = []
+    ids.push("g1")
+    ShareGroupDescribeRequest { group_ids: ids, include_authorized_operations: false }
+}
+
+priv fn kip_sgd_resp_sample() -> ShareGroupDescribeResponse {
+    let tps: Vec<ShareGroupTopicPartitions> = []
+    tps.push(ShareGroupTopicPartitions {
+        topic_id: sample_uuid()
+        topic_name: "t"
+        partitions: [0]
+    })
+    let assignment = ShareGroupAssignment { topic_partitions: tps }
+    let subscribed: Vec<str> = []
+    subscribed.push("t")
+    let members: Vec<ShareGroupDescribeMember> = []
+    members.push(ShareGroupDescribeMember {
+        member_id: "m1"
+        rack_id: .None
+        member_epoch: 7
+        client_id: "c1"
+        client_host: "h1"
+        subscribed_topic_names: subscribed
+        assignment
+    })
+    let groups: Vec<ShareGroupDescribeGroup> = []
+    groups.push(ShareGroupDescribeGroup {
+        error_code: 0
+        error_message: .None
+        group_id: "g1"
+        group_state: "Stable"
+        group_epoch: 5
+        assignment_epoch: 4
+        assignor_name: "range"
+        members
+        authorized_operations: 4096
+    })
+    ShareGroupDescribeResponse { throttle_time_ms: 12, groups }
+}
+
+priv fn kip_known_error(k: ProtoErrorKind) -> bool {
+    match k {
+        .Truncated | .InvalidVarint | .InvalidUtf8 | .InvalidLength | .InvalidBool | .InvalidTaggedFields => true
+        _ => false
+    }
+}
+
+priv fn kip_fuzz_dq_req(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = DescribeQuorumRequest.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !kip_known_error(kind) } }
+    !bad
+}
+
+priv fn kip_fuzz_dq_resp(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = DescribeQuorumResponse.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !kip_known_error(kind) } }
+    !bad
+}
+
+priv fn kip_fuzz_cgd_req(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = ConsumerGroupDescribeRequest.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !kip_known_error(kind) } }
+    !bad
+}
+
+priv fn kip_fuzz_cgd_resp(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = ConsumerGroupDescribeResponse.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !kip_known_error(kind) } }
+    !bad
+}
+
+priv fn kip_fuzz_gt_req(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = GetTelemetrySubscriptionsRequest.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !kip_known_error(kind) } }
+    !bad
+}
+
+priv fn kip_fuzz_gt_resp(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = GetTelemetrySubscriptionsResponse.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !kip_known_error(kind) } }
+    !bad
+}
+
+priv fn kip_fuzz_pt_req(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = PushTelemetryRequest.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !kip_known_error(kind) } }
+    !bad
+}
+
+priv fn kip_fuzz_pt_resp(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = PushTelemetryResponse.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !kip_known_error(kind) } }
+    !bad
+}
+
+priv fn kip_fuzz_sgd_req(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = ShareGroupDescribeRequest.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !kip_known_error(kind) } }
+    !bad
+}
+
+priv fn kip_fuzz_sgd_resp(data: [u8], version: i16) -> bool {
+    let r = WireReader.new(data)
+    let bad: bool = false
+    try { let _ = ShareGroupDescribeResponse.decode(mut r, version)? } catch { ProtoError { kind, .. } => { bad = !kip_known_error(kind) } }
+    !bad
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kip_bomb_dq_req(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = DescribeQuorumRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kip_bomb_dq_resp(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = DescribeQuorumResponse.decode(mut r, 2)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kip_bomb_cgd_req(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = ConsumerGroupDescribeRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kip_bomb_cgd_resp(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = ConsumerGroupDescribeResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kip_bomb_gt_req(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = GetTelemetrySubscriptionsRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kip_bomb_gt_resp(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = GetTelemetrySubscriptionsResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kip_bomb_pt_req(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = PushTelemetryRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kip_bomb_pt_resp(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = PushTelemetryResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kip_bomb_sgd_req(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = ShareGroupDescribeRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kip_bomb_sgd_resp(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = ShareGroupDescribeResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+priv fn kip_prefix_zeros(n: u32, tail: [u8]) -> Vec<u8> {
+    let w = WireWriter.with_capacity(n.to_u64() + tail.len())
+    let i: u32 = 0
+    while i < n {
+        w.write_u8(0)
+        i += 1
+    }
+    w.write_raw(tail)
+    w.into_vec()
+}
+
+test "kraft kip api keys and flexible headers" {
+    assert API_DESCRIBE_QUORUM == 55
+    assert API_CONSUMER_GROUP_DESCRIBE == 69
+    assert API_GET_TELEMETRY_SUBSCRIPTIONS == 71
+    assert API_PUSH_TELEMETRY == 72
+    assert API_SHARE_GROUP_DESCRIBE == 77
+
+    let qv: Vec<i16> = []
+    qv.push(0)
+    qv.push(1)
+    qv.push(2)
+    for v in qv {
+        assert is_flexible_version(API_DESCRIBE_QUORUM, v)
+        assert request_header_version(API_DESCRIBE_QUORUM, v) == 2
+        assert response_header_version(API_DESCRIBE_QUORUM, v) == 1
+    }
+    let cv: Vec<i16> = []
+    cv.push(0)
+    cv.push(1)
+    for v in cv {
+        assert is_flexible_version(API_CONSUMER_GROUP_DESCRIBE, v)
+        assert request_header_version(API_CONSUMER_GROUP_DESCRIBE, v) == 2
+        assert response_header_version(API_CONSUMER_GROUP_DESCRIBE, v) == 1
+    }
+    assert is_flexible_version(API_GET_TELEMETRY_SUBSCRIPTIONS, 0)
+    assert request_header_version(API_GET_TELEMETRY_SUBSCRIPTIONS, 0) == 2
+    assert response_header_version(API_GET_TELEMETRY_SUBSCRIPTIONS, 0) == 1
+    assert is_flexible_version(API_PUSH_TELEMETRY, 0)
+    assert request_header_version(API_PUSH_TELEMETRY, 0) == 2
+    assert response_header_version(API_PUSH_TELEMETRY, 0) == 1
+    assert is_flexible_version(API_SHARE_GROUP_DESCRIBE, 0)
+    assert request_header_version(API_SHARE_GROUP_DESCRIBE, 0) == 2
+    assert response_header_version(API_SHARE_GROUP_DESCRIBE, 0) == 1
+    assert !is_flexible_version(99, 0)
+}
+
+test "describe quorum v0 v1 v2 roundtrip" {
+    let req = kip_dq_req_sample()
+    assert kip_dq_req_roundtrip(req, 0)?
+    assert kip_dq_req_roundtrip(req, 1)?
+    assert kip_dq_req_roundtrip(req, 2)?
+    let req_empty = DescribeQuorumRequest { topics: [] }
+    assert kip_dq_req_roundtrip(req_empty, 0)?
+    assert kip_dq_req_roundtrip(req_empty, 2)?
+
+    let cur0: Vec<ReplicaState> = []
+    cur0.push(ReplicaState {
+        replica_id: 1
+        replica_directory_id: Uuid.zero()
+        log_end_offset: 10
+    })
+    let p0: Vec<DescribeQuorumResponsePartition> = []
+    p0.push(DescribeQuorumResponsePartition { partition_index: 0, current_voters: cur0 })
+    let t0: Vec<DescribeQuorumResponseTopic> = []
+    t0.push(DescribeQuorumResponseTopic { topic_name: "orders", partitions: p0 })
+    let resp0 = DescribeQuorumResponse { error_code: 0, topics: t0 }
+    assert kip_dq_resp_roundtrip(resp0, 0)?
+
+    let v1_voter = ReplicaState {
+        replica_id: 2
+        replica_directory_id: Uuid.zero()
+        log_end_offset: 77
+        last_fetch_timestamp: 111
+        last_caught_up_timestamp: 99
+    }
+    let cur1: Vec<ReplicaState> = []
+    cur1.push(v1_voter)
+    let obs1: Vec<ReplicaState> = []
+    obs1.push(ReplicaState {
+        replica_id: 3
+        replica_directory_id: Uuid.zero()
+        log_end_offset: 44
+        last_fetch_timestamp: 222
+        last_caught_up_timestamp: 200
+    })
+    let p1: Vec<DescribeQuorumResponsePartition> = []
+    p1.push(DescribeQuorumResponsePartition {
+        partition_index: 1
+        error_code: 0
+        leader_id: 2
+        leader_epoch: 5
+        high_watermark: 88
+        current_voters: cur1
+        observers: obs1
+    })
+    let t1: Vec<DescribeQuorumResponseTopic> = []
+    t1.push(DescribeQuorumResponseTopic { topic_name: "orders", partitions: p1 })
+    let resp1 = DescribeQuorumResponse { error_code: 7, topics: t1 }
+    assert kip_dq_resp_roundtrip(resp1, 1)?
+
+    let resp2 = kip_dq_resp_sample()
+    assert kip_dq_resp_roundtrip(resp2, 2)?
+    let resp2_empty = DescribeQuorumResponse { error_code: 42, error_message: .Some("fenced"), topics: [], nodes: [] }
+    assert kip_dq_resp_roundtrip(resp2_empty, 2)?
+}
+
+test "consumer group describe v0 v1 roundtrip" {
+    let req = kip_cgd_req_sample()
+    assert kip_cgd_req_roundtrip(req, 0)?
+    assert kip_cgd_req_roundtrip(req, 1)?
+    let req_empty = ConsumerGroupDescribeRequest { group_ids: [], include_authorized_operations: false }
+    assert kip_cgd_req_roundtrip(req_empty, 0)?
+    assert kip_cgd_req_roundtrip(req_empty, 1)?
+
+    let resp1 = kip_cgd_resp_sample(1)
+    assert kip_cgd_resp_roundtrip(resp1, 1)?
+    let resp0 = kip_cgd_resp_sample(-1)
+    assert kip_cgd_resp_roundtrip(resp0, 0)?
+    assert kip_cgd_resp_roundtrip(resp0, 1)?
+
+    let tps: Vec<ConsumerGroupDescribeTopicPartitions> = []
+    tps.push(ConsumerGroupDescribeTopicPartitions {
+        topic_id: sample_uuid()
+        topic_name: "orders"
+        partitions: i32s2(0, 1)
+    })
+    tps.push(ConsumerGroupDescribeTopicPartitions {
+        topic_id: uuid2()
+        topic_name: "events"
+        partitions: i32s3(2, 3, 4)
+    })
+    let assignment = ConsumerGroupDescribeAssignment { topic_partitions: tps }
+    let target_tps: Vec<ConsumerGroupDescribeTopicPartitions> = []
+    target_tps.push(ConsumerGroupDescribeTopicPartitions {
+        topic_id: sample_uuid()
+        topic_name: "orders"
+        partitions: [0]
+    })
+    let target = ConsumerGroupDescribeAssignment { topic_partitions: target_tps }
+    let names: Vec<str> = []
+    names.push("orders")
+    names.push("events")
+    let members: Vec<ConsumerGroupDescribeMember> = []
+    members.push(ConsumerGroupDescribeMember {
+        member_id: "m1"
+        instance_id: .Some("inst-1")
+        rack_id: .Some("rack-a")
+        member_epoch: 9
+        client_id: "client-1"
+        client_host: "10.0.0.5"
+        subscribed_topic_names: names
+        subscribed_topic_regex: .Some("orders.*")
+        assignment
+        target_assignment: target
+        member_type: 0
+    })
+    let groups: Vec<ConsumerGroupDescribeGroup> = []
+    groups.push(ConsumerGroupDescribeGroup {
+        error_code: 0
+        error_message: .Some("ok")
+        group_id: "g-rich"
+        group_state: "Stable"
+        group_epoch: 12
+        assignment_epoch: 11
+        assignor_name: "range"
+        members
+        authorized_operations: -2147483648
+    })
+    groups.push(ConsumerGroupDescribeGroup {
+        error_code: 42
+        error_message: .None
+        group_id: "g-missing"
+        group_state: ""
+        group_epoch: -1
+        assignment_epoch: -1
+        assignor_name: ""
+        members: []
+        authorized_operations: 0
+    })
+    let rich = ConsumerGroupDescribeResponse { throttle_time_ms: 25, groups }
+    assert kip_cgd_resp_roundtrip(rich, 1)?
+
+    let empty_assign = ConsumerGroupDescribeAssignment { topic_partitions: [] }
+    let null_members: Vec<ConsumerGroupDescribeMember> = []
+    null_members.push(ConsumerGroupDescribeMember {
+        member_id: ""
+        instance_id: .None
+        rack_id: .None
+        member_epoch: -1
+        client_id: ""
+        client_host: ""
+        subscribed_topic_names: []
+        subscribed_topic_regex: .None
+        assignment: empty_assign
+        target_assignment: ConsumerGroupDescribeAssignment { topic_partitions: [] }
+        member_type: -1
+    })
+    null_members.push(ConsumerGroupDescribeMember {
+        member_id: "m-empty"
+        instance_id: .Some("")
+        rack_id: .Some("")
+        member_epoch: 0
+        client_id: ""
+        client_host: ""
+        subscribed_topic_names: [""]
+        subscribed_topic_regex: .Some("")
+        assignment: ConsumerGroupDescribeAssignment { topic_partitions: [] }
+        target_assignment: ConsumerGroupDescribeAssignment { topic_partitions: [] }
+        member_type: 1
+    })
+    let null_groups: Vec<ConsumerGroupDescribeGroup> = []
+    null_groups.push(ConsumerGroupDescribeGroup {
+        error_code: 0
+        error_message: .Some("")
+        group_id: ""
+        group_state: ""
+        group_epoch: 0
+        assignment_epoch: 0
+        assignor_name: ""
+        members: null_members
+        authorized_operations: 2147483647
+    })
+    let nulls_resp = ConsumerGroupDescribeResponse { throttle_time_ms: 0, groups: null_groups }
+    assert kip_cgd_resp_roundtrip(nulls_resp, 1)?
+}
+
+test "get telemetry subscriptions v0 roundtrip" {
+    let req = kip_gt_req_sample()
+    assert kip_gt_req_roundtrip(req, 0)?
+    let req_zero = GetTelemetrySubscriptionsRequest { client_instance_id: Uuid.zero() }
+    assert kip_gt_req_roundtrip(req_zero, 0)?
+
+    let resp = kip_gt_resp_sample()
+    assert kip_gt_resp_roundtrip(resp, 0)?
+    let empty_comp: Vec<i8> = []
+    let resp_empty = GetTelemetrySubscriptionsResponse {
+        throttle_time_ms: 0
+        error_code: 42
+        client_instance_id: Uuid.zero()
+        subscription_id: -1
+        accepted_compression_types: empty_comp
+        push_interval_ms: -1
+        telemetry_max_bytes: -1
+        delta_temporality: false
+        requested_metrics: []
+    }
+    assert kip_gt_resp_roundtrip(resp_empty, 0)?
+    let all_metrics: Vec<str> = []
+    all_metrics.push("")
+    let resp_all = GetTelemetrySubscriptionsResponse {
+        throttle_time_ms: 1
+        error_code: 0
+        client_instance_id: uuid2()
+        subscription_id: 2147483647
+        accepted_compression_types: [-1, 0, 127]
+        push_interval_ms: 0
+        telemetry_max_bytes: 0
+        delta_temporality: true
+        requested_metrics: all_metrics
+    }
+    assert kip_gt_resp_roundtrip(resp_all, 0)?
+}
+
+test "push telemetry v0 roundtrip" {
+    let req = kip_pt_req_sample()
+    assert kip_pt_req_roundtrip(req, 0)?
+    let req_empty_metrics = PushTelemetryRequest {
+        client_instance_id: Uuid.zero()
+        subscription_id: -1
+        terminating: false
+        compression_type: -1
+        metrics: []
+    }
+    assert kip_pt_req_roundtrip(req_empty_metrics, 0)?
+    let req_large = PushTelemetryRequest {
+        client_instance_id: uuid2()
+        subscription_id: 2147483647
+        terminating: false
+        compression_type: 4
+        metrics: b"\x00\x01\x02\x03\x04\x05"
+    }
+    assert kip_pt_req_roundtrip(req_large, 0)?
+
+    let resp = kip_pt_resp_sample()
+    assert kip_pt_resp_roundtrip(resp, 0)?
+    let resp_err = PushTelemetryResponse { throttle_time_ms: 100, error_code: 68 }
+    assert kip_pt_resp_roundtrip(resp_err, 0)?
+    let resp_zero = PushTelemetryResponse { throttle_time_ms: 0, error_code: 0 }
+    assert kip_pt_resp_roundtrip(resp_zero, 0)?
+}
+
+test "share group describe v0 roundtrip" {
+    let req = kip_sgd_req_sample()
+    assert kip_sgd_req_roundtrip(req, 0)?
+    let req_true = ShareGroupDescribeRequest { group_ids: ["g1", "g2"], include_authorized_operations: true }
+    assert kip_sgd_req_roundtrip(req_true, 0)?
+    let req_empty = ShareGroupDescribeRequest { group_ids: [], include_authorized_operations: false }
+    assert kip_sgd_req_roundtrip(req_empty, 0)?
+
+    let resp = kip_sgd_resp_sample()
+    assert kip_sgd_resp_roundtrip(resp, 0)?
+    let tps: Vec<ShareGroupTopicPartitions> = []
+    tps.push(ShareGroupTopicPartitions {
+        topic_id: sample_uuid()
+        topic_name: "orders"
+        partitions: i32s2(0, 1)
+    })
+    tps.push(ShareGroupTopicPartitions {
+        topic_id: uuid2()
+        topic_name: "events"
+        partitions: i32s3(2, 3, 4)
+    })
+    let assignment = ShareGroupAssignment { topic_partitions: tps }
+    let names: Vec<str> = []
+    names.push("orders")
+    names.push("events")
+    let members: Vec<ShareGroupDescribeMember> = []
+    members.push(ShareGroupDescribeMember {
+        member_id: "m1"
+        rack_id: .Some("rack-a")
+        member_epoch: 9
+        client_id: "client-1"
+        client_host: "10.0.0.5"
+        subscribed_topic_names: names
+        assignment
+    })
+    members.push(ShareGroupDescribeMember {
+        member_id: ""
+        rack_id: .Some("")
+        member_epoch: -1
+        client_id: ""
+        client_host: ""
+        subscribed_topic_names: [""]
+        assignment: ShareGroupAssignment { topic_partitions: [] }
+    })
+    let groups: Vec<ShareGroupDescribeGroup> = []
+    groups.push(ShareGroupDescribeGroup {
+        error_code: 0
+        error_message: .Some("ok")
+        group_id: "g-rich"
+        group_state: "Stable"
+        group_epoch: 12
+        assignment_epoch: 11
+        assignor_name: "range"
+        members
+        authorized_operations: -2147483648
+    })
+    groups.push(ShareGroupDescribeGroup {
+        error_code: 42
+        error_message: .None
+        group_id: "g-missing"
+        group_state: ""
+        group_epoch: -1
+        assignment_epoch: -1
+        assignor_name: ""
+        members: []
+        authorized_operations: 0
+    })
+    let rich = ShareGroupDescribeResponse { throttle_time_ms: 25, groups }
+    assert kip_sgd_resp_roundtrip(rich, 0)?
+
+    let null_members: Vec<ShareGroupDescribeMember> = []
+    null_members.push(ShareGroupDescribeMember {
+        member_id: "m-none"
+        rack_id: .None
+        member_epoch: 0
+        client_id: ""
+        client_host: ""
+        subscribed_topic_names: []
+        assignment: ShareGroupAssignment { topic_partitions: [] }
+    })
+    let null_groups: Vec<ShareGroupDescribeGroup> = []
+    null_groups.push(ShareGroupDescribeGroup {
+        error_code: 0
+        error_message: .Some("")
+        group_id: ""
+        group_state: ""
+        group_epoch: 0
+        assignment_epoch: 0
+        assignor_name: ""
+        members: null_members
+        authorized_operations: 2147483647
+    })
+    let nulls_resp = ShareGroupDescribeResponse { throttle_time_ms: 1, groups: null_groups }
+    assert kip_sgd_resp_roundtrip(nulls_resp, 0)?
+}
+
+test "kraft kip exact wire bytes" {
+    let dq_req_topics: Vec<DescribeQuorumRequestTopic> = []
+    let dq_req_parts: Vec<DescribeQuorumRequestPartition> = []
+    dq_req_parts.push(DescribeQuorumRequestPartition { partition_index: 0 })
+    dq_req_topics.push(DescribeQuorumRequestTopic { topic_name: "t", partitions: dq_req_parts })
+    let req = DescribeQuorumRequest { topics: dq_req_topics }
+    let w0 = WireWriter.new()
+    req.encode(mut w0, 0)
+    assert w0.into_vec() == b"\x02\x02t\x02\x00\x00\x00\x00\x00\x00\x00"
+
+    let resp = kip_dq_resp_sample()
+    let w1 = WireWriter.new()
+    resp.encode(mut w1, 2)
+    assert w1.into_vec() == b"\x00\x00\x00\x02\x02t\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00d\x02\x00\x00\x00\x01\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x00\x00\x00\x00\x00\x00\x002\x00\x00\x00\x00\x00\x00\x03\xe8\x00\x00\x00\x00\x00\x00\x03\x84\x00\x01\x00\x00\x02\x00\x00\x00\x01\x02\x0bCONTROLLER\x0alocalhost#\x84\x00\x00\x00"
+
+    let cgd_req = kip_cgd_req_sample()
+    let cw0 = WireWriter.new()
+    cgd_req.encode(mut cw0, 0)
+    assert cw0.into_vec() == b"\x02\x03g1\x01\x00"
+
+    let cgd_resp = kip_cgd_resp_sample(1)
+    let cw1 = WireWriter.new()
+    cgd_resp.encode(mut cw1, 1)
+    assert cw1.into_vec() == b"\x00\x00\x00\x0b\x02\x00\x00\x00\x03g1\x07Stable\x00\x00\x00\x05\x00\x00\x00\x04\x06range\x02\x03m1\x00\x00\x00\x00\x00\x07\x03c1\x03h1\x02\x02t\x00\x02\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x02t\x02\x00\x00\x00\x00\x00\x00\x01\x00\x01\x00\x00\x00\x10\x00\x00\x00"
+
+    let sgd_req = kip_sgd_req_sample()
+    let sw0 = WireWriter.new()
+    sgd_req.encode(mut sw0, 0)
+    assert sw0.into_vec() == b"\x02\x03g1\x00\x00"
+
+    let sgd_resp = kip_sgd_resp_sample()
+    let sw1 = WireWriter.new()
+    sgd_resp.encode(mut sw1, 0)
+    assert sw1.into_vec() == b"\x00\x00\x00\x0c\x02\x00\x00\x00\x03g1\x07Stable\x00\x00\x00\x05\x00\x00\x00\x04\x06range\x02\x03m1\x00\x00\x00\x00\x07\x03c1\x03h1\x02\x02t\x02\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x02t\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x10\x00\x00\x00"
+
+    let gt_req = kip_gt_req_sample()
+    let gw0 = WireWriter.new()
+    gt_req.encode(mut gw0, 0)
+    assert gw0.into_vec() == b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x00"
+
+    let gt_resp = kip_gt_resp_sample()
+    let gw1 = WireWriter.new()
+    gt_resp.encode(mut gw1, 0)
+    assert gw1.into_vec() == b"\x00\x00\x00\x07\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x00\x00\x00\x03\x03\x00\x02\x00\x00\x03\xe8\x00\x00\x10\x00\x01\x02\x02m\x00"
+
+    let pt_req = kip_pt_req_sample()
+    let pw0 = WireWriter.new()
+    pt_req.encode(mut pw0, 0)
+    assert pw0.into_vec() == b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x00\x00\x00\x05\x01\x01\x03\xaa\xbb\x00"
+
+    let pt_resp = kip_pt_resp_sample()
+    let pw1 = WireWriter.new()
+    pt_resp.encode(mut pw1, 0)
+    assert pw1.into_vec() == b"\x00\x00\x00\x08\x00\x00\x00"
+}
+
+test "kraft kip malformed wire errors" {
+    let r0 = WireReader.new(b"\x00")
+    let tailbird: ProtoErrorKind = .Truncated
+    try { let _ = DescribeQuorumRequest.decode(mut r0, 0)? } catch { ProtoError { kind, .. } => { tailbird = kind } }
+    assert tailbird == .InvalidLength
+
+    let r1 = WireReader.new(b"\x00\x00\x00")
+    let k1: ProtoErrorKind = .Truncated
+    try { let _ = DescribeQuorumResponse.decode(mut r1, 0)? } catch { ProtoError { kind, .. } => { k1 = kind } }
+    assert k1 == .InvalidLength
+
+    let r2 = WireReader.new(b"\x00")
+    let k2: ProtoErrorKind = .Truncated
+    try { let _ = ConsumerGroupDescribeRequest.decode(mut r2, 0)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .InvalidLength
+
+    let r3 = WireReader.new(b"\x00\x00\x00\x00\x00")
+    let k3: ProtoErrorKind = .Truncated
+    try { let _ = ConsumerGroupDescribeResponse.decode(mut r3, 0)? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .InvalidLength
+
+    let r4 = WireReader.new(b"\x00\x00")
+    let k4: ProtoErrorKind = .Truncated
+    try { let _ = GetTelemetrySubscriptionsRequest.decode(mut r4, 0)? } catch { ProtoError { kind, .. } => { k4 = kind } }
+    assert k4 == .Truncated
+
+    let gt_bad = kip_prefix_zeros(26, b"\x00")
+    let r5 = WireReader.new(gt_bad)
+    let k5: ProtoErrorKind = .Truncated
+    try { let _ = GetTelemetrySubscriptionsResponse.decode(mut r5, 0)? } catch { ProtoError { kind, .. } => { k5 = kind } }
+    assert k5 == .InvalidLength
+
+    let pw_bad = WireWriter.new()
+    pw_bad.write_uuid(Uuid.zero())
+    pw_bad.write_i32(1)
+    pw_bad.write_u8(2)
+    let pt_bad_bool: Vec<u8> = pw_bad.into_vec()
+    let r6 = WireReader.new(pt_bad_bool)
+    let k6: ProtoErrorKind = .Truncated
+    try { let _ = PushTelemetryRequest.decode(mut r6, 0)? } catch { ProtoError { kind, .. } => { k6 = kind } }
+    assert k6 == .InvalidBool
+
+    let r7 = WireReader.new(b"\x00\x00\x00\x00\x00\x00\x02\x01\x00\x01\x00")
+    let k7: ProtoErrorKind = .Truncated
+    try { let _ = PushTelemetryResponse.decode(mut r7, 0)? } catch { ProtoError { kind, .. } => { k7 = kind } }
+    assert k7 == .InvalidTaggedFields
+
+    let r8 = WireReader.new(b"\x00")
+    let k8: ProtoErrorKind = .Truncated
+    try { let _ = ShareGroupDescribeRequest.decode(mut r8, 0)? } catch { ProtoError { kind, .. } => { k8 = kind } }
+    assert k8 == .InvalidLength
+
+    let r9 = WireReader.new(b"\x00\x00\x00\x00\x00")
+    let k9: ProtoErrorKind = .Truncated
+    try { let _ = ShareGroupDescribeResponse.decode(mut r9, 0)? } catch { ProtoError { kind, .. } => { k9 = kind } }
+    assert k9 == .InvalidLength
+
+    let r10 = WireReader.new(b"\x01\x02")
+    let k10: ProtoErrorKind = .Truncated
+    try { let _ = ConsumerGroupDescribeRequest.decode(mut r10, 0)? } catch { ProtoError { kind, .. } => { k10 = kind } }
+    assert k10 == .InvalidBool
+
+    let r11 = WireReader.new(b"\x01\x02")
+    let k11: ProtoErrorKind = .Truncated
+    try { let _ = ShareGroupDescribeRequest.decode(mut r11, 0)? } catch { ProtoError { kind, .. } => { k11 = kind } }
+    assert k11 == .InvalidBool
+
+    let r12 = WireReader.new(b"\x00\x00\x02\x02\xff")
+    let k12: ProtoErrorKind = .Truncated
+    try { let _ = DescribeQuorumResponse.decode(mut r12, 0)? } catch { ProtoError { kind, .. } => { k12 = kind } }
+    assert k12 == .InvalidUtf8
+
+    let r13 = WireReader.new(b"\xff\xff\xff\xff\xff")
+    let k13: ProtoErrorKind = .Truncated
+    try { let _ = DescribeQuorumRequest.decode(mut r13, 0)? } catch { ProtoError { kind, .. } => { k13 = kind } }
+    assert k13 == .InvalidVarint
+
+    let w14 = WireWriter.new()
+    w14.write_i16(0)
+    w14.write_u8(0)
+    w14.write_uvarint32(2)
+    w14.write_compact_string("t")
+    w14.write_uvarint32(4294967295)
+    let p14: u32 = 0
+    while p14 < 15 {
+        w14.write_u8(0)
+        p14 += 1
+    }
+    let dq_nested: Vec<u8> = w14.into_vec()
+    let r14 = WireReader.new(dq_nested)
+    let k14: ProtoErrorKind = .Truncated
+    try { let _ = DescribeQuorumResponse.decode(mut r14, 2)? } catch { ProtoError { kind, .. } => { k14 = kind } }
+    assert k14 == .InvalidLength
+
+    let w15 = WireWriter.new()
+    w15.write_i32(0)
+    w15.write_uvarint32(2)
+    w15.write_i16(0)
+    w15.write_u8(0)
+    w15.write_compact_string("g")
+    w15.write_compact_string("S")
+    w15.write_i32(0)
+    w15.write_i32(0)
+    w15.write_compact_string("r")
+    w15.write_uvarint32(4294967295)
+    let p15: u32 = 0
+    while p15 < 15 {
+        w15.write_u8(0)
+        p15 += 1
+    }
+    let cgd_nested: Vec<u8> = w15.into_vec()
+    let r15 = WireReader.new(cgd_nested)
+    let k15: ProtoErrorKind = .Truncated
+    try { let _ = ConsumerGroupDescribeResponse.decode(mut r15, 0)? } catch { ProtoError { kind, .. } => { k15 = kind } }
+    assert k15 == .InvalidLength
+}
+
+test "kraft kip truncated prefixes for all decoders" {
+    let dq_req = kip_dq_req_sample()
+    assert dq_req.topics.len() == 2
+    let dq_req_versions: Vec<i16> = []
+    dq_req_versions.push(0)
+    dq_req_versions.push(1)
+    dq_req_versions.push(2)
+    for v in dq_req_versions {
+        let w = WireWriter.with_capacity(128)
+        dq_req.encode(mut w, v)
+        let data: Vec<u8> = w.into_vec()
+        let cut: u64 = 0
+        while cut < data.len() {
+            let prefix: Vec<u8> = std.slice.to_vec(data[0..cut])
+            let r = WireReader.new(prefix)
+            let k: ProtoErrorKind = .UnsupportedApi
+            try { let _ = DescribeQuorumRequest.decode(mut r, v)? } catch { ProtoError { kind, .. } => { k = kind } }
+            assert k != .UnsupportedApi && k != .TrailingBytes
+            cut += 1
+        }
+    }
+
+    let dq_resp = kip_dq_resp_sample()
+    let dq_resp_versions: Vec<i16> = []
+    dq_resp_versions.push(0)
+    dq_resp_versions.push(1)
+    dq_resp_versions.push(2)
+    for v in dq_resp_versions {
+        let w = WireWriter.with_capacity(256)
+        dq_resp.encode(mut w, v)
+        let data: Vec<u8> = w.into_vec()
+        let cut: u64 = 0
+        while cut < data.len() {
+            let prefix: Vec<u8> = std.slice.to_vec(data[0..cut])
+            let r = WireReader.new(prefix)
+            let k: ProtoErrorKind = .UnsupportedApi
+            try { let _ = DescribeQuorumResponse.decode(mut r, v)? } catch { ProtoError { kind, .. } => { k = kind } }
+            assert k != .UnsupportedApi && k != .TrailingBytes
+            cut += 1
+        }
+    }
+
+    let cgd_req = kip_cgd_req_sample()
+    let cgd_req_versions: Vec<i16> = []
+    cgd_req_versions.push(0)
+    cgd_req_versions.push(1)
+    for v in cgd_req_versions {
+        let w = WireWriter.with_capacity(64)
+        cgd_req.encode(mut w, v)
+        let data: Vec<u8> = w.into_vec()
+        let cut: u64 = 0
+        while cut < data.len() {
+            let prefix: Vec<u8> = std.slice.to_vec(data[0..cut])
+            let r = WireReader.new(prefix)
+            let k: ProtoErrorKind = .UnsupportedApi
+            try { let _ = ConsumerGroupDescribeRequest.decode(mut r, v)? } catch { ProtoError { kind, .. } => { k = kind } }
+            assert k != .UnsupportedApi && k != .TrailingBytes
+            cut += 1
+        }
+    }
+
+    let cgd_resp = kip_cgd_resp_sample(1)
+    let cgd_resp_versions: Vec<i16> = []
+    cgd_resp_versions.push(0)
+    cgd_resp_versions.push(1)
+    for v in cgd_resp_versions {
+        let w = WireWriter.with_capacity(256)
+        cgd_resp.encode(mut w, v)
+        let data: Vec<u8> = w.into_vec()
+        let cut: u64 = 0
+        while cut < data.len() {
+            let prefix: Vec<u8> = std.slice.to_vec(data[0..cut])
+            let r = WireReader.new(prefix)
+            let k: ProtoErrorKind = .UnsupportedApi
+            try { let _ = ConsumerGroupDescribeResponse.decode(mut r, v)? } catch { ProtoError { kind, .. } => { k = kind } }
+            assert k != .UnsupportedApi && k != .TrailingBytes
+            cut += 1
+        }
+    }
+
+    let gt_req = kip_gt_req_sample()
+    let gw0 = WireWriter.with_capacity(32)
+    gt_req.encode(mut gw0, 0)
+    let gt_req_data: Vec<u8> = gw0.into_vec()
+    let gt_cut0: u64 = 0
+    while gt_cut0 < gt_req_data.len() {
+        let prefix: Vec<u8> = std.slice.to_vec(gt_req_data[0..gt_cut0])
+        let r = WireReader.new(prefix)
+        let k: ProtoErrorKind = .UnsupportedApi
+        try { let _ = GetTelemetrySubscriptionsRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+        assert k != .UnsupportedApi && k != .TrailingBytes
+        gt_cut0 += 1
+    }
+
+    let gt_resp = kip_gt_resp_sample()
+    let gw1 = WireWriter.with_capacity(128)
+    gt_resp.encode(mut gw1, 0)
+    let gt_resp_data: Vec<u8> = gw1.into_vec()
+    let gt_cut1: u64 = 0
+    while gt_cut1 < gt_resp_data.len() {
+        let prefix: Vec<u8> = std.slice.to_vec(gt_resp_data[0..gt_cut1])
+        let r = WireReader.new(prefix)
+        let k: ProtoErrorKind = .UnsupportedApi
+        try { let _ = GetTelemetrySubscriptionsResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+        assert k != .UnsupportedApi && k != .TrailingBytes
+        gt_cut1 += 1
+    }
+
+    let pt_req = kip_pt_req_sample()
+    let pw0 = WireWriter.with_capacity(64)
+    pt_req.encode(mut pw0, 0)
+    let pt_req_data: Vec<u8> = pw0.into_vec()
+    let pt_cut0: u64 = 0
+    while pt_cut0 < pt_req_data.len() {
+        let prefix: Vec<u8> = std.slice.to_vec(pt_req_data[0..pt_cut0])
+        let r = WireReader.new(prefix)
+        let k: ProtoErrorKind = .UnsupportedApi
+        try { let _ = PushTelemetryRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+        assert k != .UnsupportedApi && k != .TrailingBytes
+        pt_cut0 += 1
+    }
+
+    let pt_resp = kip_pt_resp_sample()
+    let pw1 = WireWriter.with_capacity(16)
+    pt_resp.encode(mut pw1, 0)
+    let pt_resp_data: Vec<u8> = pw1.into_vec()
+    let pt_cut1: u64 = 0
+    while pt_cut1 < pt_resp_data.len() {
+        let prefix: Vec<u8> = std.slice.to_vec(pt_resp_data[0..pt_cut1])
+        let r = WireReader.new(prefix)
+        let k: ProtoErrorKind = .UnsupportedApi
+        try { let _ = PushTelemetryResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+        assert k != .UnsupportedApi && k != .TrailingBytes
+        pt_cut1 += 1
+    }
+
+    let sgd_req = kip_sgd_req_sample()
+    let sw0 = WireWriter.with_capacity(64)
+    sgd_req.encode(mut sw0, 0)
+    let sgd_req_data: Vec<u8> = sw0.into_vec()
+    let sgd_cut0: u64 = 0
+    while sgd_cut0 < sgd_req_data.len() {
+        let prefix: Vec<u8> = std.slice.to_vec(sgd_req_data[0..sgd_cut0])
+        let r = WireReader.new(prefix)
+        let k: ProtoErrorKind = .UnsupportedApi
+        try { let _ = ShareGroupDescribeRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+        assert k != .UnsupportedApi && k != .TrailingBytes
+        sgd_cut0 += 1
+    }
+
+    let sgd_resp = kip_sgd_resp_sample()
+    let sw1 = WireWriter.with_capacity(256)
+    sgd_resp.encode(mut sw1, 0)
+    let sgd_resp_data: Vec<u8> = sw1.into_vec()
+    let sgd_cut1: u64 = 0
+    while sgd_cut1 < sgd_resp_data.len() {
+        let prefix: Vec<u8> = std.slice.to_vec(sgd_resp_data[0..sgd_cut1])
+        let r = WireReader.new(prefix)
+        let k: ProtoErrorKind = .UnsupportedApi
+        try { let _ = ShareGroupDescribeResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+        assert k != .UnsupportedApi && k != .TrailingBytes
+        sgd_cut1 += 1
+    }
+}
+
+test "kraft kip byte mutation fuzz" {
+    let dq_resp = kip_dq_resp_sample()
+    assert dq_resp.topics.len() == 1
+    let dw = WireWriter.with_capacity(256)
+    dq_resp.encode(mut dw, 2)
+    let dq_data: Vec<u8> = dw.into_vec()
+    let di: u64 = 0
+    while di < dq_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(dq_data)
+        m0[di] = 0x00
+        assert kip_fuzz_dq_resp(m0, 2)
+        let m1: Vec<u8> = std.slice.to_vec(dq_data)
+        m1[di] = 0xff
+        assert kip_fuzz_dq_resp(m1, 2)
+        di += 1
+    }
+
+    let cgd_resp = kip_cgd_resp_sample(1)
+    let cw = WireWriter.with_capacity(256)
+    cgd_resp.encode(mut cw, 1)
+    let cgd_data: Vec<u8> = cw.into_vec()
+    let ci: u64 = 0
+    while ci < cgd_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(cgd_data)
+        m0[ci] = 0x00
+        assert kip_fuzz_cgd_resp(m0, 1)
+        let m1: Vec<u8> = std.slice.to_vec(cgd_data)
+        m1[ci] = 0xff
+        assert kip_fuzz_cgd_resp(m1, 1)
+        ci += 1
+    }
+
+    let sgd_resp = kip_sgd_resp_sample()
+    let sw = WireWriter.with_capacity(256)
+    sgd_resp.encode(mut sw, 0)
+    let sgd_data: Vec<u8> = sw.into_vec()
+    let si: u64 = 0
+    while si < sgd_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(sgd_data)
+        m0[si] = 0x00
+        assert kip_fuzz_sgd_resp(m0, 0)
+        let m1: Vec<u8> = std.slice.to_vec(sgd_data)
+        m1[si] = 0xff
+        assert kip_fuzz_sgd_resp(m1, 0)
+        si += 1
+    }
+
+    let gt_resp = kip_gt_resp_sample()
+    let gw = WireWriter.with_capacity(128)
+    gt_resp.encode(mut gw, 0)
+    let gt_data: Vec<u8> = gw.into_vec()
+    let gi: u64 = 0
+    while gi < gt_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(gt_data)
+        m0[gi] = 0x00
+        assert kip_fuzz_gt_resp(m0, 0)
+        let m1: Vec<u8> = std.slice.to_vec(gt_data)
+        m1[gi] = 0xff
+        assert kip_fuzz_gt_resp(m1, 0)
+        gi += 1
+    }
+
+    let pt_req = kip_pt_req_sample()
+    let pw = WireWriter.with_capacity(64)
+    pt_req.encode(mut pw, 0)
+    let pt_data: Vec<u8> = pw.into_vec()
+    let pi: u64 = 0
+    while pi < pt_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(pt_data)
+        m0[pi] = 0x00
+        assert kip_fuzz_pt_req(m0, 0)
+        let m1: Vec<u8> = std.slice.to_vec(pt_data)
+        m1[pi] = 0xff
+        assert kip_fuzz_pt_req(m1, 0)
+        pi += 1
+    }
+
+    let dq_req = kip_dq_req_sample()
+    let drw = WireWriter.with_capacity(128)
+    dq_req.encode(mut drw, 0)
+    let dq_req_data: Vec<u8> = drw.into_vec()
+    let dri: u64 = 0
+    while dri < dq_req_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(dq_req_data)
+        m0[dri] = 0x00
+        assert kip_fuzz_dq_req(m0, 0)
+        let m1: Vec<u8> = std.slice.to_vec(dq_req_data)
+        m1[dri] = 0xff
+        assert kip_fuzz_dq_req(m1, 0)
+        dri += 1
+    }
+
+    let cgd_req = kip_cgd_req_sample()
+    let crw = WireWriter.with_capacity(64)
+    cgd_req.encode(mut crw, 0)
+    let cgd_req_data: Vec<u8> = crw.into_vec()
+    let cri: u64 = 0
+    while cri < cgd_req_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(cgd_req_data)
+        m0[cri] = 0x00
+        assert kip_fuzz_cgd_req(m0, 0)
+        let m1: Vec<u8> = std.slice.to_vec(cgd_req_data)
+        m1[cri] = 0xff
+        assert kip_fuzz_cgd_req(m1, 0)
+        cri += 1
+    }
+
+    let sgd_req = kip_sgd_req_sample()
+    let srw = WireWriter.with_capacity(64)
+    sgd_req.encode(mut srw, 0)
+    let sgd_req_data: Vec<u8> = srw.into_vec()
+    let sri: u64 = 0
+    while sri < sgd_req_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(sgd_req_data)
+        m0[sri] = 0x00
+        assert kip_fuzz_sgd_req(m0, 0)
+        let m1: Vec<u8> = std.slice.to_vec(sgd_req_data)
+        m1[sri] = 0xff
+        assert kip_fuzz_sgd_req(m1, 0)
+        sri += 1
+    }
+
+    let gt_req = kip_gt_req_sample()
+    let grw = WireWriter.with_capacity(32)
+    gt_req.encode(mut grw, 0)
+    let gt_req_data: Vec<u8> = grw.into_vec()
+    let gri: u64 = 0
+    while gri < gt_req_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(gt_req_data)
+        m0[gri] = 0x00
+        assert kip_fuzz_gt_req(m0, 0)
+        let m1: Vec<u8> = std.slice.to_vec(gt_req_data)
+        m1[gri] = 0xff
+        assert kip_fuzz_gt_req(m1, 0)
+        gri += 1
+    }
+
+    let pt_resp = kip_pt_resp_sample()
+    let prw = WireWriter.with_capacity(16)
+    pt_resp.encode(mut prw, 0)
+    let pt_resp_data: Vec<u8> = prw.into_vec()
+    let pri: u64 = 0
+    while pri < pt_resp_data.len() {
+        let m0: Vec<u8> = std.slice.to_vec(pt_resp_data)
+        m0[pri] = 0x00
+        assert kip_fuzz_pt_resp(m0, 0)
+        let m1: Vec<u8> = std.slice.to_vec(pt_resp_data)
+        m1[pri] = 0xff
+        assert kip_fuzz_pt_resp(m1, 0)
+        pri += 1
+    }
+}
+
+test "kraft kip absurd lengths fail without allocation" {
+    let w1 = WireWriter.new()
+    w1.write_uvarint32(4294967295)
+    let p1: u32 = 0
+    while p1 < 15 {
+        w1.write_u8(0)
+        p1 += 1
+    }
+    let compact_bomb: Vec<u8> = w1.into_vec()
+
+    assert kip_bomb_dq_req(compact_bomb.clone()) == .InvalidLength
+    assert kip_bomb_dq_resp(kip_prefix_zeros(3, compact_bomb.clone())) == .InvalidLength
+    assert kip_bomb_cgd_req(compact_bomb.clone()) == .InvalidLength
+    assert kip_bomb_cgd_resp(kip_prefix_zeros(4, compact_bomb.clone())) == .InvalidLength
+    assert kip_bomb_gt_req(kip_prefix_zeros(16, compact_bomb.clone())) == .InvalidTaggedFields
+    assert kip_bomb_gt_resp(kip_prefix_zeros(26, compact_bomb.clone())) == .InvalidLength
+    assert kip_bomb_pt_req(kip_prefix_zeros(22, compact_bomb.clone())) == .Truncated
+    assert kip_bomb_pt_resp(kip_prefix_zeros(6, compact_bomb.clone())) == .InvalidTaggedFields
+    assert kip_bomb_sgd_req(compact_bomb.clone()) == .InvalidLength
+    assert kip_bomb_sgd_resp(kip_prefix_zeros(4, compact_bomb)) == .InvalidLength
+}

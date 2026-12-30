@@ -1,0 +1,1216 @@
+namespace tailbird_proto
+
+priv fn describe_acls_req_roundtrip(req: DescribeAclsRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(64)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: DescribeAclsRequest = DescribeAclsRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn describe_acls_resp_roundtrip(resp: DescribeAclsResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(128)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: DescribeAclsResponse = DescribeAclsResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+priv fn create_acls_req_roundtrip(req: CreateAclsRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(64)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: CreateAclsRequest = CreateAclsRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn create_acls_resp_roundtrip(resp: CreateAclsResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(64)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: CreateAclsResponse = CreateAclsResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+priv fn delete_acls_req_roundtrip(req: DeleteAclsRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(64)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: DeleteAclsRequest = DeleteAclsRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn delete_acls_resp_roundtrip(resp: DeleteAclsResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(128)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: DeleteAclsResponse = DeleteAclsResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+priv fn describe_txn_req_roundtrip(req: DescribeTransactionsRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(32)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: DescribeTransactionsRequest = DescribeTransactionsRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn describe_txn_resp_roundtrip(resp: DescribeTransactionsResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(128)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: DescribeTransactionsResponse = DescribeTransactionsResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+priv fn list_txn_req_roundtrip(req: ListTransactionsRequest, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(64)
+    req.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: ListTransactionsRequest = ListTransactionsRequest.decode(mut r, version)?
+    dec == req && r.remaining() == 0
+}
+
+priv fn list_txn_resp_roundtrip(resp: ListTransactionsResponse, version: i16) -> bool fails { ProtoError } {
+    let w = WireWriter.with_capacity(128)
+    resp.encode(mut w, version)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec: ListTransactionsResponse = ListTransactionsResponse.decode(mut r, version)?
+    dec == resp && r.remaining() == 0
+}
+
+priv fn acl_i64s(a: i64, b: i64) -> Vec<i64> {
+    let v: Vec<i64> = []
+    v.push(a)
+    v.push(b)
+    v
+}
+
+priv fn acl_strs2(a: str, b: str) -> Vec<str> {
+    let v: Vec<str> = []
+    v.push(a.clone())
+    v.push(b.clone())
+    v
+}
+
+@budget(max_heap_allocs: 0)
+priv fn acl_bomb_describe_acls_resp_v0(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = DescribeAclsResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn acl_bomb_describe_acls_resp_v2(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = DescribeAclsResponse.decode(mut r, 2)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn acl_bomb_create_acls_req_v0(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = CreateAclsRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn acl_bomb_create_acls_req_v2(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = CreateAclsRequest.decode(mut r, 2)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn acl_bomb_create_acls_resp_v0(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = CreateAclsResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn acl_bomb_create_acls_resp_v2(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = CreateAclsResponse.decode(mut r, 2)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn acl_bomb_delete_acls_req_v0(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = DeleteAclsRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn acl_bomb_delete_acls_req_v2(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = DeleteAclsRequest.decode(mut r, 2)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn acl_bomb_delete_acls_resp_v0(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = DeleteAclsResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn acl_bomb_delete_acls_resp_v2(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = DeleteAclsResponse.decode(mut r, 2)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn acl_bomb_describe_txn_req(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = DescribeTransactionsRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn acl_bomb_describe_txn_resp(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = DescribeTransactionsResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn acl_bomb_list_txn_req_state(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = ListTransactionsRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn acl_bomb_list_txn_resp_unknown(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = ListTransactionsResponse.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+test "api acl txn keys and flexible thresholds" {
+    assert API_DESCRIBE_ACLS == 29
+    assert API_CREATE_ACLS == 30
+    assert API_DELETE_ACLS == 31
+    assert API_DESCRIBE_TRANSACTIONS == 65
+    assert API_LIST_TRANSACTIONS == 66
+
+    assert !is_flexible_version(API_DESCRIBE_ACLS, 0)
+    assert !is_flexible_version(API_DESCRIBE_ACLS, 1)
+    assert is_flexible_version(API_DESCRIBE_ACLS, 2)
+    assert is_flexible_version(API_DESCRIBE_ACLS, 3)
+    assert !is_flexible_version(API_CREATE_ACLS, 0)
+    assert !is_flexible_version(API_CREATE_ACLS, 1)
+    assert is_flexible_version(API_CREATE_ACLS, 2)
+    assert is_flexible_version(API_CREATE_ACLS, 3)
+    assert !is_flexible_version(API_DELETE_ACLS, 0)
+    assert !is_flexible_version(API_DELETE_ACLS, 1)
+    assert is_flexible_version(API_DELETE_ACLS, 2)
+    assert is_flexible_version(API_DELETE_ACLS, 3)
+    assert is_flexible_version(API_DESCRIBE_TRANSACTIONS, 0)
+    assert is_flexible_version(API_LIST_TRANSACTIONS, 0)
+
+    assert response_header_version(API_DESCRIBE_ACLS, 0) == 0
+    assert response_header_version(API_DESCRIBE_ACLS, 1) == 0
+    assert response_header_version(API_DESCRIBE_ACLS, 2) == 1
+    assert response_header_version(API_CREATE_ACLS, 1) == 0
+    assert response_header_version(API_CREATE_ACLS, 2) == 1
+    assert response_header_version(API_DELETE_ACLS, 1) == 0
+    assert response_header_version(API_DELETE_ACLS, 2) == 1
+    assert response_header_version(API_DESCRIBE_TRANSACTIONS, 0) == 1
+    assert response_header_version(API_LIST_TRANSACTIONS, 0) == 1
+}
+
+test "describe acls v0 v1 v2 v3 roundtrip" {
+    let req_default = DescribeAclsRequest {
+        resource_type_filter: 2
+        resource_name_filter: .Some("orders")
+        principal_filter: .None
+        host_filter: .Some("*")
+        operation: 3
+        permission_type: 2
+    }
+    assert req_default.pattern_type_filter == 3
+    let req_filtered = DescribeAclsRequest {
+        resource_type_filter: 4
+        resource_name_filter: .None
+        pattern_type_filter: 2
+        principal_filter: .Some("User:a")
+        host_filter: .None
+        operation: 4
+        permission_type: 3
+    }
+    let req_empty_strings = DescribeAclsRequest {
+        resource_type_filter: 3
+        resource_name_filter: .Some("")
+        pattern_type_filter: 3
+        principal_filter: .Some("")
+        host_filter: .Some("")
+        operation: 2
+        permission_type: 1
+    }
+    let versions: Vec<i16> = []
+    versions.push(0)
+    versions.push(1)
+    versions.push(2)
+    versions.push(3)
+    for v in versions {
+        assert describe_acls_req_roundtrip(req_default, v)?
+        assert describe_acls_req_roundtrip(req_empty_strings, v)?
+    }
+    assert describe_acls_req_roundtrip(req_filtered, 1)?
+    assert describe_acls_req_roundtrip(req_filtered, 2)?
+    assert describe_acls_req_roundtrip(req_filtered, 3)?
+
+    let acls: Vec<AclDescription> = []
+    acls.push(AclDescription { principal: "User:a", host: "*", operation: 3, permission_type: 2 })
+    acls.push(AclDescription { principal: "User:b", host: "10.0.0.1", operation: 4, permission_type: 3 })
+    let resources: Vec<DescribeAclsResource> = []
+    resources.push(DescribeAclsResource { resource_type: 2, resource_name: "orders", acls })
+    resources.push(DescribeAclsResource { resource_type: 4, resource_name: "broker-1", acls: [] })
+    let resp = DescribeAclsResponse {
+        throttle_time_ms: 5
+        error_code: 0
+        error_message: .None
+        resources: resources.clone()
+    }
+    let resp_err = DescribeAclsResponse {
+        throttle_time_ms: 6
+        error_code: 29
+        error_message: .Some("denied")
+        resources
+    }
+    for v in versions {
+        assert describe_acls_resp_roundtrip(resp, v)?
+        assert describe_acls_resp_roundtrip(resp_err, v)?
+    }
+
+    let patterned_acls: Vec<AclDescription> = []
+    patterned_acls.push(AclDescription { principal: "User:c", host: "*", operation: 3, permission_type: 2 })
+    let patterned: Vec<DescribeAclsResource> = []
+    patterned.push(DescribeAclsResource {
+        resource_type: 2
+        resource_name: "events"
+        pattern_type: 4
+        acls: patterned_acls
+    })
+    let resp_pattern = DescribeAclsResponse {
+        throttle_time_ms: 7
+        error_code: 0
+        error_message: .Some("ok")
+        resources: patterned
+    }
+    assert describe_acls_resp_roundtrip(resp_pattern, 1)?
+    assert describe_acls_resp_roundtrip(resp_pattern, 2)?
+    assert describe_acls_resp_roundtrip(resp_pattern, 3)?
+}
+
+test "create acls v0 v1 v2 v3 roundtrip" {
+    let creations: Vec<AclCreation> = []
+    creations.push(AclCreation {
+        resource_type: 2
+        resource_name: "orders"
+        principal: "User:a"
+        host: "*"
+        operation: 3
+        permission_type: 2
+    })
+    creations.push(AclCreation {
+        resource_type: 4
+        resource_name: "broker-1"
+        principal: "User:b"
+        host: "10.0.0.1"
+        operation: 4
+        permission_type: 3
+    })
+    let req = CreateAclsRequest { creations: creations.clone() }
+    assert req.creations[0].resource_pattern_type == 3
+    let req_empty = CreateAclsRequest { creations: [] }
+    let versions: Vec<i16> = []
+    versions.push(0)
+    versions.push(1)
+    versions.push(2)
+    versions.push(3)
+    for v in versions {
+        assert create_acls_req_roundtrip(req, v)?
+        assert create_acls_req_roundtrip(req_empty, v)?
+    }
+
+    let patterned: Vec<AclCreation> = []
+    patterned.push(AclCreation {
+        resource_type: 2
+        resource_name: "events"
+        resource_pattern_type: 4
+        principal: "User:c"
+        host: "*"
+        operation: 3
+        permission_type: 2
+    })
+    let req_pattern = CreateAclsRequest { creations: patterned }
+    assert create_acls_req_roundtrip(req_pattern, 1)?
+    assert create_acls_req_roundtrip(req_pattern, 2)?
+    assert create_acls_req_roundtrip(req_pattern, 3)?
+
+    let results: Vec<AclCreationResult> = []
+    results.push(AclCreationResult { error_code: 0, error_message: .None })
+    results.push(AclCreationResult { error_code: 31, error_message: .Some("invalid") })
+    let resp = CreateAclsResponse { throttle_time_ms: 7, results }
+    let resp_empty = CreateAclsResponse { throttle_time_ms: 0, results: [] }
+    for v in versions {
+        assert create_acls_resp_roundtrip(resp, v)?
+        assert create_acls_resp_roundtrip(resp_empty, v)?
+    }
+}
+
+test "delete acls v0 v1 v2 v3 roundtrip" {
+    let filters: Vec<DeleteAclsFilter> = []
+    filters.push(DeleteAclsFilter {
+        resource_type_filter: 2
+        resource_name_filter: .None
+        principal_filter: .Some("User:a")
+        host_filter: .None
+        operation: 3
+        permission_type: 2
+    })
+    filters.push(DeleteAclsFilter {
+        resource_type_filter: 4
+        resource_name_filter: .Some("orders")
+        principal_filter: .None
+        host_filter: .Some("*")
+        operation: 4
+        permission_type: 3
+    })
+    let req = DeleteAclsRequest { filters: filters.clone() }
+    assert req.filters[0].pattern_type_filter == 3
+    let req_empty = DeleteAclsRequest { filters: [] }
+    let versions: Vec<i16> = []
+    versions.push(0)
+    versions.push(1)
+    versions.push(2)
+    versions.push(3)
+    for v in versions {
+        assert delete_acls_req_roundtrip(req, v)?
+        assert delete_acls_req_roundtrip(req_empty, v)?
+    }
+
+    let patterned: Vec<DeleteAclsFilter> = []
+    patterned.push(DeleteAclsFilter {
+        resource_type_filter: 3
+        resource_name_filter: .Some("")
+        pattern_type_filter: 2
+        principal_filter: .Some("")
+        host_filter: .Some("")
+        operation: 2
+        permission_type: 1
+    })
+    let req_pattern = DeleteAclsRequest { filters: patterned }
+    assert delete_acls_req_roundtrip(req_pattern, 1)?
+    assert delete_acls_req_roundtrip(req_pattern, 2)?
+    assert delete_acls_req_roundtrip(req_pattern, 3)?
+
+    let matching: Vec<DeleteAclsMatchingAcl> = []
+    matching.push(DeleteAclsMatchingAcl {
+        error_code: 0
+        error_message: .None
+        resource_type: 2
+        resource_name: "orders"
+        principal: "User:a"
+        host: "*"
+        operation: 3
+        permission_type: 2
+    })
+    matching.push(DeleteAclsMatchingAcl {
+        error_code: 31
+        error_message: .Some("not allowed")
+        resource_type: 4
+        resource_name: "broker-1"
+        principal: "User:b"
+        host: "10.0.0.1"
+        operation: 4
+        permission_type: 3
+    })
+    let filter_results: Vec<DeleteAclsFilterResult> = []
+    filter_results.push(DeleteAclsFilterResult {
+        error_code: 0
+        error_message: .None
+        matching_acls: matching
+    })
+    filter_results.push(DeleteAclsFilterResult {
+        error_code: 42
+        error_message: .Some("failed")
+        matching_acls: []
+    })
+    let resp = DeleteAclsResponse { throttle_time_ms: 9, filter_results: filter_results.clone() }
+    let resp_empty = DeleteAclsResponse { throttle_time_ms: 0, filter_results: [] }
+    for v in versions {
+        assert delete_acls_resp_roundtrip(resp, v)?
+        assert delete_acls_resp_roundtrip(resp_empty, v)?
+    }
+
+    let patterned_matching: Vec<DeleteAclsMatchingAcl> = []
+    patterned_matching.push(DeleteAclsMatchingAcl {
+        error_code: 0
+        error_message: .Some("ok")
+        resource_type: 2
+        resource_name: "events"
+        pattern_type: 4
+        principal: "User:c"
+        host: "*"
+        operation: 3
+        permission_type: 2
+    })
+    let patterned_results: Vec<DeleteAclsFilterResult> = []
+    patterned_results.push(DeleteAclsFilterResult {
+        error_code: 0
+        error_message: .None
+        matching_acls: patterned_matching
+    })
+    let resp_pattern = DeleteAclsResponse { throttle_time_ms: 10, filter_results: patterned_results }
+    assert delete_acls_resp_roundtrip(resp_pattern, 1)?
+    assert delete_acls_resp_roundtrip(resp_pattern, 2)?
+    assert delete_acls_resp_roundtrip(resp_pattern, 3)?
+}
+
+test "describe transactions v0 roundtrip" {
+    let ids = acl_strs2("txn-a", "txn-b")
+    let req = DescribeTransactionsRequest { transactional_ids: ids }
+    let req_empty = DescribeTransactionsRequest { transactional_ids: [] }
+    assert describe_txn_req_roundtrip(req, 0)?
+    assert describe_txn_req_roundtrip(req_empty, 0)?
+
+    let partitions_a: Vec<i32> = []
+    partitions_a.push(0)
+    partitions_a.push(2)
+    let topics: Vec<TransactionTopicData> = []
+    topics.push(TransactionTopicData { topic: "orders", partitions: partitions_a })
+    topics.push(TransactionTopicData { topic: "events", partitions: [] })
+    let states: Vec<TransactionState> = []
+    states.push(TransactionState {
+        error_code: 0
+        transactional_id: "txn-a"
+        transaction_state: "Ongoing"
+        transaction_timeout_ms: 60000
+        transaction_start_time_ms: 1700000000000
+        producer_id: 42
+        producer_epoch: 5
+        topics
+    })
+    states.push(TransactionState {
+        error_code: 53
+        transactional_id: "txn-b"
+        transaction_state: "Empty"
+        transaction_timeout_ms: -1
+        transaction_start_time_ms: -1
+        producer_id: -1
+        producer_epoch: -1
+        topics: []
+    })
+    let resp = DescribeTransactionsResponse { throttle_time_ms: 11, transaction_states: states }
+    let resp_empty = DescribeTransactionsResponse { throttle_time_ms: 0, transaction_states: [] }
+    assert describe_txn_resp_roundtrip(resp, 0)?
+    assert describe_txn_resp_roundtrip(resp_empty, 0)?
+}
+
+test "list transactions v0 roundtrip" {
+    let states_filters = acl_strs2("Ongoing", "PrepareCommit")
+    let ids = acl_i64s(42, 99)
+    let req = ListTransactionsRequest { state_filters: states_filters, producer_id_filters: ids }
+    let req_empty = ListTransactionsRequest { state_filters: [], producer_id_filters: [] }
+    let req_state_only = ListTransactionsRequest {
+        state_filters: acl_strs2("Ongoing", "CompleteAbort")
+        producer_id_filters: []
+    }
+    let req_id_only = ListTransactionsRequest {
+        state_filters: []
+        producer_id_filters: acl_i64s(-1, 9223372036854775807)
+    }
+    assert list_txn_req_roundtrip(req, 0)?
+    assert list_txn_req_roundtrip(req_empty, 0)?
+    assert list_txn_req_roundtrip(req_state_only, 0)?
+    assert list_txn_req_roundtrip(req_id_only, 0)?
+
+    let states: Vec<ListedTransactionState> = []
+    states.push(ListedTransactionState { transactional_id: "txn-a", producer_id: 42, transaction_state: "Ongoing" })
+    states.push(ListedTransactionState { transactional_id: "txn-b", producer_id: -1, transaction_state: "Empty" })
+    let resp = ListTransactionsResponse {
+        throttle_time_ms: 13
+        error_code: 0
+        unknown_state_filters: acl_strs2("Bad", "Bogus")
+        transaction_states: states
+    }
+    let resp_err = ListTransactionsResponse {
+        throttle_time_ms: 14
+        error_code: 42
+        unknown_state_filters: []
+        transaction_states: []
+    }
+    assert list_txn_resp_roundtrip(resp, 0)?
+    assert list_txn_resp_roundtrip(resp_err, 0)?
+}
+
+test "acl exact wire bytes" {
+    let req_desc = DescribeAclsRequest {
+        resource_type_filter: 2
+        resource_name_filter: .Some("t")
+        pattern_type_filter: 3
+        principal_filter: .None
+        host_filter: .Some("*")
+        operation: 3
+        permission_type: 2
+    }
+    let w0 = WireWriter.new()
+    req_desc.encode(mut w0, 0)
+    let b0: Vec<u8> = w0.into_vec()
+    let e0: Vec<u8> = b"\x02\x00\x01\x74\xff\xff\x00\x01\x2a\x03\x02"
+    assert b0 == e0
+    let w1 = WireWriter.new()
+    req_desc.encode(mut w1, 1)
+    let b1: Vec<u8> = w1.into_vec()
+    let e1: Vec<u8> = b"\x02\x00\x01\x74\x03\xff\xff\x00\x01\x2a\x03\x02"
+    assert b1 == e1
+    let w2 = WireWriter.new()
+    req_desc.encode(mut w2, 2)
+    let b2: Vec<u8> = w2.into_vec()
+    let e2: Vec<u8> = b"\x02\x02\x74\x03\x00\x02\x2a\x03\x02\x00"
+    assert b2 == e2
+    let w3 = WireWriter.new()
+    req_desc.encode(mut w3, 3)
+    let b3: Vec<u8> = w3.into_vec()
+    let e3: Vec<u8> = b"\x02\x02\x74\x03\x00\x02\x2a\x03\x02\x00"
+    assert b3 == e3
+
+    let acls: Vec<AclDescription> = []
+    acls.push(AclDescription { principal: "User:a", host: "*", operation: 3, permission_type: 2 })
+    let resources: Vec<DescribeAclsResource> = []
+    resources.push(DescribeAclsResource { resource_type: 2, resource_name: "t", pattern_type: 3, acls })
+    let resp_desc = DescribeAclsResponse {
+        throttle_time_ms: 5
+        error_code: 0
+        error_message: .None
+        resources
+    }
+    let rw0 = WireWriter.new()
+    resp_desc.encode(mut rw0, 0)
+    let rb0: Vec<u8> = rw0.into_vec()
+    let re0: Vec<u8> = b"\x00\x00\x00\x05\x00\x00\xff\xff\x00\x00\x00\x01\x02\x00\x01\x74\x00\x00\x00\x01\x00\x06\x55\x73\x65\x72\x3a\x61\x00\x01\x2a\x03\x02"
+    assert rb0 == re0
+    let rw1 = WireWriter.new()
+    resp_desc.encode(mut rw1, 1)
+    let rb1: Vec<u8> = rw1.into_vec()
+    let re1: Vec<u8> = b"\x00\x00\x00\x05\x00\x00\xff\xff\x00\x00\x00\x01\x02\x00\x01\x74\x03\x00\x00\x00\x01\x00\x06\x55\x73\x65\x72\x3a\x61\x00\x01\x2a\x03\x02"
+    assert rb1 == re1
+    let rw2 = WireWriter.new()
+    resp_desc.encode(mut rw2, 2)
+    let rb2: Vec<u8> = rw2.into_vec()
+    let re2: Vec<u8> = b"\x00\x00\x00\x05\x00\x00\x00\x02\x02\x02\x74\x03\x02\x07\x55\x73\x65\x72\x3a\x61\x02\x2a\x03\x02\x00\x00\x00"
+    assert rb2 == re2
+    let rw3 = WireWriter.new()
+    resp_desc.encode(mut rw3, 3)
+    let rb3: Vec<u8> = rw3.into_vec()
+    let re3: Vec<u8> = b"\x00\x00\x00\x05\x00\x00\x00\x02\x02\x02\x74\x03\x02\x07\x55\x73\x65\x72\x3a\x61\x02\x2a\x03\x02\x00\x00\x00"
+    assert rb3 == re3
+
+    let creations: Vec<AclCreation> = []
+    creations.push(AclCreation {
+        resource_type: 2
+        resource_name: "t"
+        resource_pattern_type: 3
+        principal: "User:a"
+        host: "*"
+        operation: 3
+        permission_type: 2
+    })
+    let req_create = CreateAclsRequest { creations }
+    let cw0 = WireWriter.new()
+    req_create.encode(mut cw0, 0)
+    let cb0: Vec<u8> = cw0.into_vec()
+    let ce0: Vec<u8> = b"\x00\x00\x00\x01\x02\x00\x01\x74\x00\x06\x55\x73\x65\x72\x3a\x61\x00\x01\x2a\x03\x02"
+    assert cb0 == ce0
+    let cw1 = WireWriter.new()
+    req_create.encode(mut cw1, 1)
+    let cb1: Vec<u8> = cw1.into_vec()
+    let ce1: Vec<u8> = b"\x00\x00\x00\x01\x02\x00\x01\x74\x03\x00\x06\x55\x73\x65\x72\x3a\x61\x00\x01\x2a\x03\x02"
+    assert cb1 == ce1
+    let cw2 = WireWriter.new()
+    req_create.encode(mut cw2, 2)
+    let cb2: Vec<u8> = cw2.into_vec()
+    let ce2: Vec<u8> = b"\x02\x02\x02\x74\x03\x07\x55\x73\x65\x72\x3a\x61\x02\x2a\x03\x02\x00\x00"
+    assert cb2 == ce2
+    let cw3 = WireWriter.new()
+    req_create.encode(mut cw3, 3)
+    let cb3: Vec<u8> = cw3.into_vec()
+    let ce3: Vec<u8> = b"\x02\x02\x02\x74\x03\x07\x55\x73\x65\x72\x3a\x61\x02\x2a\x03\x02\x00\x00"
+    assert cb3 == ce3
+
+    let results: Vec<AclCreationResult> = []
+    results.push(AclCreationResult { error_code: 0, error_message: .Some("ok") })
+    let resp_create = CreateAclsResponse { throttle_time_ms: 7, results }
+    let crw0 = WireWriter.new()
+    resp_create.encode(mut crw0, 0)
+    let crb0: Vec<u8> = crw0.into_vec()
+    let cre0: Vec<u8> = b"\x00\x00\x00\x07\x00\x00\x00\x01\x00\x00\x00\x02\x6f\x6b"
+    assert crb0 == cre0
+    let crw1 = WireWriter.new()
+    resp_create.encode(mut crw1, 1)
+    let crb1: Vec<u8> = crw1.into_vec()
+    let cre1: Vec<u8> = b"\x00\x00\x00\x07\x00\x00\x00\x01\x00\x00\x00\x02\x6f\x6b"
+    assert crb1 == cre1
+    let crw2 = WireWriter.new()
+    resp_create.encode(mut crw2, 2)
+    let crb2: Vec<u8> = crw2.into_vec()
+    let cre2: Vec<u8> = b"\x00\x00\x00\x07\x02\x00\x00\x03\x6f\x6b\x00\x00"
+    assert crb2 == cre2
+    let crw3 = WireWriter.new()
+    resp_create.encode(mut crw3, 3)
+    let crb3: Vec<u8> = crw3.into_vec()
+    let cre3: Vec<u8> = b"\x00\x00\x00\x07\x02\x00\x00\x03\x6f\x6b\x00\x00"
+    assert crb3 == cre3
+
+    let filters: Vec<DeleteAclsFilter> = []
+    filters.push(DeleteAclsFilter {
+        resource_type_filter: 2
+        resource_name_filter: .None
+        pattern_type_filter: 3
+        principal_filter: .Some("User:a")
+        host_filter: .None
+        operation: 3
+        permission_type: 2
+    })
+    let req_delete = DeleteAclsRequest { filters }
+    let dw0 = WireWriter.new()
+    req_delete.encode(mut dw0, 0)
+    let db0: Vec<u8> = dw0.into_vec()
+    let de0: Vec<u8> = b"\x00\x00\x00\x01\x02\xff\xff\x00\x06\x55\x73\x65\x72\x3a\x61\xff\xff\x03\x02"
+    assert db0 == de0
+    let dw1 = WireWriter.new()
+    req_delete.encode(mut dw1, 1)
+    let db1: Vec<u8> = dw1.into_vec()
+    let de1: Vec<u8> = b"\x00\x00\x00\x01\x02\xff\xff\x03\x00\x06\x55\x73\x65\x72\x3a\x61\xff\xff\x03\x02"
+    assert db1 == de1
+    let dw2 = WireWriter.new()
+    req_delete.encode(mut dw2, 2)
+    let db2: Vec<u8> = dw2.into_vec()
+    let de2: Vec<u8> = b"\x02\x02\x00\x03\x07\x55\x73\x65\x72\x3a\x61\x00\x03\x02\x00\x00"
+    assert db2 == de2
+    let dw3 = WireWriter.new()
+    req_delete.encode(mut dw3, 3)
+    let db3: Vec<u8> = dw3.into_vec()
+    let de3: Vec<u8> = b"\x02\x02\x00\x03\x07\x55\x73\x65\x72\x3a\x61\x00\x03\x02\x00\x00"
+    assert db3 == de3
+
+    let matching: Vec<DeleteAclsMatchingAcl> = []
+    matching.push(DeleteAclsMatchingAcl {
+        error_code: 0
+        error_message: .None
+        resource_type: 2
+        resource_name: "t"
+        pattern_type: 3
+        principal: "User:a"
+        host: "*"
+        operation: 3
+        permission_type: 2
+    })
+    let filter_results: Vec<DeleteAclsFilterResult> = []
+    filter_results.push(DeleteAclsFilterResult {
+        error_code: 0
+        error_message: .None
+        matching_acls: matching
+    })
+    let resp_delete = DeleteAclsResponse { throttle_time_ms: 9, filter_results }
+    let drw0 = WireWriter.new()
+    resp_delete.encode(mut drw0, 0)
+    let drb0: Vec<u8> = drw0.into_vec()
+    let dre0: Vec<u8> = b"\x00\x00\x00\x09\x00\x00\x00\x01\x00\x00\xff\xff\x00\x00\x00\x01\x00\x00\xff\xff\x02\x00\x01\x74\x00\x06\x55\x73\x65\x72\x3a\x61\x00\x01\x2a\x03\x02"
+    assert drb0 == dre0
+    let drw1 = WireWriter.new()
+    resp_delete.encode(mut drw1, 1)
+    let drb1: Vec<u8> = drw1.into_vec()
+    let dre1: Vec<u8> = b"\x00\x00\x00\x09\x00\x00\x00\x01\x00\x00\xff\xff\x00\x00\x00\x01\x00\x00\xff\xff\x02\x00\x01\x74\x03\x00\x06\x55\x73\x65\x72\x3a\x61\x00\x01\x2a\x03\x02"
+    assert drb1 == dre1
+    let drw2 = WireWriter.new()
+    resp_delete.encode(mut drw2, 2)
+    let drb2: Vec<u8> = drw2.into_vec()
+    let dre2: Vec<u8> = b"\x00\x00\x00\x09\x02\x00\x00\x00\x02\x00\x00\x00\x02\x02\x74\x03\x07\x55\x73\x65\x72\x3a\x61\x02\x2a\x03\x02\x00\x00\x00"
+    assert drb2 == dre2
+    let drw3 = WireWriter.new()
+    resp_delete.encode(mut drw3, 3)
+    let drb3: Vec<u8> = drw3.into_vec()
+    let dre3: Vec<u8> = b"\x00\x00\x00\x09\x02\x00\x00\x00\x02\x00\x00\x00\x02\x02\x74\x03\x07\x55\x73\x65\x72\x3a\x61\x02\x2a\x03\x02\x00\x00\x00"
+    assert drb3 == dre3
+}
+
+test "txn exact wire bytes" {
+    let req_desc = DescribeTransactionsRequest { transactional_ids: acl_strs2("txn-a", "txn-b") }
+    let w0 = WireWriter.new()
+    req_desc.encode(mut w0, 0)
+    let b0: Vec<u8> = w0.into_vec()
+    let e0: Vec<u8> = b"\x03\x06\x74\x78\x6e\x2d\x61\x06\x74\x78\x6e\x2d\x62\x00"
+    assert b0 == e0
+
+    let req_desc_one = DescribeTransactionsRequest { transactional_ids: acl_strs2("txn-a", "") }
+    let w1 = WireWriter.new()
+    req_desc_one.encode(mut w1, 0)
+    let b1: Vec<u8> = w1.into_vec()
+    let e1: Vec<u8> = b"\x03\x06\x74\x78\x6e\x2d\x61\x01\x00"
+    assert b1 == e1
+
+    let partitions_a: Vec<i32> = []
+    partitions_a.push(0)
+    partitions_a.push(2)
+    let topics: Vec<TransactionTopicData> = []
+    topics.push(TransactionTopicData { topic: "orders", partitions: partitions_a })
+    let states: Vec<TransactionState> = []
+    states.push(TransactionState {
+        error_code: 0
+        transactional_id: "txn-a"
+        transaction_state: "Ongoing"
+        transaction_timeout_ms: 60000
+        transaction_start_time_ms: 1000
+        producer_id: 42
+        producer_epoch: 5
+        topics
+    })
+    let resp_desc = DescribeTransactionsResponse { throttle_time_ms: 11, transaction_states: states }
+    let rw0 = WireWriter.new()
+    resp_desc.encode(mut rw0, 0)
+    let rb0: Vec<u8> = rw0.into_vec()
+    let re0: Vec<u8> = b"\x00\x00\x00\x0b\x02\x00\x00\x06\x74\x78\x6e\x2d\x61\x08\x4f\x6e\x67\x6f\x69\x6e\x67\x00\x00\xea\x60\x00\x00\x00\x00\x00\x00\x03\xe8\x00\x00\x00\x00\x00\x00\x00\x2a\x00\x05\x02\x07\x6f\x72\x64\x65\x72\x73\x03\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00"
+    assert rb0 == re0
+
+    let req_list = ListTransactionsRequest {
+        state_filters: acl_strs2("Ongoing", "PrepareCommit")
+        producer_id_filters: acl_i64s(42, 99)
+    }
+    let lw0 = WireWriter.new()
+    req_list.encode(mut lw0, 0)
+    let lb0: Vec<u8> = lw0.into_vec()
+    let le0: Vec<u8> = b"\x03\x08\x4f\x6e\x67\x6f\x69\x6e\x67\x0e\x50\x72\x65\x70\x61\x72\x65\x43\x6f\x6d\x6d\x69\x74\x03\x00\x00\x00\x00\x00\x00\x00\x2a\x00\x00\x00\x00\x00\x00\x00\x63\x00"
+    assert lb0 == le0
+
+    let req_list_one = ListTransactionsRequest {
+        state_filters: acl_strs2("Ongoing", "")
+        producer_id_filters: acl_i64s(42, 99)
+    }
+    let lw1 = WireWriter.new()
+    req_list_one.encode(mut lw1, 0)
+    let lb1: Vec<u8> = lw1.into_vec()
+    let le1: Vec<u8> = b"\x03\x08\x4f\x6e\x67\x6f\x69\x6e\x67\x01\x03\x00\x00\x00\x00\x00\x00\x00\x2a\x00\x00\x00\x00\x00\x00\x00\x63\x00"
+    assert lb1 == le1
+
+    let states_resp: Vec<ListedTransactionState> = []
+    states_resp.push(ListedTransactionState { transactional_id: "txn-a", producer_id: 42, transaction_state: "Ongoing" })
+    let resp_list = ListTransactionsResponse {
+        throttle_time_ms: 13
+        error_code: 0
+        unknown_state_filters: acl_strs2("Bad", "")
+        transaction_states: states_resp
+    }
+    let lrw0 = WireWriter.new()
+    resp_list.encode(mut lrw0, 0)
+    let lrb0: Vec<u8> = lrw0.into_vec()
+    let lre0: Vec<u8> = b"\x00\x00\x00\x0d\x00\x00\x03\x04\x42\x61\x64\x01\x02\x06\x74\x78\x6e\x2d\x61\x00\x00\x00\x00\x00\x00\x00\x2a\x08\x4f\x6e\x67\x6f\x69\x6e\x67\x00\x00"
+    assert lrb0 == lre0
+}
+
+test "acl nullable filters preserve null and empty" {
+    let reqs: Vec<DescribeAclsRequest> = []
+    reqs.push(DescribeAclsRequest {
+        resource_type_filter: 2
+        resource_name_filter: .None
+        pattern_type_filter: 3
+        principal_filter: .None
+        host_filter: .None
+        operation: 3
+        permission_type: 2
+    })
+    reqs.push(DescribeAclsRequest {
+        resource_type_filter: 2
+        resource_name_filter: .Some("")
+        pattern_type_filter: 3
+        principal_filter: .Some("")
+        host_filter: .Some("")
+        operation: 3
+        permission_type: 2
+    })
+    reqs.push(DescribeAclsRequest {
+        resource_type_filter: 2
+        resource_name_filter: .Some("orders")
+        pattern_type_filter: 3
+        principal_filter: .Some("User:a")
+        host_filter: .None
+        operation: 3
+        permission_type: 2
+    })
+    for req in reqs {
+        assert describe_acls_req_roundtrip(req, 0)?
+        assert describe_acls_req_roundtrip(req, 1)?
+        assert describe_acls_req_roundtrip(req, 2)?
+        assert describe_acls_req_roundtrip(req, 3)?
+    }
+
+    let filters: Vec<DeleteAclsFilter> = []
+    filters.push(DeleteAclsFilter {
+        resource_type_filter: 2
+        resource_name_filter: .None
+        pattern_type_filter: 3
+        principal_filter: .Some("User:a")
+        host_filter: .Some("")
+        operation: 3
+        permission_type: 2
+    })
+    filters.push(DeleteAclsFilter {
+        resource_type_filter: 2
+        resource_name_filter: .Some("")
+        pattern_type_filter: 3
+        principal_filter: .None
+        host_filter: .Some("*")
+        operation: 3
+        permission_type: 2
+    })
+    let req = DeleteAclsRequest { filters }
+    assert delete_acls_req_roundtrip(req, 0)?
+    assert delete_acls_req_roundtrip(req, 1)?
+    assert delete_acls_req_roundtrip(req, 2)?
+    assert delete_acls_req_roundtrip(req, 3)?
+}
+
+test "acl and txn tagged fields handling" {
+    let tagged_req_bytes: Vec<u8> = b"\x02\x02\x74\x03\x00\x02\x2a\x03\x02\x01\x00\x00"
+    let r = WireReader.new(tagged_req_bytes)
+    let dec: DescribeAclsRequest = DescribeAclsRequest.decode(mut r, 2)?
+    assert dec.resource_type_filter == 2
+    assert dec.resource_name_filter == .Some("t")
+    assert dec.pattern_type_filter == 3
+    assert dec.principal_filter == .None
+    assert dec.host_filter == .Some("*")
+    assert dec.operation == 3
+    assert dec.permission_type == 2
+    assert r.remaining() == 0
+
+    let bad_req_tags: Vec<u8> = b"\x02\x02\x74\x03\x00\x02\x2a\x03\x02\x02\x02\x00\x01\x00"
+    let r2 = WireReader.new(bad_req_tags)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = DescribeAclsRequest.decode(mut r2, 2)? } catch { ProtoError { kind, .. } => { k = kind } }
+    assert k == .InvalidTaggedFields
+
+    let bad_txn_tags: Vec<u8> = b"\x01\x01\x02\x01\x00\x01\x00"
+    let r3 = WireReader.new(bad_txn_tags)
+    let k2: ProtoErrorKind = .Truncated
+    try { let _ = ListTransactionsRequest.decode(mut r3, 0)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .InvalidTaggedFields
+
+    let zero_compact_array: Vec<u8> = b"\x00"
+    let r4 = WireReader.new(zero_compact_array)
+    let k3: ProtoErrorKind = .Truncated
+    try { let _ = CreateAclsRequest.decode(mut r4, 2)? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .InvalidLength
+
+    let long_tag: Vec<u8> = b"\x02\x02\x74\x03\x00\x02\x2a\x03\x02\x01\x00\x05\x00"
+    let r5 = WireReader.new(long_tag)
+    let k4: ProtoErrorKind = .Truncated
+    try { let _ = DescribeAclsRequest.decode(mut r5, 2)? } catch { ProtoError { kind, .. } => { k4 = kind } }
+    assert k4 == .Truncated
+}
+
+test "acl and txn truncated inputs" {
+    let empty: Vec<u8> = []
+    let k1: ProtoErrorKind = .TrailingBytes
+    let r1 = WireReader.new(empty)
+    try { let _ = DescribeAclsRequest.decode(mut r1, 0)? } catch { ProtoError { kind, .. } => { k1 = kind } }
+    assert k1 == .Truncated
+    let k2: ProtoErrorKind = .TrailingBytes
+    let r2 = WireReader.new(empty)
+    try { let _ = DescribeAclsResponse.decode(mut r2, 0)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .Truncated
+    let k3: ProtoErrorKind = .TrailingBytes
+    let r3 = WireReader.new(empty)
+    try { let _ = CreateAclsRequest.decode(mut r3, 2)? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .Truncated
+    let k4: ProtoErrorKind = .TrailingBytes
+    let r4 = WireReader.new(empty)
+    try { let _ = CreateAclsResponse.decode(mut r4, 2)? } catch { ProtoError { kind, .. } => { k4 = kind } }
+    assert k4 == .Truncated
+    let k5: ProtoErrorKind = .TrailingBytes
+    let r5 = WireReader.new(empty)
+    try { let _ = DeleteAclsRequest.decode(mut r5, 2)? } catch { ProtoError { kind, .. } => { k5 = kind } }
+    assert k5 == .Truncated
+    let k6: ProtoErrorKind = .TrailingBytes
+    let r6 = WireReader.new(empty)
+    try { let _ = DeleteAclsResponse.decode(mut r6, 2)? } catch { ProtoError { kind, .. } => { k6 = kind } }
+    assert k6 == .Truncated
+    let k7: ProtoErrorKind = .TrailingBytes
+    let r7 = WireReader.new(empty)
+    try { let _ = DescribeTransactionsRequest.decode(mut r7, 0)? } catch { ProtoError { kind, .. } => { k7 = kind } }
+    assert k7 == .Truncated
+    let k8: ProtoErrorKind = .TrailingBytes
+    let r8 = WireReader.new(empty)
+    try { let _ = DescribeTransactionsResponse.decode(mut r8, 0)? } catch { ProtoError { kind, .. } => { k8 = kind } }
+    assert k8 == .Truncated
+    let k9: ProtoErrorKind = .TrailingBytes
+    let r9 = WireReader.new(empty)
+    try { let _ = ListTransactionsRequest.decode(mut r9, 0)? } catch { ProtoError { kind, .. } => { k9 = kind } }
+    assert k9 == .Truncated
+    let k10: ProtoErrorKind = .TrailingBytes
+    let r10 = WireReader.new(empty)
+    try { let _ = ListTransactionsResponse.decode(mut r10, 0)? } catch { ProtoError { kind, .. } => { k10 = kind } }
+    assert k10 == .Truncated
+
+    let trunc_desc_req: Vec<u8> = b"\x02\x00\x01"
+    let r11 = WireReader.new(trunc_desc_req)
+    let k11: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeAclsRequest.decode(mut r11, 0)? } catch { ProtoError { kind, .. } => { k11 = kind } }
+    assert k11 == .Truncated
+
+    let trunc_desc_resp: Vec<u8> = b"\x00\x00\x00\x05\x00\x00\x00\x02\x02\x02\x74\x03"
+    let r12 = WireReader.new(trunc_desc_resp)
+    let k12: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeAclsResponse.decode(mut r12, 2)? } catch { ProtoError { kind, .. } => { k12 = kind } }
+    assert k12 == .Truncated
+
+    let trunc_create_req: Vec<u8> = b"\x00\x00\x00\x01\x02\x00\x01\x74"
+    let r13 = WireReader.new(trunc_create_req)
+    let k13: ProtoErrorKind = .TrailingBytes
+    try { let _ = CreateAclsRequest.decode(mut r13, 0)? } catch { ProtoError { kind, .. } => { k13 = kind } }
+    assert k13 == .Truncated
+
+    let trunc_create_resp: Vec<u8> = b"\x00\x00\x00\x07\x02\x00"
+    let r14 = WireReader.new(trunc_create_resp)
+    let k14: ProtoErrorKind = .TrailingBytes
+    try { let _ = CreateAclsResponse.decode(mut r14, 2)? } catch { ProtoError { kind, .. } => { k14 = kind } }
+    assert k14 == .Truncated
+
+    let trunc_delete_req: Vec<u8> = b"\x02\x02\x00\x03"
+    let r15 = WireReader.new(trunc_delete_req)
+    let k15: ProtoErrorKind = .TrailingBytes
+    try { let _ = DeleteAclsRequest.decode(mut r15, 2)? } catch { ProtoError { kind, .. } => { k15 = kind } }
+    assert k15 == .Truncated
+
+    let trunc_delete_resp: Vec<u8> = b"\x00\x00\x00\x09\x02\x00\x00\x00\x02"
+    let r16 = WireReader.new(trunc_delete_resp)
+    let k16: ProtoErrorKind = .TrailingBytes
+    try { let _ = DeleteAclsResponse.decode(mut r16, 2)? } catch { ProtoError { kind, .. } => { k16 = kind } }
+    assert k16 == .InvalidLength
+
+    let trunc_dt_req: Vec<u8> = b"\x02\x06\x74\x78"
+    let r17 = WireReader.new(trunc_dt_req)
+    let k17: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeTransactionsRequest.decode(mut r17, 0)? } catch { ProtoError { kind, .. } => { k17 = kind } }
+    assert k17 == .Truncated
+
+    let trunc_dt_resp: Vec<u8> = b"\x00\x00\x00\x0b\x02\x00\x00\x06\x74\x78\x6e\x2d\x61"
+    let r18 = WireReader.new(trunc_dt_resp)
+    let k18: ProtoErrorKind = .TrailingBytes
+    try { let _ = DescribeTransactionsResponse.decode(mut r18, 0)? } catch { ProtoError { kind, .. } => { k18 = kind } }
+    assert k18 == .Truncated
+
+    let trunc_lt_req: Vec<u8> = b"\x01\x02\x00\x00\x00"
+    let r19 = WireReader.new(trunc_lt_req)
+    let k19: ProtoErrorKind = .TrailingBytes
+    try { let _ = ListTransactionsRequest.decode(mut r19, 0)? } catch { ProtoError { kind, .. } => { k19 = kind } }
+    assert k19 == .Truncated
+
+    let trunc_lt_resp: Vec<u8> = b"\x00\x00\x00\x0d\x00\x00\x01\x02\x06\x74"
+    let r20 = WireReader.new(trunc_lt_resp)
+    let k20: ProtoErrorKind = .TrailingBytes
+    try { let _ = ListTransactionsResponse.decode(mut r20, 0)? } catch { ProtoError { kind, .. } => { k20 = kind } }
+    assert k20 == .Truncated
+}
+
+test "acl and txn array length bombs fail without allocation" {
+    let w0 = WireWriter.new()
+    w0.write_i32(2147483647)
+    let p0: u32 = 0
+    while p0 < 16 {
+        w0.write_u8(0)
+        p0 += 1
+    }
+    let i32_bomb: Vec<u8> = w0.into_vec()
+
+    let w1 = WireWriter.new()
+    w1.write_uvarint32(4294967295)
+    let p1: u32 = 0
+    while p1 < 15 {
+        w1.write_u8(0)
+        p1 += 1
+    }
+    let compact_bomb: Vec<u8> = w1.into_vec()
+
+    let w_desc0 = WireWriter.new()
+    w_desc0.write_i32(0)
+    w_desc0.write_i16(0)
+    w_desc0.write_nullable_string(.None)
+    for b in i32_bomb {
+        w_desc0.write_u8(b)
+    }
+    let desc0: Vec<u8> = w_desc0.into_vec()
+    assert acl_bomb_describe_acls_resp_v0(desc0) == .InvalidLength
+
+    let w_desc2 = WireWriter.new()
+    w_desc2.write_i32(0)
+    w_desc2.write_i16(0)
+    w_desc2.write_compact_nullable_string(.None)
+    for b in compact_bomb {
+        w_desc2.write_u8(b)
+    }
+    let desc2: Vec<u8> = w_desc2.into_vec()
+    assert acl_bomb_describe_acls_resp_v2(desc2) == .InvalidLength
+
+    assert acl_bomb_create_acls_req_v0(i32_bomb.clone()) == .InvalidLength
+    assert acl_bomb_create_acls_req_v2(compact_bomb.clone()) == .InvalidLength
+
+    let w_cre0 = WireWriter.new()
+    w_cre0.write_i32(0)
+    for b in i32_bomb.clone() {
+        w_cre0.write_u8(b)
+    }
+    let cre0: Vec<u8> = w_cre0.into_vec()
+    assert acl_bomb_create_acls_resp_v0(cre0) == .InvalidLength
+
+    let w_cre2 = WireWriter.new()
+    w_cre2.write_i32(0)
+    for b in compact_bomb.clone() {
+        w_cre2.write_u8(b)
+    }
+    let cre2: Vec<u8> = w_cre2.into_vec()
+    assert acl_bomb_create_acls_resp_v2(cre2) == .InvalidLength
+
+    assert acl_bomb_delete_acls_req_v0(i32_bomb.clone()) == .InvalidLength
+    assert acl_bomb_delete_acls_req_v2(compact_bomb.clone()) == .InvalidLength
+
+    let w_del0 = WireWriter.new()
+    w_del0.write_i32(0)
+    for b in i32_bomb.clone() {
+        w_del0.write_u8(b)
+    }
+    let del0: Vec<u8> = w_del0.into_vec()
+    assert acl_bomb_delete_acls_resp_v0(del0) == .InvalidLength
+
+    let w_del2 = WireWriter.new()
+    w_del2.write_i32(0)
+    for b in compact_bomb.clone() {
+        w_del2.write_u8(b)
+    }
+    let del2: Vec<u8> = w_del2.into_vec()
+    assert acl_bomb_delete_acls_resp_v2(del2) == .InvalidLength
+
+    assert acl_bomb_describe_txn_req(compact_bomb.clone()) == .InvalidLength
+
+    let w_dt = WireWriter.new()
+    w_dt.write_i32(0)
+    for b in compact_bomb.clone() {
+        w_dt.write_u8(b)
+    }
+    let dt_resp: Vec<u8> = w_dt.into_vec()
+    assert acl_bomb_describe_txn_resp(dt_resp) == .InvalidLength
+
+    assert acl_bomb_list_txn_req_state(compact_bomb.clone()) == .InvalidLength
+
+    let w_lt = WireWriter.new()
+    w_lt.write_i32(0)
+    w_lt.write_i16(0)
+    for b in compact_bomb.clone() {
+        w_lt.write_u8(b)
+    }
+    let lt_resp: Vec<u8> = w_lt.into_vec()
+    assert acl_bomb_list_txn_resp_unknown(lt_resp) == .InvalidLength
+
+    let w_lt_states = WireWriter.new()
+    w_lt_states.write_i32(0)
+    w_lt_states.write_i16(0)
+    w_lt_states.write_uvarint32(1)
+    for b in compact_bomb.clone() {
+        w_lt_states.write_u8(b)
+    }
+    let lt_resp_states: Vec<u8> = w_lt_states.into_vec()
+    assert acl_bomb_list_txn_resp_unknown(lt_resp_states) == .InvalidLength
+
+    let w_lt_ids = WireWriter.new()
+    w_lt_ids.write_uvarint32(1)
+    for b in compact_bomb.clone() {
+        w_lt_ids.write_u8(b)
+    }
+    let lt_ids: Vec<u8> = w_lt_ids.into_vec()
+    assert acl_bomb_list_txn_req_state(lt_ids) == .InvalidLength
+
+    let w_nested_desc = WireWriter.new()
+    w_nested_desc.write_i32(0)
+    w_nested_desc.write_i16(0)
+    w_nested_desc.write_nullable_string(.None)
+    w_nested_desc.write_i32(1)
+    w_nested_desc.write_i8(2)
+    w_nested_desc.write_string("t")
+    for b in i32_bomb.clone() {
+        w_nested_desc.write_u8(b)
+    }
+    let nested_desc: Vec<u8> = w_nested_desc.into_vec()
+    let rn1 = WireReader.new(nested_desc)
+    let kn1: ProtoErrorKind = .Truncated
+    try { let _ = DescribeAclsResponse.decode(mut rn1, 0)? } catch { ProtoError { kind, .. } => { kn1 = kind } }
+    assert kn1 == .InvalidLength
+
+    let w_nested_del = WireWriter.new()
+    w_nested_del.write_i32(0)
+    w_nested_del.write_i32(1)
+    w_nested_del.write_i16(0)
+    w_nested_del.write_nullable_string(.None)
+    for b in i32_bomb.clone() {
+        w_nested_del.write_u8(b)
+    }
+    let nested_del: Vec<u8> = w_nested_del.into_vec()
+    let rn2 = WireReader.new(nested_del)
+    let kn2: ProtoErrorKind = .Truncated
+    try { let _ = DeleteAclsResponse.decode(mut rn2, 0)? } catch { ProtoError { kind, .. } => { kn2 = kind } }
+    assert kn2 == .InvalidLength
+
+    let w_nested_txn = WireWriter.new()
+    w_nested_txn.write_i32(0)
+    w_nested_txn.write_uvarint32(2)
+    w_nested_txn.write_i16(0)
+    w_nested_txn.write_compact_string("txn")
+    w_nested_txn.write_compact_string("Ongoing")
+    w_nested_txn.write_i32(1000)
+    w_nested_txn.write_i64(0)
+    w_nested_txn.write_i64(1)
+    w_nested_txn.write_i16(0)
+    for b in compact_bomb.clone() {
+        w_nested_txn.write_u8(b)
+    }
+    let nested_txn: Vec<u8> = w_nested_txn.into_vec()
+    let rn3 = WireReader.new(nested_txn)
+    let kn3: ProtoErrorKind = .Truncated
+    try { let _ = DescribeTransactionsResponse.decode(mut rn3, 0)? } catch { ProtoError { kind, .. } => { kn3 = kind } }
+    assert kn3 == .InvalidLength
+
+    let rn4 = WireReader.new(nested_desc)
+    let kn4: ProtoErrorKind = .Truncated
+    try { let _ = DescribeAclsResponse.decode(mut rn4, 2)? } catch { ProtoError { kind, .. } => { kn4 = kind } }
+    assert kn4 == .InvalidLength || kn4 == .Truncated
+}

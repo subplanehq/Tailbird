@@ -1,0 +1,5 @@
+Package {
+    name: "tailbird_wal"
+    version: "0.1.0"
+    deps: [Dep { name: "tailbird_types", source: .Path { path: "../tailbird_types" } }]
+}

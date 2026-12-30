@@ -1,0 +1,367 @@
+namespace tailbird_wal
+
+const ZERO_CHUNK: [u8; 4096] = [0u8; 4096]
+
+pub struct WalConfig {
+    pub extent_size: u64
+    pub num_extents: u64
+    pub dir: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum RecoveryEnd {
+    Clean { at: u64 }
+    Corrupt { at: u64, proof: u64 }
+}
+
+pub struct RecoveryResult {
+    pub end: RecoveryEnd
+    pub frames: Vec<WalFrame>
+    pub valid_end_lsn: u64
+    pub frame_count: u64
+}
+
+pub struct WalRing {
+    pub img: std.bytes.Bytes
+    pub extent_size: u64
+    pub num_extents: u64
+    pub size: u64
+    pub checkpoint_lsn: u64
+    pub flushed_lsn: u64
+    pub write_lsn: u64
+}
+
+@derive(Copy)
+struct Step {
+    pos: u64
+    at: u64
+    len: u64
+    ok: bool
+}
+
+pub fn WalRing.new(cfg: WalConfig) -> WalRing {
+    assert cfg.extent_size > 0
+    assert cfg.num_extents > 0
+    assert cfg.extent_size <= std.u64.MAX / cfg.num_extents
+    let size = cfg.extent_size * cfg.num_extents
+    WalRing {
+        img: std.bytes.Bytes.zeroed(size),
+        extent_size: cfg.extent_size,
+        num_extents: cfg.num_extents,
+        size,
+        checkpoint_lsn: 0,
+        flushed_lsn: 0,
+        write_lsn: 0,
+    }
+}
+
+@inline
+priv fn frame_ok(img: [u8], at: u64, limit: u64) -> bool {
+    if limit < HDR_LEN { return false }
+    if header_crc(img[at..at + HDR_LEN]) != std.bytes.load_u32_le(img, at + 4) { return false }
+    let len = std.bytes.load_u32_le(img, at).to_u64()
+    len <= MAX_PAYLOAD_LEN && len <= limit - HDR_LEN
+}
+
+priv fn zeros_at(img: [u8], at: u64, count: u64) -> bool {
+    let i: u64 = 0
+    while i < count {
+        if img[at + i] != 0 { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn decode_at(img: [u8], at: u64, pos: u64, len: u64) -> WalFrame {
+    let payload = Vec.with_capacity<u8>(len)
+    if len > 0u64 {
+        payload.push_bytes(img[at + HDR_LEN..at + HDR_LEN + len])
+    }
+    WalFrame {
+        group: std.bytes.load_u32_le(img, at + 12),
+        term: std.bytes.load_u64_le(img, at + 16),
+        index: std.bytes.load_u64_le(img, at + 24),
+        lsn: pos,
+        flushed: std.bytes.load_u64_le(img, at + 40),
+        payload,
+    }
+}
+
+priv fn step_frame(img: [u8], size: u64, ext: u64, start_pos: u64, stop: u64) -> Step {
+    let pos = start_pos
+    while pos < stop {
+        let left = ext - pos % ext
+        let at = pos % size
+        let remain = stop - pos
+        if left < HDR_LEN {
+            if left > remain || !zeros_at(img, at, left) {
+                return Step { pos, at: 0, len: 0, ok: false }
+            }
+            pos += left
+            continue
+        }
+        if remain < HDR_LEN { return Step { pos, at: 0, len: 0, ok: false } }
+        if std.bytes.load_u64_le(img, at + 32) != pos { return Step { pos, at: 0, len: 0, ok: false } }
+        let limit = std.num.min(left, remain)
+        if !frame_ok(img, at, limit) { return Step { pos, at: 0, len: 0, ok: false } }
+        let len = std.bytes.load_u32_le(img, at).to_u64()
+        if crc32c(img[at + HDR_LEN..at + HDR_LEN + len]) != std.bytes.load_u32_le(img, at + 8) {
+            return Step { pos, at: 0, len: 0, ok: false }
+        }
+        return Step { pos, at, len, ok: true }
+    }
+    Step { pos, at: 0, len: 0, ok: false }
+}
+
+priv fn find_corruption_proof(img: [u8], size: u64, ext: u64, pos: u64, stop: u64) -> RecoveryEnd {
+    if pos >= stop || stop - pos <= HDR_LEN { return .Clean(pos) }
+    let q = pos + 1
+    while q < stop && stop - q >= HDR_LEN {
+        let left = ext - q % ext
+        if left < HDR_LEN {
+            if left >= stop - q { break }
+            q += left
+            continue
+        }
+        let at = q % size
+        let limit = std.num.min(left, stop - q)
+        if std.bytes.load_u64_le(img, at + 32) == q && frame_ok(img, at, limit) {
+            return .Corrupt { at: pos, proof: q }
+        }
+        q += 1
+    }
+    .Clean(pos)
+}
+
+@inline
+priv fn contains_u32(xs: Vec<u32>, v: u32) -> bool {
+    for x in xs {
+        if x == v { return true }
+    }
+    false
+}
+
+pub fn WalRing.write_batch(mut r: WalRing, batch: WalBatch) -> u64 {
+    let data = batch.data.view_of()
+    let n = data.len()
+    assert n <= std.u64.MAX - batch.base_lsn
+    let at: u64 = 0
+    let off = batch.base_lsn % r.size
+    while at < n {
+        let chunk = std.num.min(n - at, r.size - off)
+        r.img.copy_from_slice(off, data, at, chunk)
+        at += chunk
+        off = 0
+    }
+    let end = batch.base_lsn + n
+    if end > r.write_lsn { r.write_lsn = end }
+    if end > r.flushed_lsn { r.flushed_lsn = end }
+    end
+}
+
+pub fn WalRing.write_pending(mut r: WalRing, mut p: WalPending) -> u64 {
+    if p.buf.len() == 0 {
+        p.flushed = r.flushed_lsn
+        return p.base
+    }
+    let base_lsn = p.base
+    let hdr = p.buf.slice_mut(p.head, p.head + HDR_LEN)
+    std.bytes.store_u64_le_slice(mut hdr, 40, r.flushed_lsn)
+    let c = header_crc(hdr)
+    std.bytes.store_u32_le_slice(mut hdr, 4, c)
+    let data = p.buf.view_of()
+    let n = data.len()
+    assert n <= std.u64.MAX - base_lsn
+    let at: u64 = 0
+    let off = base_lsn % r.size
+    while at < n {
+        let chunk = std.num.min(n - at, r.size - off)
+        r.img.copy_from_slice(off, data, at, chunk)
+        at += chunk
+        off = 0
+    }
+    let end = base_lsn + n
+    if end > r.write_lsn { r.write_lsn = end }
+    if end > r.flushed_lsn { r.flushed_lsn = end }
+    p.base += n
+    p.flushed = r.flushed_lsn
+    p.frame_count = 0
+    p.head = 0
+    p.buf.clear()
+    end
+}
+
+@inline(never)
+priv fn ring_zero_at(mut r: WalRing, off: u64, count: u64) {
+    let at: u64 = 0
+    while at < count {
+        let k = std.num.min(count - at, 4096)
+        r.img.copy_from_slice(off + at, ZERO_CHUNK, 0, k)
+        at += k
+    }
+}
+
+@inline(always)
+priv fn ring_write_header(mut r: WalRing, off: u64, len: u64, pcrc: u32, group: u32, term: u64, index: u64, lsn: u64, flushed: u64) {
+    let dst = r.img.slice_mut(off, off + HDR_LEN)
+    store_header(mut dst, len, pcrc, group, term, index, lsn, flushed)
+}
+
+pub fn WalRing.append_direct(mut r: WalRing, group: u32, term: u64, index: u64, payload: [u8]) -> u64 {
+    assert payload.len() <= MAX_PAYLOAD_LEN
+    let need = HDR_LEN + payload.len()
+    assert need <= r.extent_size
+    let base = r.write_lsn
+    let flushed = r.flushed_lsn
+    let cur = base
+    let off = base % r.size
+    let ext_rem = r.extent_size - base % r.extent_size
+    if ext_rem < HDR_LEN {
+        ring_zero_at(mut r, off, ext_rem)
+        cur += ext_rem
+        off += ext_rem
+        if off == r.size { off = 0 }
+    }
+    ring_write_header(mut r, off, 0, 0, PAD_GROUP, 0, 0, cur, flushed)
+    cur += HDR_LEN
+    off += HDR_LEN
+    if off == r.size { off = 0 }
+    let rem: u64 = if ext_rem < HDR_LEN {
+        r.extent_size - HDR_LEN
+    } else if ext_rem == HDR_LEN {
+        r.extent_size
+    } else {
+        ext_rem - HDR_LEN
+    }
+    if rem < need {
+        if rem >= HDR_LEN {
+            let pad_len = rem - HDR_LEN
+            ring_zero_at(mut r, off + HDR_LEN, pad_len)
+            let pcrc = crc32c(r.img.view_range(off + HDR_LEN, off + HDR_LEN + pad_len))
+            ring_write_header(mut r, off, pad_len, pcrc, PAD_GROUP, 0, 0, cur, flushed)
+        } else {
+            ring_zero_at(mut r, off, rem)
+        }
+        cur += rem
+        off += rem
+        if off == r.size { off = 0 }
+    }
+    let lsn = cur
+    let pcrc = crc32c(payload)
+    let dst = r.img.slice_mut(off, off + need)
+    store_header(mut dst, payload.len(), pcrc, group, term, index, lsn, flushed)
+    if payload.len() > 0 {
+        r.img.copy_from_slice(off + HDR_LEN, payload, 0, payload.len())
+    }
+    let end = lsn + need
+    if end > r.write_lsn { r.write_lsn = end }
+    if end > r.flushed_lsn { r.flushed_lsn = end }
+    lsn
+}
+
+pub fn recover(r: WalRing, start: u64, known_flushed: u64) -> RecoveryResult {
+    let img = r.img.view_of()
+    let stop = std.u64.saturating_add(start, r.size)
+    let ext = r.extent_size
+    let pos = start
+    let at = start % r.size
+    let left = ext - start % ext
+    let cap = std.num.min(128, (stop - start) / HDR_LEN)
+    let frames: Vec<WalFrame> = Vec.with_capacity<WalFrame>(cap)
+    while pos < stop {
+        let remain = stop - pos
+        if left < HDR_LEN {
+            if left > remain || !zeros_at(img, at, left) { break }
+            pos += left
+            at += left
+            if at == r.size { at = 0 }
+            left = ext
+            continue
+        }
+        if remain < HDR_LEN { break }
+        if std.bytes.load_u64_le(img, at + 32) != pos { break }
+        let limit = std.num.min(left, remain)
+        let len = std.bytes.load_u32_le(img, at).to_u64()
+        if len > MAX_PAYLOAD_LEN || len > limit - HDR_LEN { break }
+        if header_crc(img[at..at + HDR_LEN]) != std.bytes.load_u32_le(img, at + 4) { break }
+        let pcrc = std.bytes.load_u32_le(img, at + 8)
+        if len == 0 {
+            if pcrc != 0 { break }
+        } else if crc32c(img[at + HDR_LEN..at + HDR_LEN + len]) != pcrc {
+            break
+        }
+        if std.bytes.load_u32_le(img, at + 12) != PAD_GROUP {
+            frames.push(decode_at(img, at, pos, len))
+        }
+        let adv = HDR_LEN + len
+        pos += adv
+        at += adv
+        if at == r.size { at = 0 }
+        left -= adv
+        if left == 0 { left = ext }
+    }
+    let frame_count = frames.len()
+    let end: RecoveryEnd = if known_flushed > pos {
+        .Corrupt { at: pos, proof: known_flushed }
+    } else {
+        find_corruption_proof(img, r.size, ext, pos, stop)
+    }
+    RecoveryResult { end, frames, valid_end_lsn: pos, frame_count }
+}
+
+pub fn WalRing.advance_checkpoint(mut r: WalRing, min_live_lsn: u64) -> u64 {
+    let new_ext = std.num.min(min_live_lsn, r.flushed_lsn) / r.extent_size
+    let target = new_ext * r.extent_size
+    if target <= r.checkpoint_lsn { return 0 }
+    let old_ext = r.checkpoint_lsn / r.extent_size
+    r.checkpoint_lsn = target
+    std.num.min(new_ext - old_ext, r.num_extents)
+}
+
+pub fn WalRing.copy_forward_live_entries(r: WalRing, from_lsn: u64, up_to_lsn: u64, live_groups: Vec<u32>, mut pending: WalPending) -> Vec<WalFrame> {
+    let copied: Vec<WalFrame> = []
+    if live_groups.len() == 0 { return copied }
+    let img = r.img.view_of()
+    let stop = std.num.min(up_to_lsn, std.u64.saturating_add(from_lsn, r.size))
+    let pos = from_lsn
+    loop {
+        let s = step_frame(img, r.size, r.extent_size, pos, stop)
+        if !s.ok { break }
+        pos = s.pos + HDR_LEN + s.len
+        let group = std.bytes.load_u32_le(img, s.at + 12)
+        if group != PAD_GROUP && contains_u32(live_groups, group) {
+            let term = std.bytes.load_u64_le(img, s.at + 16)
+            let index = std.bytes.load_u64_le(img, s.at + 24)
+            let pcrc = std.bytes.load_u32_le(img, s.at + 8)
+            let body = img[s.at + HDR_LEN..s.at + HDR_LEN + s.len]
+            let new_lsn = append_hashed(mut pending, group, term, index, body, pcrc)
+            copied.push(WalFrame {
+                group,
+                term,
+                index,
+                lsn: new_lsn,
+                flushed: pending.flushed,
+                payload: std.slice.to_vec(body),
+            })
+        }
+    }
+    copied
+}
+
+pub fn WalRing.read_group_entries(r: WalRing, group: u32, from_index: u64) -> Vec<WalFrame> {
+    let out: Vec<WalFrame> = []
+    if r.flushed_lsn <= r.checkpoint_lsn { return out }
+    let img = r.img.view_of()
+    let stop = std.num.min(r.flushed_lsn, std.u64.saturating_add(r.checkpoint_lsn, r.size))
+    let pos = r.checkpoint_lsn
+    loop {
+        let s = step_frame(img, r.size, r.extent_size, pos, stop)
+        if !s.ok { break }
+        pos = s.pos + HDR_LEN + s.len
+        let g = std.bytes.load_u32_le(img, s.at + 12)
+        if g == group && g != PAD_GROUP && std.bytes.load_u64_le(img, s.at + 24) >= from_index {
+            out.push(decode_at(img, s.at, s.pos, s.len))
+        }
+    }
+    out
+}

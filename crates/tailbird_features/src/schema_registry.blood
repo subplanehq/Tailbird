@@ -1,0 +1,2299 @@
+namespace tailbird_features
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SchemaType {
+    Avro,
+    Protobuf,
+    Json,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CompatibilityMode {
+    None,
+    Backward,
+    Forward,
+    Full,
+    BackwardTransitive,
+    ForwardTransitive,
+    FullTransitive,
+}
+
+pub fn schema_type_name(t: SchemaType) -> str {
+    match t {
+        .Avro => "AVRO",
+        .Protobuf => "PROTOBUF",
+        .Json => "JSON",
+    }
+}
+
+pub fn parse_schema_type(name: str) -> Option<SchemaType> {
+    let up = std.text.ascii_upper_str(name.trim())
+    if up == "AVRO" || up == "AVRO_SCHEMA" { return .Some(.Avro) }
+    if up == "PROTOBUF" || up == "PROTOBUF_SCHEMA" || up == "PROTO" { return .Some(.Protobuf) }
+    if up == "JSON" || up == "JSON_SCHEMA" || up == "JSONSCHEMA" { return .Some(.Json) }
+    .None
+}
+
+pub fn compatibility_mode_name(m: CompatibilityMode) -> str {
+    match m {
+        .None => "NONE",
+        .Backward => "BACKWARD",
+        .Forward => "FORWARD",
+        .Full => "FULL",
+        .BackwardTransitive => "BACKWARD_TRANSITIVE",
+        .ForwardTransitive => "FORWARD_TRANSITIVE",
+        .FullTransitive => "FULL_TRANSITIVE",
+    }
+}
+
+pub fn parse_compatibility_mode(name: str) -> Option<CompatibilityMode> {
+    let up = std.text.ascii_upper_str(name.trim())
+    if up == "NONE" { return .Some(CompatibilityMode.None) }
+    if up == "BACKWARD" { return .Some(.Backward) }
+    if up == "FORWARD" { return .Some(.Forward) }
+    if up == "FULL" { return .Some(.Full) }
+    if up == "BACKWARD_TRANSITIVE" { return .Some(.BackwardTransitive) }
+    if up == "FORWARD_TRANSITIVE" { return .Some(.ForwardTransitive) }
+    if up == "FULL_TRANSITIVE" { return .Some(.FullTransitive) }
+    .None
+}
+
+priv fn compatibility_is_transitive(m: CompatibilityMode) -> bool {
+    match m {
+        .BackwardTransitive | .ForwardTransitive | .FullTransitive => true,
+        _ => false,
+    }
+}
+
+priv fn compatibility_base(m: CompatibilityMode) -> CompatibilityMode {
+    match m {
+        .BackwardTransitive => .Backward,
+        .ForwardTransitive => .Forward,
+        .FullTransitive => .Full,
+        other => other,
+    }
+}
+
+@derive(Eq, Show)
+pub struct SchemaRecord {
+    pub id: u64
+    pub schema_type: SchemaType
+    pub schema: str
+    pub parsed_fields: Option<Vec<SchemaFieldInfo>> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct SubjectVersion {
+    pub version: u32
+    pub schema_id: u64
+}
+
+@derive(Eq, Show)
+pub struct SchemaSubject {
+    pub name: str
+    pub versions: Vec<SubjectVersion>
+    pub deleted_versions: Vec<SubjectVersion> = []
+}
+
+@derive(Eq, Show)
+pub enum RegistryError {
+    Incompatible { message: str }
+    InvalidSchema { message: str }
+    InvalidSchemaType { name: str }
+    InvalidCompatibility { name: str }
+    SubjectNotFound { subject: str }
+    VersionNotFound { subject: str, version: str }
+    SchemaNotFound { id: u64 }
+}
+
+@derive(Eq, Show)
+pub struct SchemaFieldInfo {
+    pub name: str
+    pub type_name: str
+    pub has_default: bool
+    pub optional: bool
+}
+
+@derive(Eq, Show)
+pub struct SchemaRegistry {
+    pub schemas: Vec<SchemaRecord>
+    pub subjects: Map<str, SchemaSubject>
+    pub global_compat: CompatibilityMode = CompatibilityMode.Backward
+    pub subject_compat: Map<str, CompatibilityMode>
+    pub next_schema_id: u64 = 1
+    pub removed_ids: Vec<u64> = []
+    pub soft_deleted_subjects: Map<str, SchemaSubject> = Map.new<str, SchemaSubject>()
+}
+
+pub fn SchemaRegistry.new() -> SchemaRegistry {
+    SchemaRegistry {
+        schemas: [],
+        subjects: Map.new<str, SchemaSubject>(),
+        subject_compat: Map.new<str, CompatibilityMode>(),
+        removed_ids: [],
+        soft_deleted_subjects: Map.new<str, SchemaSubject>(),
+    }
+}
+
+@inline
+pub fn SchemaRegistry.schema_count(r: SchemaRegistry) -> u64 {
+    r.schemas.len() - r.removed_ids.len()
+}
+
+@inline
+pub fn SchemaRegistry.subject_count(r: SchemaRegistry) -> u64 {
+    let n: u64 = 0
+    for subj in r.subjects.values_view() {
+        if subj.versions.len() > 0 { n += 1 }
+    }
+    n
+}
+
+@inline
+pub fn SchemaRegistry.effective_compatibility(r: SchemaRegistry, subject: str) -> CompatibilityMode {
+    let mode = r.global_compat
+    if r.subject_compat.get_view_str(subject) is .Some(m) {
+        mode = m
+    }
+    mode
+}
+
+pub fn SchemaRegistry.set_global_compatibility(mut r: SchemaRegistry, mode: CompatibilityMode) {
+    r.global_compat = mode
+}
+
+@inline(never)
+pub fn SchemaRegistry.set_subject_compatibility(mut r: SchemaRegistry, subject: str, mode: CompatibilityMode) {
+    r.subject_compat.insert_str_view(subject, mode)
+}
+
+@inline
+priv fn schema_view_by_id(r: SchemaRegistry, id: u64) -> Option<view SchemaRecord> {
+    if id == 0 || id > r.schemas.len() { return .None }
+    if r.removed_ids.len() > 0 && r.removed_ids.contains(id) { return .None }
+    .Some(r.schemas[id - 1])
+}
+
+@inline
+pub fn SchemaRegistry.schema_by_id(r: SchemaRegistry, id: u64) -> Option<SchemaRecord> {
+    let .Some(rec) = schema_view_by_id(r, id) else { return .None }
+    .Some(SchemaRecord {
+        id: rec.id,
+        schema_type: rec.schema_type,
+        schema: rec.schema.clone(),
+    })
+}
+
+pub fn SchemaRegistry.subject(r: SchemaRegistry, name: str) -> Option<SchemaSubject> {
+    r.subjects.get_cloned_str(name)
+}
+
+pub fn SchemaRegistry.resolve_version(r: SchemaRegistry, subject: str, version_text: str) -> Result<SubjectVersion, RegistryError> {
+    let .Some(subj) = r.subjects.get_view_str(subject) else {
+        return .Err(RegistryError.SubjectNotFound { subject: subject.clone() })
+    }
+    let vt = version_text.trim()
+    if std.text.eq_ignore_ascii_case(vt, "latest") {
+        if subj.versions.len() == 0 {
+            return .Err(RegistryError.VersionNotFound { subject: subject.clone(), version: version_text.clone() })
+        }
+        return .Ok(subj.versions[subj.versions.len() - 1])
+    }
+    let .Some(v) = parse_u32_str(vt) else {
+        return .Err(RegistryError.VersionNotFound { subject: subject.clone(), version: version_text.clone() })
+    }
+    let i = 0
+    while i < subj.versions.len() {
+        if subj.versions[i].version == v {
+            return .Ok(subj.versions[i])
+        }
+        i += 1
+    }
+    .Err(RegistryError.VersionNotFound { subject: subject.clone(), version: version_text.clone() })
+}
+
+@inline(never)
+priv fn allocate_schema(mut r: SchemaRegistry, schema_type: SchemaType, schema: str, move fields: Vec<SchemaFieldInfo>) -> u64 {
+    let id = r.next_schema_id
+    r.next_schema_id = id.wrapping_add(1)
+    r.schemas.push(SchemaRecord { id: id, schema_type: schema_type, schema: schema.clone(), parsed_fields: .Some(fields) })
+    id
+}
+
+@inline(never)
+priv fn new_subject(name: str, schema_id: u64) -> SchemaSubject {
+    SchemaSubject {
+        name: name.clone(),
+        versions: [SubjectVersion { version: 1u32, schema_id: schema_id }],
+    }
+}
+
+@inline(never)
+priv fn append_subject_version(mut subj: SchemaSubject, version: u32, schema_id: u64) {
+    subj.versions.push(SubjectVersion { version: version, schema_id: schema_id })
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn next_subject_version(subj: SchemaSubject) -> u32 {
+    let max: u32 = 0
+    let i: u64 = 0
+    while i < subj.versions.len() {
+        let v = subj.versions[i].version
+        if v > max { max = v }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < subj.deleted_versions.len() {
+        let v = subj.deleted_versions[j].version
+        if v > max { max = v }
+        j += 1
+    }
+    max + 1
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn remove_subject_version(mut versions: Vec<SubjectVersion>, version: u32) -> Option<SubjectVersion> {
+    let n = versions.len()
+    let i: u64 = 0
+    while i < n {
+        if versions[i].version == version {
+            let removed = versions[i]
+            let j: u64 = i
+            while j + 1 < n {
+                versions[j] = versions[j + 1]
+                j += 1
+            }
+            versions.truncate(n - 1)
+            return .Some(removed)
+        }
+        i += 1
+    }
+    .None
+}
+
+@inline(never)
+priv fn mark_schema_removed(mut r: SchemaRegistry, id: u64) {
+    if !schema_referenced(r, id) && !r.removed_ids.contains(id) {
+        r.removed_ids.push(id)
+    }
+}
+
+@inline
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+}
+
+@inline
+priv fn fast_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+@overflow(wrap)
+priv fn fast_skip_ws(body: str, start: u64) -> u64 {
+    let d: [u8] = body
+    let n = d.len()
+    let i = start
+    while i < n && fast_ws(d[i]) { i += 1 }
+    i
+}
+
+@inline
+priv fn fast_is_delim(c: u8) -> bool {
+    c == 44u8 || c == 125u8 || c == 93u8 || fast_ws(c)
+}
+
+@overflow(wrap)
+priv fn fast_scan_string_end(body: str, at: u64) -> Option<u64> {
+    let d: [u8] = body
+    let n = d.len()
+    if at >= n || d[at] != 34u8 { return .None }
+    let i = at + 1
+    while i < n {
+        let c = d[i]
+        if c == 34u8 { return .Some(i + 1) }
+        if c == 92u8 {
+            if i + 1 >= n { return .None }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn fast_scan_value_end(body: str, start: u64) -> Option<u64> {
+    let d: [u8] = body
+    let n = d.len()
+    if start >= n { return .None }
+    let first = d[start]
+    if first == 34u8 { return fast_scan_string_end(body, start) }
+    if first == 123u8 || first == 91u8 {
+        let i = start
+        let depth: u64 = 0
+        while i < n {
+            let c = d[i]
+            if c == 34u8 {
+                let .Some(next) = fast_scan_string_end(body, i) else { return .None }
+                i = next
+            } else if c == 123u8 || c == 91u8 {
+                depth += 1
+                i += 1
+            } else if c == 125u8 || c == 93u8 {
+                if depth == 0 { return .None }
+                depth -= 1
+                i += 1
+                if depth == 0 { return .Some(i) }
+            } else {
+                i += 1
+            }
+        }
+        return .None
+    }
+    let i = start
+    while i < n && !fast_is_delim(d[i]) { i += 1 }
+    .Some(i)
+}
+
+@overflow(wrap)
+priv fn fast_key_matches(body: str, quote_at: u64, key_end: u64, field: str) -> bool {
+    let d: [u8] = body
+    let n = d.len()
+    let start = quote_at + 1
+    let end = key_end - 1
+    if start > end || end > n { return false }
+    let len = end - start
+    let i = start
+    let escaped = false
+    while i < end {
+        if d[i] == 92u8 {
+            escaped = true
+            break
+        }
+        i += 1
+    }
+    if !escaped {
+        let f: [u8] = field
+        if len != f.len() { return false }
+        let j: u64 = 0
+        while j < len {
+            if d[start + j] != f[j] { return false }
+            j += 1
+        }
+        return true
+    }
+    let .Some(pair) = decode_json_string_from(body, start) else { return false }
+    pair.0 == field
+}
+
+@overflow(wrap)
+priv fn fast_value_start(body: str, field: str) -> Option<u64> {
+    let d: [u8] = body
+    let n = d.len()
+    let first = fast_skip_ws(body, 0)
+    if first >= n || d[first] != 123u8 { return .None }
+    let i = first + 1
+    while i < n {
+        let k = fast_skip_ws(body, i)
+        if k >= n { return .None }
+        let kb = d[k]
+        if kb == 125u8 { return .None }
+        if kb == 44u8 {
+            i = k + 1
+        } else if kb != 34u8 {
+            return .None
+        } else {
+            let .Some(key_end) = fast_scan_string_end(body, k) else { return .None }
+            let colon = fast_skip_ws(body, key_end)
+            if colon >= n || d[colon] != 58u8 { return .None }
+            let val = fast_skip_ws(body, colon + 1)
+            if val >= n { return .None }
+            if fast_key_matches(body, k, key_end, field) { return .Some(val) }
+            let .Some(next) = fast_scan_value_end(body, val) else { return .None }
+            i = next
+        }
+    }
+    .None
+}
+
+@inline
+priv fn fast_has_key(body: str, field: str) -> bool {
+    fast_value_start(body, field).is_some()
+}
+
+priv fn fast_extract_string(body: str, field: str) -> Option<str> {
+    let .Some(i) = fast_value_start(body, field) else { return .None }
+    let d: [u8] = body
+    if i >= d.len() || d[i] != 34u8 { return .None }
+    let .Some(pair) = decode_json_string_from(body, i + 1) else { return .None }
+    .Some(pair.0)
+}
+
+@inline(never)
+priv fn validate_avro_field_at(schema: str, start: u64, end: u64) -> bool {
+    let field = schema[start..end]
+    if !fast_has_key(field, "name") || !fast_has_key(field, "type") { return false }
+    let .Some(fname) = fast_extract_string(field, "name") else { return false }
+    !fname.trim().is_empty()
+}
+
+@inline(never)
+priv fn validate_avro_fields(schema: str) -> bool {
+    let .Some(start) = fast_value_start(schema, "fields") else { return false }
+    let d: [u8] = schema
+    let n = d.len()
+    if start >= n || d[start] != 91u8 { return false }
+    let i = start + 1
+    while i < n {
+        i = fast_skip_ws(schema, i)
+        if i >= n { return false }
+        let c = d[i]
+        if c == 93u8 { return true }
+        if c == 44u8 {
+            i += 1
+            continue
+        }
+        if c != 123u8 { return false }
+        let .Some(end) = fast_scan_value_end(schema, i) else { return false }
+        if !validate_avro_field_at(schema, i, end) { return false }
+        i = end
+    }
+    false
+}
+
+@inline(never)
+priv fn validate_avro_schema(schema: str) -> Option<str> {
+    if !is_valid_json(schema) { return .Some("schema must be valid JSON") }
+    let d: [u8] = schema
+    let n = d.len()
+    let first = fast_skip_ws(schema, 0)
+    if first >= n { return .Some("schema must not be empty") }
+    let c = d[first]
+    if c == 34u8 {
+        let name = plain_token(schema)
+        if name.is_empty() { return .Some("Avro type name must not be empty") }
+        return .None
+    }
+    if c == 91u8 {
+        let inner = fast_skip_ws(schema, first + 1)
+        if inner >= n || d[inner] == 93u8 { return .Some("Avro union must not be empty") }
+        return .None
+    }
+    if c != 123u8 { return .Some("Avro schema must be a JSON object, array, or type name") }
+    let .Some(ti) = fast_value_start(schema, "type") else {
+        return .Some("Avro schema object must contain type")
+    }
+    if ti >= n { return .Some("Avro schema type is invalid") }
+    let tc = d[ti]
+    if tc == 34u8 {
+        let .Some(type_name) = fast_extract_string(schema, "type") else {
+            return .Some("Avro schema type must be a string")
+        }
+        if type_name == "record" || type_name == "error" {
+            if !fast_has_key(schema, "name") { return .Some("Avro record schema must contain name") }
+            let .Some(nm) = fast_extract_string(schema, "name") else { return .Some("Avro record name must be a string") }
+            if nm.trim().is_empty() { return .Some("Avro record name must not be empty") }
+            if !validate_avro_fields(schema) { return .Some("Avro record schema must contain a valid fields array") }
+        } else if type_name == "enum" {
+            if !fast_has_key(schema, "name") { return .Some("Avro enum schema must contain name") }
+            let .Some(nm) = fast_extract_string(schema, "name") else { return .Some("Avro enum name must be a string") }
+            if nm.trim().is_empty() { return .Some("Avro enum name must not be empty") }
+            if !fast_has_key(schema, "symbols") { return .Some("Avro enum schema must contain symbols") }
+        } else if type_name == "fixed" {
+            if !fast_has_key(schema, "name") || !fast_has_key(schema, "size") { return .Some("Avro fixed schema requires name and size") }
+            let .Some(nm) = fast_extract_string(schema, "name") else { return .Some("Avro fixed name must be a string") }
+            if nm.trim().is_empty() { return .Some("Avro fixed name must not be empty") }
+        } else if type_name == "array" {
+            if !fast_has_key(schema, "items") { return .Some("Avro array schema requires items") }
+        } else if type_name == "map" {
+            if !fast_has_key(schema, "values") { return .Some("Avro map schema requires values") }
+        } else if type_name.is_empty() {
+            return .Some("Avro schema type must not be empty")
+        }
+        return .None
+    }
+    if tc == 123u8 || tc == 91u8 { return .None }
+    .Some("Avro schema type is invalid")
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn validate_protobuf_schema(schema: str) -> Option<str> {
+    let clean = strip_proto_comments(schema)
+    let n = clean.len()
+    let i = 0
+    let braces: i64 = 0
+    let parens: i64 = 0
+    let brackets: i64 = 0
+    let has_decl = false
+    let saw_block = false
+    while i < n {
+        let c = clean.byte(i)
+        if c == 34u8 || c == 39u8 {
+            let quote = c
+            i += 1
+            let closed = false
+            while i < n {
+                let sc = clean.byte(i)
+                if sc == 92u8 && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                i += 1
+                if sc == quote {
+                    closed = true
+                    break
+                }
+            }
+            if !closed { return .Some("unterminated string in protobuf schema") }
+            continue
+        }
+        if c == 123u8 {
+            braces += 1
+            saw_block = true
+            i += 1
+            continue
+        }
+        if c == 125u8 {
+            braces -= 1
+            if braces < 0 { return .Some("unbalanced braces in protobuf schema") }
+            i += 1
+            continue
+        }
+        if c == 40u8 {
+            parens += 1
+            i += 1
+            continue
+        }
+        if c == 41u8 {
+            parens -= 1
+            if parens < 0 { return .Some("unbalanced parentheses in protobuf schema") }
+            i += 1
+            continue
+        }
+        if c == 91u8 {
+            brackets += 1
+            i += 1
+            continue
+        }
+        if c == 93u8 {
+            brackets -= 1
+            if brackets < 0 { return .Some("unbalanced brackets in protobuf schema") }
+            i += 1
+            continue
+        }
+        if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 {
+            let start = i
+            i += 1
+            while i < n && is_word_byte(clean.byte(i)) { i += 1 }
+            let word = clean[start..i]
+            if word == "message" || word == "enum" || word == "service" { has_decl = true }
+            continue
+        }
+        i += 1
+    }
+    if braces != 0 || parens != 0 || brackets != 0 {
+        return .Some("unbalanced delimiters in protobuf schema")
+    }
+    if !has_decl || !saw_block { return .Some("protobuf schema must declare a message, enum, or service") }
+    .None
+}
+
+@inline(never)
+priv fn validate_json_schema(schema: str) -> Option<str> {
+    if !is_valid_json(schema) { return .Some("schema must be valid JSON") }
+    let d: [u8] = schema
+    let n = d.len()
+    let first = fast_skip_ws(schema, 0)
+    if first >= n { return .Some("schema must not be empty") }
+    let c = d[first]
+    if c == 116u8 || c == 102u8 { return .None }
+    if c != 123u8 { return .Some("JSON schema must be an object or boolean") }
+    if fast_value_start(schema, "type") is .Some(ti) {
+        if ti >= n { return .Some("JSON schema type is invalid") }
+        let tc = d[ti]
+        if tc == 34u8 {
+            let .Some(t) = fast_extract_string(schema, "type") else { return .Some("JSON schema type must be a string") }
+            if t.trim().is_empty() { return .Some("JSON schema type must not be empty") }
+        } else if tc != 91u8 {
+            return .Some("JSON schema type must be a string or array")
+        }
+    }
+    if fast_value_start(schema, "properties") is .Some(pi) {
+        if pi >= n || d[pi] != 123u8 { return .Some("JSON schema properties must be an object") }
+    }
+    if fast_value_start(schema, "required") is .Some(ri) {
+        if ri >= n || d[ri] != 91u8 { return .Some("JSON schema required must be an array") }
+    }
+    .None
+}
+
+@inline(never)
+priv fn validate_schema_payload(schema_type: SchemaType, schema: str) -> Option<str> {
+    if schema.trim().is_empty() { return .Some("schema must not be empty") }
+    match schema_type {
+        .Avro => validate_avro_schema(schema),
+        .Protobuf => validate_protobuf_schema(schema),
+        .Json => validate_json_schema(schema),
+    }
+}
+
+@inline(never)
+priv fn schema_referenced(r: SchemaRegistry, id: u64) -> bool {
+    for subj in r.subjects.values_view() {
+        let i = 0
+        while i < subj.versions.len() {
+            if subj.versions[i].schema_id == id { return true }
+            i += 1
+        }
+        let j = 0
+        while j < subj.deleted_versions.len() {
+            if subj.deleted_versions[j].schema_id == id { return true }
+            j += 1
+        }
+    }
+    for subj in r.soft_deleted_subjects.values_view() {
+        let i = 0
+        while i < subj.versions.len() {
+            if subj.versions[i].schema_id == id { return true }
+            i += 1
+        }
+        let j = 0
+        while j < subj.deleted_versions.len() {
+            if subj.deleted_versions[j].schema_id == id { return true }
+            j += 1
+        }
+    }
+    false
+}
+
+@inline(never)
+pub fn SchemaRegistry.register(
+    mut r: SchemaRegistry,
+    subject: str,
+    schema_type: SchemaType,
+    schema: str,
+) -> Result<u64, RegistryError> {
+    let existing_id: u64 = 0
+    let si: u64 = 0
+    while si < r.schemas.len() {
+        let rec = r.schemas[si]
+        if (r.removed_ids.len() == 0 || !r.removed_ids.contains(rec.id)) && rec.schema_type == schema_type && rec.schema == schema {
+            existing_id = rec.id
+            break
+        }
+        si += 1
+    }
+    if existing_id != 0 {
+        if r.subjects.get_view_str(subject) is .Some(subj) {
+            let vi: u64 = 0
+            while vi < subj.versions.len() {
+                if subj.versions[vi].schema_id == existing_id {
+                    return .Ok(existing_id)
+                }
+                vi += 1
+            }
+        }
+    }
+    if validate_schema_payload(schema_type, schema) is .Some(message) {
+        return .Err(RegistryError.InvalidSchema { message: message })
+    }
+    let new_fields = extract_schema_fields_valid(schema_type, schema)
+    let .Some(subj) = r.subjects.remove(subject) else {
+        let _ = r.soft_deleted_subjects.remove(subject)
+        let id = if existing_id != 0 { existing_id } else { allocate_schema(mut r, schema_type, schema, move new_fields) }
+        r.subjects.put(subject.clone(), new_subject(subject, id))
+        return .Ok(id)
+    }
+    if subj.versions.len() > 0 {
+        let mode = r.effective_compatibility(subject)
+        let base = compatibility_base(mode)
+        if compatibility_is_transitive(mode) {
+            let vi: u64 = 0
+            while vi < subj.versions.len() {
+                let ver = subj.versions[vi]
+                if schema_view_by_id(r, ver.schema_id) is .None {
+                    r.subjects.insert(subject.clone(), subj)
+                    return .Err(RegistryError.SchemaNotFound { id: ver.schema_id })
+                }
+                if !schema_compatible_cached(r, base, ver.schema_id, schema_type, schema, new_fields) {
+                    r.subjects.insert(subject.clone(), subj)
+                    return .Err(RegistryError.Incompatible {
+                        message: "Schema being registered is incompatible with an earlier schema for subject '$subject'",
+                    })
+                }
+                vi += 1
+            }
+        } else {
+            let latest = subj.versions[subj.versions.len() - 1]
+            if schema_view_by_id(r, latest.schema_id) is .None {
+                r.subjects.insert(subject.clone(), subj)
+                return .Err(RegistryError.SchemaNotFound { id: latest.schema_id })
+            }
+            if !schema_compatible_cached(r, base, latest.schema_id, schema_type, schema, new_fields) {
+                r.subjects.insert(subject.clone(), subj)
+                return .Err(RegistryError.Incompatible {
+                    message: "Schema being registered is incompatible with an earlier schema for subject '$subject'",
+                })
+            }
+        }
+    }
+    let id = if existing_id != 0 { existing_id } else { allocate_schema(mut r, schema_type, schema, move new_fields) }
+    let next_ver = next_subject_version(subj)
+    append_subject_version(mut subj, next_ver, id)
+    r.subjects.insert(subject.clone(), subj)
+    .Ok(id)
+}
+
+@inline(never)
+pub fn SchemaRegistry.soft_delete_subject(mut r: SchemaRegistry, subject: str) -> Result<Vec<u32>, RegistryError> {
+    let .Some(subj) = r.subjects.remove(subject) else {
+        return .Err(RegistryError.SubjectNotFound { subject: subject.clone() })
+    }
+    let _ = r.subject_compat.remove(subject)
+    let versions: Vec<u32> = []
+    let i = 0
+    while i < subj.versions.len() {
+        versions.push(subj.versions[i].version)
+        i += 1
+    }
+    r.soft_deleted_subjects.insert(subject.clone(), subj)
+    .Ok(versions)
+}
+
+@inline(never)
+pub fn SchemaRegistry.hard_delete_subject(mut r: SchemaRegistry, subject: str) -> Result<Vec<u32>, RegistryError> {
+    let subj = match r.subjects.remove(subject) {
+        .Some(s) => s,
+        .None => match r.soft_deleted_subjects.remove(subject) {
+            .Some(s) => s,
+            .None => return .Err(RegistryError.SubjectNotFound { subject: subject.clone() }),
+        },
+    }
+    let _ = r.subject_compat.remove(subject)
+    let versions: Vec<u32> = []
+    let i = 0
+    while i < subj.versions.len() {
+        versions.push(subj.versions[i].version)
+        mark_schema_removed(mut r, subj.versions[i].schema_id)
+        i += 1
+    }
+    let j = 0
+    while j < subj.deleted_versions.len() {
+        mark_schema_removed(mut r, subj.deleted_versions[j].schema_id)
+        j += 1
+    }
+    .Ok(versions)
+}
+
+@inline(never)
+pub fn SchemaRegistry.delete_subject(mut r: SchemaRegistry, subject: str, permanent: bool) -> Result<Vec<u32>, RegistryError> {
+    if permanent {
+        r.hard_delete_subject(subject)
+    } else {
+        r.soft_delete_subject(subject)
+    }
+}
+
+@inline(never)
+pub fn SchemaRegistry.delete_version(
+    mut r: SchemaRegistry,
+    subject: str,
+    version_text: str,
+    permanent: bool,
+) -> Result<u32, RegistryError> {
+    let vt = version_text.trim()
+    let is_latest = std.text.eq_ignore_ascii_case(vt, "latest")
+    let want: u32 = if is_latest {
+        match r.resolve_version(subject, version_text) {
+            .Ok(v) => v.version,
+            .Err(e) => return .Err(e),
+        }
+    } else {
+        match parse_u32_str(vt) {
+            .Some(v) => v,
+            .None => return .Err(RegistryError.VersionNotFound {
+                subject: subject.clone(),
+                version: version_text.clone(),
+            }),
+        }
+    }
+    let hard = permanent && !is_latest
+    if !hard {
+        let .Some(subj) = r.subjects.remove(subject) else {
+            return .Err(RegistryError.SubjectNotFound { subject: subject.clone() })
+        }
+        let removed = match remove_subject_version(mut subj.versions, want) {
+            .Some(v) => v,
+            .None => {
+                r.subjects.insert(subject.clone(), subj)
+                return .Err(RegistryError.VersionNotFound {
+                    subject: subject.clone(),
+                    version: version_text.clone(),
+                })
+            },
+        }
+        subj.deleted_versions.push(removed)
+        if subj.versions.len() == 0 {
+            let _ = r.subject_compat.remove(subject)
+        }
+        r.subjects.insert(subject.clone(), subj)
+        return .Ok(removed.version)
+    }
+    if r.subjects.remove(subject) is .Some(subj) {
+        let from_deleted = remove_subject_version(mut subj.deleted_versions, want)
+        let removed_opt: Option<SubjectVersion> = if from_deleted is .Some(v) {
+            Option.Some(v)
+        } else {
+            remove_subject_version(mut subj.versions, want)
+        }
+        let .Some(removed) = removed_opt else {
+            r.subjects.insert(subject.clone(), subj)
+            return .Err(RegistryError.VersionNotFound {
+                subject: subject.clone(),
+                version: version_text.clone(),
+            })
+        }
+        if subj.versions.len() > 0 || subj.deleted_versions.len() > 0 {
+            r.subjects.insert(subject.clone(), subj)
+        } else {
+            let _ = r.subject_compat.remove(subject)
+        }
+        mark_schema_removed(mut r, removed.schema_id)
+        return .Ok(removed.version)
+    }
+    let .Some(subj) = r.soft_deleted_subjects.remove(subject) else {
+        return .Err(RegistryError.SubjectNotFound { subject: subject.clone() })
+    }
+    let from_deleted = remove_subject_version(mut subj.deleted_versions, want)
+    let removed_opt: Option<SubjectVersion> = if from_deleted is .Some(v) {
+        Option.Some(v)
+    } else {
+        remove_subject_version(mut subj.versions, want)
+    }
+    let .Some(removed) = removed_opt else {
+        r.soft_deleted_subjects.insert(subject.clone(), subj)
+        return .Err(RegistryError.VersionNotFound {
+            subject: subject.clone(),
+            version: version_text.clone(),
+        })
+    }
+    if subj.versions.len() > 0 || subj.deleted_versions.len() > 0 {
+        r.soft_deleted_subjects.insert(subject.clone(), subj)
+    }
+    mark_schema_removed(mut r, removed.schema_id)
+    .Ok(removed.version)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn sort_subject_names(mut names: Vec<str>) {
+    let n = names.len()
+    let i: u64 = 1
+    while i < n {
+        let j: u64 = i
+        while j > 0 {
+            if !(names[j] < names[j - 1]) { break }
+            names.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+@inline(never)
+pub fn SchemaRegistry.list_subjects(r: SchemaRegistry) -> Vec<str> {
+    let names: Vec<str> = []
+    for subj in r.subjects.values_view() {
+        if subj.versions.len() > 0 {
+            push_path_segment(mut names, subj.name.clone())
+        }
+    }
+    sort_subject_names(mut names)
+    names
+}
+
+pub fn SchemaRegistry.check_compatible(
+    r: SchemaRegistry,
+    subject: str,
+    version_text: str,
+    new_type: SchemaType,
+    new_schema: str,
+) -> Result<bool, RegistryError> {
+    if validate_schema_payload(new_type, new_schema) is .Some(message) {
+        return .Err(RegistryError.InvalidSchema { message: message })
+    }
+    let ver = match r.resolve_version(subject, version_text) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let mode = r.effective_compatibility(subject)
+    let base = compatibility_base(mode)
+    let new_fields: Vec<SchemaFieldInfo> = if base is CompatibilityMode.None {
+        []
+    } else {
+        extract_schema_fields_valid(new_type, new_schema)
+    }
+    if compatibility_is_transitive(mode) {
+        let .Some(subj) = r.subjects.get_view_str(subject) else {
+            return .Err(RegistryError.SubjectNotFound { subject: subject.clone() })
+        }
+        let i: u64 = 0
+        while i < subj.versions.len() {
+            let tv = subj.versions[i]
+            if tv.version <= ver.version {
+                if schema_view_by_id(r, tv.schema_id) is .None {
+                    return .Err(RegistryError.SchemaNotFound { id: tv.schema_id })
+                }
+                if !schema_compatible_cached(r, base, tv.schema_id, new_type, new_schema, new_fields) {
+                    return .Ok(false)
+                }
+            }
+            i += 1
+        }
+        return .Ok(true)
+    }
+    if schema_view_by_id(r, ver.schema_id) is .None {
+        return .Err(RegistryError.SchemaNotFound { id: ver.schema_id })
+    }
+    .Ok(schema_compatible_cached(r, base, ver.schema_id, new_type, new_schema, new_fields))
+}
+
+priv fn json_extract_value_raw(body: str, field: str) -> Option<str> {
+    let .Some(i) = fast_value_start(body, field) else { return .None }
+    let d: [u8] = body
+    if i >= d.len() { return .None }
+    if d[i] == 34u8 {
+        let .Some(pair) = decode_json_string_from(body, i + 1) else { return .None }
+        return .Some(pair.0)
+    }
+    let .Some(end) = fast_scan_value_end(body, i) else { return .None }
+    if end > d.len() || i > end { return .None }
+    .Some(body[i..end].trim().clone())
+}
+
+@overflow(wrap)
+priv fn contains_quoted_null(s: str) -> bool {
+    let d: [u8] = s
+    let n = d.len()
+    if n < 6 { return false }
+    let limit = n - 6
+    let i: u64 = 0
+    while i <= limit {
+        if d[i] == 34u8 && d[i + 1] == 110u8 && d[i + 2] == 117u8 && d[i + 3] == 108u8 && d[i + 4] == 108u8 && d[i + 5] == 34u8 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn avro_type_nullable(type_name: str) -> bool {
+    let t = type_name.trim()
+    if t == "null" { return true }
+    if t.starts_with("[") {
+        return contains_quoted_null(t)
+    }
+    false
+}
+
+@inline(never)
+priv fn parse_avro_field(obj: str) -> Option<SchemaFieldInfo> {
+    let .Some(name) = fast_extract_string(obj, "name") else { return .None }
+    let type_name = json_extract_value_raw(obj, "type") ?? ""
+    let has_default = fast_has_key(obj, "default")
+    .Some(SchemaFieldInfo {
+        name: name,
+        type_name: type_name,
+        has_default: has_default,
+        optional: has_default || avro_type_nullable(type_name),
+    })
+}
+
+@inline(never)
+priv fn parse_avro_field_at(schema: str, start: u64, end: u64) -> Option<SchemaFieldInfo> {
+    parse_avro_field(schema[start..end])
+}
+
+@inline(never)
+priv fn push_schema_field(mut out: Vec<SchemaFieldInfo>, move f: SchemaFieldInfo) {
+    out.push(f)
+}
+
+@inline(never)
+priv fn avro_extract_fields(schema: str) -> Vec<SchemaFieldInfo> {
+    let out: Vec<SchemaFieldInfo> = []
+    let .Some(start) = fast_value_start(schema, "fields") else { return out }
+    let d: [u8] = schema
+    let n = d.len()
+    if start >= n || d[start] != 91u8 { return out }
+    let i = start + 1
+    while i < n {
+        i = fast_skip_ws(schema, i)
+        if i >= n { break }
+        let c = d[i]
+        if c == 93u8 { break }
+        if c == 44u8 { i += 1; continue }
+        if c == 123u8 {
+            match fast_scan_value_end(schema, i) {
+                .Some(end) => {
+                    if parse_avro_field_at(schema, i, end) is .Some(f) { push_schema_field(mut out, f) }
+                    i = end
+                }
+                .None => break,
+            }
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+@inline(never)
+priv fn push_proto_byte(mut b: std.bytes.Bytes, x: u8) {
+    b.push_byte(x)
+}
+
+@inline(never)
+priv fn bytes_into_str_checked(move b: std.bytes.Bytes) -> str {
+    b.into_str_lossy()
+}
+
+@inline(never)
+priv fn append_bytes_byte(mut out: std.bytes.Bytes, c: u8) {
+    out.push_byte(c)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn append_bytes_text(mut out: std.bytes.Bytes, s: str) {
+    let n = s.len()
+    if n == 0 { return }
+    out.with_vec(|mut v| {
+        let old = v.len()
+        let new_len = old + n
+        v.resize_u8(new_len, 0u8)
+        let items: [u8] = v.view_of_mut()
+        let d: [u8] = s
+        if new_len <= items.len() {
+            let i: u64 = 0
+            while i < n {
+                items[old + i] = d[i]
+                i += 1
+            }
+        }
+    })
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn append_json_quoted(mut out: std.bytes.Bytes, s: str) {
+    append_bytes_byte(mut out, 34u8)
+    let d: [u8] = s
+    let n = d.len()
+    let i: u64 = 0
+    while i < n {
+        let c = d[i]
+        if c == 34u8 || c == 92u8 || c < 32u8 {
+            if c == 34u8 {
+                append_bytes_text(mut out, "\\\"")
+            } else if c == 92u8 {
+                append_bytes_text(mut out, "\\\\")
+            } else if c == 8u8 {
+                append_bytes_text(mut out, "\\b")
+            } else if c == 12u8 {
+                append_bytes_text(mut out, "\\f")
+            } else if c == 10u8 {
+                append_bytes_text(mut out, "\\n")
+            } else if c == 13u8 {
+                append_bytes_text(mut out, "\\r")
+            } else if c == 9u8 {
+                append_bytes_text(mut out, "\\t")
+            } else {
+                append_bytes_text(mut out, "\\u00")
+                let v = c.to_u32()
+                let hi = (v >> 4u32) & 15u32
+                let lo = v & 15u32
+                append_bytes_byte(mut out, if hi < 10u32 { (48u32 + hi).to_u8() } else { (87u32 + hi).to_u8() })
+                append_bytes_byte(mut out, if lo < 10u32 { (48u32 + lo).to_u8() } else { (87u32 + lo).to_u8() })
+            }
+        } else {
+            append_bytes_byte(mut out, c)
+        }
+        i += 1
+    }
+    append_bytes_byte(mut out, 34u8)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn strip_proto_comments(schema: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(schema.len() + 4)
+    let d: [u8] = schema
+    let n = d.len()
+    let i: u64 = 0
+    while i < n {
+        let c = d[i]
+        if c == 47u8 && i + 1 < n && d[i + 1] == 47u8 {
+            i += 2
+            while i < n && d[i] != 10u8 { i += 1 }
+            push_proto_byte(mut b, 32u8)
+        } else if c == 47u8 && i + 1 < n && d[i + 1] == 42u8 {
+            i += 2
+            while i + 1 < n && !(d[i] == 42u8 && d[i + 1] == 47u8) { i += 1 }
+            if i + 1 < n { i += 2 } else { i = n }
+            push_proto_byte(mut b, 32u8)
+        } else if c == 34u8 {
+            push_proto_byte(mut b, c)
+            i += 1
+            while i < n {
+                let sc = d[i]
+                push_proto_byte(mut b, sc)
+                i += 1
+                if sc == 92u8 && i < n {
+                    push_proto_byte(mut b, d[i])
+                    i += 1
+                } else if sc == 34u8 {
+                    break
+                }
+            }
+        } else {
+            push_proto_byte(mut b, c)
+            i += 1
+        }
+    }
+    bytes_into_str_checked(move b)
+}
+
+priv fn is_proto_declaration(word: str) -> bool {
+    if word == "syntax" || word == "edition" || word == "editions" { return true }
+    if word == "package" || word == "import" || word == "option" { return true }
+    if word == "message" || word == "enum" || word == "service" || word == "extend" { return true }
+    if word == "rpc" || word == "oneof" || word == "group" || word == "extensions" { return true }
+    if word == "reserved" || word == "returns" { return true }
+    false
+}
+
+@overflow(wrap)
+priv fn proto_eq_pos(s: str) -> Option<u64> {
+    let d: [u8] = s
+    let n = d.len()
+    let i: u64 = 0
+    while i < n {
+        if d[i] == 61u8 { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn parse_proto_field(stmt: str) -> Option<SchemaFieldInfo> {
+    let s = stmt.trim()
+    if s.is_empty() { return .None }
+    let sd: [u8] = s
+    let sn = sd.len()
+    let first_end: u64 = 0
+    while first_end < sn {
+        let c = sd[first_end]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 61u8 { break }
+        first_end += 1
+    }
+    let first = s[0..first_end]
+    if first.is_empty() || is_proto_declaration(first) { return .None }
+    let .Some(eq) = proto_eq_pos(s) else { return .None }
+    let prefix = s[0..eq].trim()
+    let toks = std.text.split_whitespace(prefix)
+    if toks.len() < 2 { return .None }
+    let name = toks[toks.len() - 1].clone()
+    if name.contains("(") || name.contains(")") { return .None }
+    let start_tok: u64 = if toks.len() > 2 && (toks[0] == "optional" || toks[0] == "required" || toks[0] == "repeated") { 1u64 } else { 0u64 }
+    if start_tok + 1 >= toks.len() { return .None }
+    let type_parts = toks.slice(start_tok, toks.len() - 1)
+    let type_name = std.text.join(type_parts, " ")
+    if type_name.is_empty() { return .None }
+    .Some(SchemaFieldInfo {
+        name: name,
+        type_name: type_name,
+        has_default: true,
+        optional: true,
+    })
+}
+
+@inline(never)
+priv fn parse_proto_field_at(clean: str, start: u64, end: u64) -> Option<SchemaFieldInfo> {
+    if start > end || end > clean.len() { return .None }
+    parse_proto_field(clean[start..end])
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn protobuf_extract_fields(schema: str) -> Vec<SchemaFieldInfo> {
+    let out: Vec<SchemaFieldInfo> = []
+    let clean = strip_proto_comments(schema)
+    let d: [u8] = clean
+    let n = d.len()
+    let stmt_start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = d[i]
+        if c == 59u8 || c == 123u8 || c == 125u8 {
+            if parse_proto_field_at(clean, stmt_start, i) is .Some(f) { push_schema_field(mut out, f) }
+            stmt_start = i + 1
+        }
+        i += 1
+    }
+    if parse_proto_field_at(clean, stmt_start, n) is .Some(f) { push_schema_field(mut out, f) }
+    out
+}
+
+@inline(never)
+priv fn parse_json_schema_property(schema: str, key_start: u64, key_end: u64, val_start: u64, val_end: u64) -> SchemaFieldInfo {
+    let name = plain_token(schema[key_start..key_end])
+    let type_name = json_extract_value_raw(schema[val_start..val_end], "type") ?? ""
+    SchemaFieldInfo { name: name, type_name: type_name, has_default: true, optional: true }
+}
+
+@inline(never)
+priv fn json_schema_mark_required(mut fields: Vec<SchemaFieldInfo>, req_name: str) {
+    let fi: u64 = 0
+    while fi < fields.len() {
+        if fields[fi].name == req_name {
+            fields[fi].optional = false
+            fields[fi].has_default = false
+        }
+        fi += 1
+    }
+}
+
+@inline(never)
+priv fn json_schema_mark_required_at(mut fields: Vec<SchemaFieldInfo>, schema: str, start: u64, end: u64) {
+    json_schema_mark_required(mut fields, plain_token(schema[start..end]))
+}
+
+@inline(never)
+priv fn json_schema_extract_fields(schema: str) -> Vec<SchemaFieldInfo> {
+    let out: Vec<SchemaFieldInfo> = []
+    let d: [u8] = schema
+    let n = d.len()
+    let .Some(start) = fast_value_start(schema, "properties") else { return out }
+    if start >= n || d[start] != 123u8 { return out }
+    let i = start + 1
+    while i < n {
+        i = fast_skip_ws(schema, i)
+        if i >= n { break }
+        let c = d[i]
+        if c == 125u8 { break }
+        if c == 44u8 || c != 34u8 { i += 1; continue }
+        let key_end = match fast_scan_value_end(schema, i) { .Some(e) => e, .None => break }
+        let colon = fast_skip_ws(schema, key_end)
+        if colon >= n || d[colon] != 58u8 { break }
+        let val_start = fast_skip_ws(schema, colon + 1)
+        let val_end = match fast_scan_value_end(schema, val_start) { .Some(e) => e, .None => break }
+        push_schema_field(mut out, parse_json_schema_property(schema, i, key_end, val_start, val_end))
+        i = val_end
+    }
+    if fast_value_start(schema, "required") is .Some(ri) {
+        if ri < n && d[ri] == 91u8 {
+            let k = ri + 1
+            while k < n {
+                k = fast_skip_ws(schema, k)
+                if k >= n { break }
+                let c2 = d[k]
+                if c2 == 93u8 { break }
+                if c2 == 44u8 || c2 != 34u8 { k += 1; continue }
+                let e = match fast_scan_value_end(schema, k) { .Some(x) => x, .None => break }
+                json_schema_mark_required_at(mut out, schema, k, e)
+                k = e
+            }
+        }
+    }
+    out
+}
+
+@inline(never)
+priv fn extract_schema_fields_valid(schema_type: SchemaType, schema: str) -> Vec<SchemaFieldInfo> {
+    match schema_type {
+        .Avro => avro_extract_fields(schema),
+        .Protobuf => protobuf_extract_fields(schema),
+        .Json => json_schema_extract_fields(schema),
+    }
+}
+
+@inline(never)
+pub fn extract_schema_fields(schema_type: SchemaType, schema: str) -> Vec<SchemaFieldInfo> {
+    if schema_type != .Protobuf && !is_valid_json(schema) { return [] }
+    extract_schema_fields_valid(schema_type, schema)
+}
+
+@overflow(wrap)
+priv fn field_type_matches(old_t: str, new_t: str) -> bool {
+    if old_t.is_empty() || new_t.is_empty() { return true }
+    let a: [u8] = old_t
+    let b: [u8] = new_t
+    let na = a.len()
+    let nb = b.len()
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < na || j < nb {
+        while i < na && fast_ws(a[i]) { i += 1 }
+        while j < nb && fast_ws(b[j]) { j += 1 }
+        if i >= na || j >= nb { break }
+        if a[i] != b[j] { return false }
+        i += 1
+        j += 1
+    }
+    while i < na && fast_ws(a[i]) { i += 1 }
+    while j < nb && fast_ws(b[j]) { j += 1 }
+    return i >= na && j >= nb
+}
+
+@inline(never)
+priv fn field_index(fields: [SchemaFieldInfo], name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < fields.len() {
+        if fields[i].name == name { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn fields_compatible(
+    base: CompatibilityMode,
+    old_schema: str,
+    old_fields: [SchemaFieldInfo],
+    new_schema: str,
+    new_fields: [SchemaFieldInfo],
+) -> bool {
+    if old_fields.len() == 0 && new_fields.len() == 0 {
+        return old_schema.trim() == new_schema.trim()
+    }
+    let check_added = base is CompatibilityMode.Backward || base is CompatibilityMode.Full
+    let check_removed = base is CompatibilityMode.Forward || base is CompatibilityMode.Full
+    if check_removed {
+        let i: u64 = 0
+        while i < old_fields.len() {
+            let of = old_fields[i]
+            if field_index(new_fields, of.name) is .None && !of.has_default { return false }
+            i += 1
+        }
+    }
+    if check_added {
+        let j: u64 = 0
+        while j < new_fields.len() {
+            let nf = new_fields[j]
+            if field_index(old_fields, nf.name) is .None && !nf.has_default { return false }
+            j += 1
+        }
+    }
+    let k: u64 = 0
+    while k < old_fields.len() {
+        let of = old_fields[k]
+        if field_index(new_fields, of.name) is .Some(idx) {
+            if idx >= new_fields.len() { return false }
+            let nf = new_fields[idx]
+            if !field_type_matches(of.type_name, nf.type_name) { return false }
+            if check_added && of.has_default && !nf.has_default { return false }
+            if check_removed && !of.has_default && nf.has_default { return false }
+        }
+        k += 1
+    }
+    true
+}
+
+@inline(never)
+priv fn schema_compatible_cached(
+    r: SchemaRegistry,
+    base: CompatibilityMode,
+    old_id: u64,
+    new_type: SchemaType,
+    new_schema: str,
+    new_fields: [SchemaFieldInfo],
+) -> bool {
+    if base is CompatibilityMode.None { return true }
+    let .Some(old) = schema_view_by_id(r, old_id) else { return false }
+    if old.schema_type != new_type { return false }
+    if old.parsed_fields is .Some(cached) {
+        return fields_compatible(base, old.schema, cached.view_of(), new_schema, new_fields)
+    }
+    let old_fields = extract_schema_fields_valid(old.schema_type, old.schema)
+    fields_compatible(base, old.schema, old_fields, new_schema, new_fields)
+}
+
+pub fn is_schema_compatible(
+    mode: CompatibilityMode,
+    old_type: SchemaType,
+    old_schema: str,
+    new_type: SchemaType,
+    new_schema: str,
+) -> bool {
+    let base = compatibility_base(mode)
+    if base is CompatibilityMode.None { return true }
+    if old_type != new_type { return false }
+    let old_fields = extract_schema_fields(old_type, old_schema)
+    let new_fields = extract_schema_fields(new_type, new_schema)
+    fields_compatible(base, old_schema, old_fields, new_schema, new_fields)
+}
+
+@inline(never)
+priv fn registry_message(prefix: str, value: str, suffix: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(prefix.len() + value.len() + suffix.len())
+    append_bytes_text(mut b, prefix)
+    append_bytes_text(mut b, value)
+    append_bytes_text(mut b, suffix)
+    bytes_into_str_checked(move b)
+}
+
+@inline(never)
+priv fn registry_u64_message(prefix: str, value: u64, suffix: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(prefix.len() + suffix.len() + 32)
+    append_bytes_text(mut b, prefix)
+    b.push_u64(value)
+    append_bytes_text(mut b, suffix)
+    bytes_into_str_checked(move b)
+}
+
+@inline(never)
+priv fn registry_error_reply(e: RegistryError) -> HttpReply {
+    match e {
+        .Incompatible { message } => json_error_reply(409u16, 409, message),
+        .InvalidSchema { message } => json_error_reply(422u16, 42201, message),
+        .InvalidSchemaType { name } => json_error_reply(422u16, 42202, registry_message("Unsupported schema type: ", name, "")),
+        .InvalidCompatibility { name } => json_error_reply(422u16, 42203, registry_message("Unsupported compatibility level: ", name, "")),
+        .SubjectNotFound { subject } => json_error_reply(404u16, 40401, registry_message("Subject '", subject, "' not found.")),
+        .VersionNotFound { subject, version } => {
+            let head = registry_message("Version ", version, " not found for subject '")
+            json_error_reply(404u16, 40402, registry_message(head, subject, "'."))
+        },
+        .SchemaNotFound { id } => json_error_reply(404u16, 40403, registry_u64_message("Schema ", id, " not found.")),
+    }
+}
+
+@inline(never)
+priv fn parse_schema_body(body: str) -> Result<(str, SchemaType), RegistryError> {
+    let t = body.trim()
+    if t.is_empty() {
+        return .Err(RegistryError.InvalidSchema { message: "request body must contain a schema" })
+    }
+    let starts_obj = t.byte(0) == 123u8
+    let starts_arr = t.byte(0) == 91u8
+    let starts_str = t.byte(0) == 34u8
+    if (starts_obj || starts_arr || starts_str) && !is_valid_json(t) {
+        return .Err(RegistryError.InvalidSchema { message: "request body must be valid JSON" })
+    }
+    let schema = if starts_obj && fast_value_start(t, "schema") is .Some(_) {
+        let .Some(s) = fast_extract_string(t, "schema") else {
+            return .Err(RegistryError.InvalidSchema { message: "schema must be a string" })
+        }
+        s
+    } else {
+        if starts_obj && fast_has_key(t, "schemaType") {
+            return .Err(RegistryError.InvalidSchema { message: "schema field is required" })
+        }
+        t.clone()
+    }
+    if schema.trim().is_empty() {
+        return .Err(RegistryError.InvalidSchema { message: "schema must not be empty" })
+    }
+    let type_text = if starts_obj && fast_value_start(t, "schemaType") is .Some(_) {
+        match fast_extract_string(t, "schemaType") {
+            .Some(s) => s,
+            .None => {
+                let raw = json_extract_value_raw(t, "schemaType") ?? ""
+                return .Err(RegistryError.InvalidSchemaType { name: raw })
+            }
+        }
+    } else {
+        "AVRO"
+    }
+    let .Some(st) = parse_schema_type(type_text) else {
+        return .Err(RegistryError.InvalidSchemaType { name: type_text })
+    }
+    .Ok((schema, st))
+}
+
+@inline(never)
+priv fn parse_compat_body(body: str) -> Option<CompatibilityMode> {
+    let t = body.trim()
+    let object_ok = t.starts_with("{") && is_valid_json(t)
+    let text = if object_ok {
+        match fast_extract_string(t, "compatibility") {
+            .Some(s) => s,
+            .None => match fast_extract_string(t, "compatibilityLevel") {
+                .Some(s) => s,
+                .None => plain_token(t),
+            },
+        }
+    } else {
+        plain_token(body)
+    };
+    parse_compatibility_mode(text)
+}
+
+@inline(never)
+priv fn compat_reply(field: str, mode: CompatibilityMode) -> HttpReply {
+    let b = std.bytes.Bytes.with_capacity(field.len() + 48)
+    append_bytes_byte(mut b, 123u8)
+    append_json_quoted(mut b, field)
+    append_bytes_byte(mut b, 58u8)
+    append_json_quoted(mut b, compatibility_mode_name(mode))
+    append_bytes_byte(mut b, 125u8)
+    HttpReply.json(200u16, bytes_into_str_checked(move b))
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn json_subjects_reply(names: Vec<str>) -> HttpReply {
+    let cap: u64 = 2
+    let ci: u64 = 0
+    while ci < names.len() {
+        cap += names[ci].len() * 6 + 3
+        if ci > 0 { cap += 1 }
+        ci += 1
+    }
+    let b = std.bytes.Bytes.with_capacity(cap)
+    append_bytes_byte(mut b, 91u8)
+    let i: u64 = 0
+    while i < names.len() {
+        if i > 0 { append_bytes_byte(mut b, 44u8) }
+        append_json_quoted(mut b, names[i])
+        i += 1
+    }
+    append_bytes_byte(mut b, 93u8)
+    HttpReply.json(200u16, bytes_into_str_checked(move b))
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn json_versions_reply(versions: Vec<u32>) -> HttpReply {
+    let b = std.bytes.Bytes.with_capacity(4 + versions.len() * 12)
+    append_bytes_byte(mut b, 91u8)
+    let i: u64 = 0
+    while i < versions.len() {
+        if i > 0 { append_bytes_byte(mut b, 44u8) }
+        b.push_u64(versions[i].to_u64())
+        i += 1
+    }
+    append_bytes_byte(mut b, 93u8)
+    HttpReply.json(200u16, bytes_into_str_checked(move b))
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn subject_versions_reply(versions: Vec<SubjectVersion>) -> HttpReply {
+    let b = std.bytes.Bytes.with_capacity(4 + versions.len() * 12)
+    append_bytes_byte(mut b, 91u8)
+    let i: u64 = 0
+    while i < versions.len() {
+        if i > 0 { append_bytes_byte(mut b, 44u8) }
+        b.push_u64(versions[i].version.to_u64())
+        i += 1
+    }
+    append_bytes_byte(mut b, 93u8)
+    HttpReply.json(200u16, bytes_into_str_checked(move b))
+}
+
+@inline(never)
+priv fn version_number_reply(version: u32) -> HttpReply {
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_u64(version.to_u64())
+    HttpReply.json(200u16, bytes_into_str_checked(move b))
+}
+
+@inline(never)
+priv fn register_reply(id: u64) -> HttpReply {
+    let b = std.bytes.Bytes.with_capacity(32)
+    append_bytes_text(mut b, "{\"id\":")
+    b.push_u64(id)
+    append_bytes_byte(mut b, 125u8)
+    HttpReply.json(200u16, bytes_into_str_checked(move b))
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn schema_record_json(subject: str, version: u32, rec: SchemaRecord) -> str {
+    let cap: u64 = 128 + subject.len() * 6 + rec.schema.len() * 6
+    let b = std.bytes.Bytes.with_capacity(cap)
+    append_bytes_text(mut b, "{\"subject\":")
+    append_json_quoted(mut b, subject)
+    append_bytes_text(mut b, ",\"version\":")
+    b.push_u64(version.to_u64())
+    append_bytes_text(mut b, ",\"id\":")
+    b.push_u64(rec.id)
+    append_bytes_text(mut b, ",\"schema\":")
+    append_json_quoted(mut b, rec.schema)
+    append_bytes_text(mut b, ",\"schemaType\":")
+    append_json_quoted(mut b, schema_type_name(rec.schema_type))
+    append_bytes_byte(mut b, 125u8)
+    bytes_into_str_checked(move b)
+}
+
+@overflow(wrap)
+priv fn schema_find_byte(s: str, target: u8) -> Option<u64> {
+    let d: [u8] = s
+    let n = d.len()
+    let i: u64 = 0
+    while i < n {
+        if d[i] == target { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn bytes_range_str(s: str, start: u64, end: u64) -> str {
+    let d: [u8] = s
+    let n = d.len()
+    if start >= end || end > n { return "" }
+    let b = std.bytes.Bytes.with_capacity(end - start)
+    let i: u64 = start
+    while i < end {
+        append_bytes_byte(mut b, d[i])
+        i += 1
+    }
+    bytes_into_str_checked(move b)
+}
+
+@inline(never)
+priv fn push_path_segment(mut out: Vec<str>, move seg: str) {
+    out.push(seg)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn schema_path_segments(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let raw = if schema_find_byte(path, 63u8) is .Some(q) {
+        bytes_range_str(path, 0, q)
+    } else {
+        path.clone()
+    }
+    let part = raw.trim()
+    let d: [u8] = part
+    let n = d.len()
+    let start: u64 = 0
+    while start < n && d[start] == 47u8 { start += 1 }
+    let end = n
+    while end > start && d[end - 1] == 47u8 { end -= 1 }
+    if start >= end { return out }
+    let i = start
+    let seg_start = start
+    while i < end {
+        if d[i] == 47u8 {
+            if i > seg_start {
+                push_path_segment(mut out, bytes_range_str(part, seg_start, i))
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    if seg_start < end {
+        push_path_segment(mut out, bytes_range_str(part, seg_start, end))
+    }
+    out
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn query_part_truthy(part: str, key: str) -> bool {
+    let eq = schema_find_byte(part, 61u8)
+    let kraw = if eq is .Some(p) { bytes_range_str(part, 0, p) } else { part.clone() }
+    if percent_decode(kraw) != key { return false }
+    if eq is .Some(p) {
+        let vraw = bytes_range_str(part, p + 1, part.len())
+        let val = std.text.ascii_lower_str(percent_decode(vraw).trim())
+        return val == "true" || val == "1" || val == "yes"
+    }
+    true
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn query_param_truthy(path: str, key: str) -> bool {
+    let .Some(qpos) = schema_find_byte(path, 63u8) else { return false }
+    let query = bytes_range_str(path, qpos + 1, path.len())
+    let d: [u8] = query
+    let n = d.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if d[i] == 38u8 {
+            if i > start {
+                let part = bytes_range_str(query, start, i)
+                if query_part_truthy(part, key) { return true }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < n {
+        let part = bytes_range_str(query, start, n)
+        if query_part_truthy(part, key) { return true }
+    }
+    false
+}
+
+@inline(never)
+priv fn handle_subjects_list(r: SchemaRegistry, m: str) -> HttpReply {
+    if m != "GET" { return method_not_allowed_reply() }
+    json_subjects_reply(r.list_subjects())
+}
+
+@inline(never)
+priv fn handle_subject_delete(mut r: SchemaRegistry, m: str, subject: str, permanent: bool) -> HttpReply {
+    if m != "DELETE" { return not_found_reply("Subject route not found") }
+    match r.delete_subject(subject, permanent) {
+        .Ok(versions) => json_versions_reply(versions),
+        .Err(e) => registry_error_reply(e),
+    }
+}
+
+@inline(never)
+priv fn handle_subject_versions(mut r: SchemaRegistry, m: str, subject: str, body: str) -> HttpReply {
+    if m == "GET" {
+        let .Some(subj) = r.subjects.get_view_str(subject) else {
+            return registry_error_reply(RegistryError.SubjectNotFound { subject: subject.clone() })
+        }
+        if subj.versions.len() == 0 {
+            return registry_error_reply(RegistryError.SubjectNotFound { subject: subject.clone() })
+        }
+        return subject_versions_reply(subj.versions)
+    }
+    if m == "POST" {
+        let parsed = match parse_schema_body(body) {
+            .Ok(p) => p,
+            .Err(e) => return registry_error_reply(e),
+        }
+        match r.register(subject, parsed.1, parsed.0) {
+            .Ok(id) => return register_reply(id),
+            .Err(e) => return registry_error_reply(e),
+        }
+    }
+    method_not_allowed_reply()
+}
+
+@inline(never)
+priv fn handle_subject_version(mut r: SchemaRegistry, m: str, subject: str, ver_seg: str, permanent: bool) -> HttpReply {
+    let ver_text = percent_decode(ver_seg)
+    if m == "GET" {
+        let ver = match r.resolve_version(subject, ver_text) {
+            .Ok(v) => v,
+            .Err(e) => return registry_error_reply(e),
+        }
+        let .Some(rec) = r.schema_by_id(ver.schema_id) else {
+            return registry_error_reply(RegistryError.SchemaNotFound { id: ver.schema_id })
+        }
+        return HttpReply.json(200u16, schema_record_json(subject, ver.version, rec))
+    }
+    if m == "DELETE" {
+        match r.delete_version(subject, ver_text, permanent) {
+            .Ok(version) => return version_number_reply(version),
+            .Err(e) => return registry_error_reply(e),
+        }
+    }
+    method_not_allowed_reply()
+}
+
+@inline(never)
+priv fn handle_subjects_route(mut r: SchemaRegistry, m: str, segs: Vec<str>, body: str, permanent: bool) -> HttpReply {
+    if segs.len() == 1 {
+        return handle_subjects_list(r, m)
+    }
+    if segs.len() >= 2 {
+        let subject = percent_decode(segs[1])
+        if segs.len() == 2 {
+            return handle_subject_delete(mut r, m, subject, permanent)
+        }
+        if segs.len() == 3 && segs[2] == "versions" {
+            return handle_subject_versions(mut r, m, subject, body)
+        }
+        if segs.len() == 4 && segs[2] == "versions" {
+            return handle_subject_version(mut r, m, subject, segs[3], permanent)
+        }
+    }
+    not_found_reply("Subject route not found")
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn handle_schemas_route(r: SchemaRegistry, segs: Vec<str>) -> HttpReply {
+    if segs.len() < 3 {
+        return json_error_reply(404u16, 40403, "Invalid schema id")
+    }
+    let id_text = percent_decode(segs[2])
+    let .Some(id) = parse_u64_str(id_text) else {
+        return json_error_reply(404u16, 40403, "Invalid schema id")
+    }
+    let .Some(rec) = r.schema_by_id(id) else {
+        return registry_error_reply(RegistryError.SchemaNotFound { id: id })
+    }
+    let b = std.bytes.Bytes.with_capacity(96 + rec.schema.len() * 6)
+    append_bytes_text(mut b, "{\"schema\":")
+    append_json_quoted(mut b, rec.schema)
+    append_bytes_text(mut b, ",\"schemaType\":")
+    append_json_quoted(mut b, schema_type_name(rec.schema_type))
+    append_bytes_byte(mut b, 125u8)
+    HttpReply.json(200u16, bytes_into_str_checked(move b))
+}
+
+@inline(never)
+priv fn handle_config_route(mut r: SchemaRegistry, m: str, segs: Vec<str>, body: str) -> HttpReply {
+    if segs.len() == 1 {
+        if m == "GET" {
+            return compat_reply("compatibilityLevel", r.global_compat)
+        }
+        if m == "PUT" {
+            let .Some(mode) = parse_compat_body(body) else {
+                return registry_error_reply(RegistryError.InvalidCompatibility { name: plain_token(body) })
+            }
+            r.global_compat = mode
+            return compat_reply("compatibility", mode)
+        }
+        return method_not_allowed_reply()
+    }
+    if segs.len() == 2 {
+        let subject = percent_decode(segs[1])
+        if m == "GET" {
+            return compat_reply("compatibilityLevel", r.effective_compatibility(subject))
+        }
+        if m == "PUT" {
+            let .Some(mode) = parse_compat_body(body) else {
+                return registry_error_reply(RegistryError.InvalidCompatibility { name: plain_token(body) })
+            }
+            r.set_subject_compatibility(subject, mode)
+            return compat_reply("compatibility", mode)
+        }
+        if m == "DELETE" {
+            let _removed = r.subject_compat.remove(subject)
+            return compat_reply("compatibility", r.effective_compatibility(subject))
+        }
+        return method_not_allowed_reply()
+    }
+    not_found_reply("Config route not found")
+}
+
+@inline(never)
+priv fn handle_compatibility_route(r: SchemaRegistry, segs: Vec<str>, body: str) -> HttpReply {
+    if segs.len() < 5 {
+        return not_found_reply("Schema registry route not found")
+    }
+    let subject = percent_decode(segs[2])
+    let ver_text = percent_decode(segs[4])
+    let parsed = match parse_schema_body(body) {
+        .Ok(p) => p,
+        .Err(e) => return registry_error_reply(e),
+    }
+    match r.check_compatible(subject, ver_text, parsed.1, parsed.0) {
+        .Ok(ok) => {
+            let val = if ok { "true" } else { "false" }
+            HttpReply.json(200u16, "{\"is_compatible\":$val}")
+        }
+        .Err(e) => registry_error_reply(e),
+    }
+}
+
+pub fn SchemaRegistry.handle_http(mut r: SchemaRegistry, method: str, path: str, body: str) -> HttpReply {
+    let m = std.text.ascii_upper_str(method.trim())
+    let segs = schema_path_segments(path)
+    if segs.len() == 0 {
+        return not_found_reply("Not found")
+    }
+    let first = segs[0]
+
+    if first == "subjects" {
+        let permanent = query_param_truthy(path, "permanent")
+        return handle_subjects_route(mut r, m, segs, body, permanent)
+    }
+
+    if first == "schemas" && segs.len() == 3 && segs[1] == "ids" {
+        if m != "GET" { return method_not_allowed_reply() }
+        return handle_schemas_route(r, segs)
+    }
+
+    if first == "config" {
+        return handle_config_route(mut r, m, segs, body)
+    }
+
+    if first == "compatibility" && segs.len() == 5 && segs[1] == "subjects" && segs[3] == "versions" {
+        if m != "POST" { return method_not_allowed_reply() }
+        return handle_compatibility_route(r, segs, body)
+    }
+
+    not_found_reply("Schema registry route not found")
+}
+
+pub fn handle_schema_http(mut reg: SchemaRegistry, method: str, path: str, body: str) -> HttpReply {
+    reg.handle_http(method, path, body)
+}
+
+priv fn result_id(r: Result<u64, RegistryError>) -> u64 {
+    match r {
+        .Ok(x) => x,
+        .Err(_) => 0,
+    }
+}
+
+test "schema registration versions ids and dedup" {
+    let reg = SchemaRegistry.new()
+    let s1 = "{\"type\":\"record\",\"name\":\"User\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"}]}"
+    let s2 = "{\"type\":\"record\",\"name\":\"User\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"email\",\"type\":\"string\",\"default\":\"\"}]}"
+
+    let id1 = result_id(reg.register("users-value", .Avro, s1))
+    assert id1 == 1
+    let id2 = result_id(reg.register("users-value", .Avro, s2))
+    assert id2 == 2
+    assert reg.schema_count() == 2
+    assert reg.subject_count() == 1
+
+    let id2b = result_id(reg.register("users-value", .Avro, s2))
+    assert id2b == 2
+    let subj = reg.subject("users-value") ?? SchemaSubject { name: "", versions: [] }
+    assert subj.versions.len() == 2
+    assert subj.versions[0].version == 1 && subj.versions[0].schema_id == 1
+    assert subj.versions[1].version == 2 && subj.versions[1].schema_id == 2
+
+    let id_other = result_id(reg.register("audit-value", .Avro, s1))
+    assert id_other == 1
+    assert reg.schema_count() == 2
+    assert reg.subject_count() == 2
+    let audit = reg.subject("audit-value") ?? SchemaSubject { name: "", versions: [] }
+    assert audit.versions.len() == 1 && audit.versions[0].schema_id == 1
+}
+
+test "schema compatibility backward forward full and none" {
+    let old = "{\"type\":\"record\",\"name\":\"U\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"}]}"
+    let added_required = "{\"type\":\"record\",\"name\":\"U\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"email\",\"type\":\"string\"}]}"
+    let added_default = "{\"type\":\"record\",\"name\":\"U\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"email\",\"type\":\"string\",\"default\":\"\"}]}"
+    let removed = "{\"type\":\"record\",\"name\":\"U\",\"fields\":[]}"
+    let changed_type = "{\"type\":\"record\",\"name\":\"U\",\"fields\":[{\"name\":\"id\",\"type\":\"string\"}]}"
+
+    assert !is_schema_compatible(.Backward, .Avro, old, .Avro, added_required)
+    assert is_schema_compatible(.Backward, .Avro, old, .Avro, added_default)
+    assert is_schema_compatible(.Backward, .Avro, old, .Avro, removed)
+    assert !is_schema_compatible(.Backward, .Avro, old, .Avro, changed_type)
+
+    assert is_schema_compatible(.Forward, .Avro, old, .Avro, added_required)
+    assert !is_schema_compatible(.Forward, .Avro, old, .Avro, removed)
+    assert is_schema_compatible(.Forward, .Avro, old, .Avro, added_default)
+
+    assert !is_schema_compatible(.Full, .Avro, old, .Avro, added_required)
+    assert is_schema_compatible(.Full, .Avro, old, .Avro, added_default)
+    assert !is_schema_compatible(.Full, .Avro, old, .Avro, removed)
+
+    assert is_schema_compatible(CompatibilityMode.None, .Avro, old, .Avro, changed_type)
+    assert !is_schema_compatible(.Backward, .Avro, old, .Json, added_default)
+}
+
+test "schema registry enforces compatibility and config overrides" {
+    let reg = SchemaRegistry.new()
+    let old = "{\"type\":\"record\",\"name\":\"Order\",\"fields\":[{\"name\":\"id\",\"type\":\"long\"}]}"
+    let added_req = "{\"type\":\"record\",\"name\":\"Order\",\"fields\":[{\"name\":\"id\",\"type\":\"long\"},{\"name\":\"total\",\"type\":\"double\"}]}"
+    let added_def = "{\"type\":\"record\",\"name\":\"Order\",\"fields\":[{\"name\":\"id\",\"type\":\"long\"},{\"name\":\"total\",\"type\":\"double\",\"default\":0.0}]}"
+
+    assert result_id(reg.register("orders-value", .Avro, old)) == 1
+    let bad = reg.register("orders-value", .Avro, added_req)
+    assert bad.is_err()
+    assert reg.schema_count() == 1
+    assert result_id(reg.register("orders-value", .Avro, added_def)) == 2
+
+    reg.set_subject_compatibility("orders-value", CompatibilityMode.None)
+    assert reg.effective_compatibility("orders-value") is CompatibilityMode.None
+    assert reg.effective_compatibility("other") is CompatibilityMode.Backward
+    let changed = "{\"type\":\"record\",\"name\":\"Order\",\"fields\":[{\"name\":\"id\",\"type\":\"string\"}]}"
+    assert result_id(reg.register("orders-value", .Avro, changed)) == 3
+
+    reg.set_global_compatibility(.Forward)
+    assert reg.effective_compatibility("other") is CompatibilityMode.Forward
+    let other = "{\"type\":\"record\",\"name\":\"O\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"}]}"
+    let other2 = "{\"type\":\"record\",\"name\":\"O\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"x\",\"type\":\"string\"}]}"
+    assert result_id(reg.register("generic", .Avro, other)) == 4
+    assert result_id(reg.register("generic", .Avro, other2)) == 5
+}
+
+test "schema registry http routes" {
+    let reg = SchemaRegistry.new()
+    let s1 = "{\"type\":\"record\",\"name\":\"User\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"}]}"
+    let s2 = "{\"type\":\"record\",\"name\":\"User\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"email\",\"type\":\"string\",\"default\":\"\"}]}"
+    let body1 = "{\"schema\":${json_quote(s1)}}"
+    let body2 = "{\"schema\":${json_quote(s2)},\"schemaType\":\"AVRO\"}"
+
+    let empty = handle_schema_http(mut reg, "GET", "/subjects", "")
+    assert empty.status == 200 && empty.body == "[]"
+
+    let r1 = reg.handle_http("POST", "/subjects/users-value/versions", body1)
+    assert r1.status == 200 && r1.body == "{\"id\":1}"
+    let r2 = reg.handle_http("POST", "/subjects/users-value/versions", body2)
+    assert r2.status == 200 && r2.body == "{\"id\":2}"
+
+    let subjects = reg.handle_http("GET", "/subjects", "")
+    assert subjects.body == "[\"users-value\"]"
+    let versions = reg.handle_http("GET", "/subjects/users-value/versions", "")
+    assert versions.body == "[1,2]"
+
+    let v1 = reg.handle_http("GET", "/subjects/users-value/versions/1", "")
+    assert v1.status == 200
+    assert v1.body.contains("\"subject\":\"users-value\"")
+    assert v1.body.contains("\"version\":1")
+    assert v1.body.contains("\"id\":1")
+    assert v1.body.contains("\"schemaType\":\"AVRO\"")
+
+    let latest = reg.handle_http("GET", "/subjects/users-value/versions/latest", "")
+    assert latest.status == 200 && latest.body.contains("\"version\":2") && latest.body.contains("\"id\":2")
+
+    let missing_ver = reg.handle_http("GET", "/subjects/users-value/versions/9", "")
+    assert missing_ver.status == 404 && missing_ver.body.contains("40402")
+    let missing_subj = reg.handle_http("GET", "/subjects/nope/versions", "")
+    assert missing_subj.status == 404 && missing_subj.body.contains("40401")
+
+    let by_id = reg.handle_http("GET", "/schemas/ids/2", "")
+    assert by_id.status == 200 && by_id.body.contains("\"schemaType\":\"AVRO\"")
+    assert by_id.body.contains(json_escape(s2))
+    let by_id_missing = reg.handle_http("GET", "/schemas/ids/99", "")
+    assert by_id_missing.status == 404 && by_id_missing.body.contains("40403")
+
+    let bad_schema = "{\"type\":\"record\",\"name\":\"User\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"age\",\"type\":\"int\"}]}"
+    let bad_body = "{\"schema\":${json_quote(bad_schema)}}"
+    let conflict = reg.handle_http("POST", "/subjects/users-value/versions", bad_body)
+    assert conflict.status == 409 && conflict.body.contains("incompatible")
+
+    let compat_ok = reg.handle_http("POST", "/compatibility/subjects/users-value/versions/latest", body2)
+    assert compat_ok.status == 200 && compat_ok.body == "{\"is_compatible\":true}"
+    let compat_bad = reg.handle_http("POST", "/compatibility/subjects/users-value/versions/latest", bad_body)
+    assert compat_bad.status == 200 && compat_bad.body == "{\"is_compatible\":false}"
+    let compat_missing = reg.handle_http("POST", "/compatibility/subjects/nope/versions/latest", body1)
+    assert compat_missing.status == 404
+
+    let cfg = reg.handle_http("GET", "/config", "")
+    assert cfg.status == 200 && cfg.body == "{\"compatibilityLevel\":\"BACKWARD\"}"
+    let put_cfg = reg.handle_http("PUT", "/config", "{\"compatibility\":\"FULL\"}")
+    assert put_cfg.status == 200 && put_cfg.body == "{\"compatibility\":\"FULL\"}"
+    let cfg2 = reg.handle_http("GET", "/config", "")
+    assert cfg2.body == "{\"compatibilityLevel\":\"FULL\"}"
+    let put_subj = reg.handle_http("PUT", "/config/users-value", "{\"compatibility\":\"NONE\"}")
+    assert put_subj.status == 200 && put_subj.body == "{\"compatibility\":\"NONE\"}"
+    let get_subj = reg.handle_http("GET", "/config/users-value", "")
+    assert get_subj.body == "{\"compatibilityLevel\":\"NONE\"}"
+    let get_default = reg.handle_http("GET", "/config/other-value", "")
+    assert get_default.body == "{\"compatibilityLevel\":\"FULL\"}"
+    let bad_cfg = reg.handle_http("PUT", "/config", "{\"compatibility\":\"BOGUS\"}")
+    assert bad_cfg.status == 422
+
+    let bad_body_resp = reg.handle_http("POST", "/subjects/broken/versions", "{\"schema\":\"\"}")
+    assert bad_body_resp.status == 422
+    let bad_type = reg.handle_http("POST", "/subjects/broken/versions", "{\"schema\":\"x\",\"schemaType\":\"THRIFT\"}")
+    assert bad_type.status == 422
+
+    let unknown = reg.handle_http("GET", "/nope", "")
+    assert unknown.status == 404
+}
+
+test "protobuf and json schema field extraction compatibility" {
+    let pb1 = "syntax = \"proto3\";\nmessage User {\n  string id = 1;\n  string email = 2;\n}\n"
+    let pb2 = "syntax = \"proto3\";\nmessage User {\n  string id = 1;\n  string email = 2;\n  string name = 3;\n}\n"
+    assert is_schema_compatible(.Backward, .Protobuf, pb1, .Protobuf, pb2)
+    assert is_schema_compatible(.Forward, .Protobuf, pb1, .Protobuf, pb2)
+    assert is_schema_compatible(.Full, .Protobuf, pb1, .Protobuf, pb2)
+    let pb_fields = extract_schema_fields(.Protobuf, pb1)
+    assert pb_fields.len() == 2
+
+    let js1 = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}},\"required\":[\"id\"]}"
+    let js2 = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"email\":{\"type\":\"string\"}},\"required\":[\"id\",\"email\"]}"
+    let js3 = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"email\":{\"type\":\"string\"}},\"required\":[\"id\"]}"
+    assert !is_schema_compatible(.Backward, .Json, js1, .Json, js2)
+    assert is_schema_compatible(.Backward, .Json, js1, .Json, js3)
+    assert is_schema_compatible(.Forward, .Json, js1, .Json, js2)
+    assert !is_schema_compatible(.Forward, .Json, js2, .Json, js3)
+    assert extract_schema_fields(.Json, js1).len() == 1
+}
+
+test "schema compatibility handles default changes and json property types" {
+    let old = "{\"type\":\"record\",\"name\":\"U\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"}]}"
+    let with_default = "{\"type\":\"record\",\"name\":\"U\",\"fields\":[{\"name\":\"id\",\"type\":\"int\",\"default\":0}]}"
+    assert is_schema_compatible(.Backward, .Avro, old, .Avro, with_default)
+    assert !is_schema_compatible(.Forward, .Avro, old, .Avro, with_default)
+    assert !is_schema_compatible(.Full, .Avro, old, .Avro, with_default)
+    assert !is_schema_compatible(.Backward, .Avro, with_default, .Avro, old)
+    assert is_schema_compatible(.Forward, .Avro, with_default, .Avro, old)
+
+    let js_int = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}},\"required\":[\"id\"]}"
+    let js_str = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}"
+    assert !is_schema_compatible(.Backward, .Json, js_int, .Json, js_str)
+    assert !is_schema_compatible(.Forward, .Json, js_int, .Json, js_str)
+    let js_fields = extract_schema_fields(.Json, js_int)
+    assert js_fields.len() == 1 && js_fields[0].type_name == "integer"
+}
+
+test "avro field default detection ignores nested keys and null detection is exact" {
+    let nested = "{\"type\":\"record\",\"name\":\"O\",\"fields\":[{\"name\":\"child\",\"type\":{\"type\":\"record\",\"name\":\"R\",\"fields\":[{\"name\":\"default\",\"type\":\"string\"}]}}]}"
+    let fields = extract_schema_fields(.Avro, nested)
+    assert fields.len() == 1
+    assert fields[0].name == "child"
+    assert !fields[0].has_default
+    assert !fields[0].optional
+
+    let nullable = "{\"type\":\"record\",\"name\":\"N\",\"fields\":[{\"name\":\"a\",\"type\":[\"null\",\"string\"]},{\"name\":\"b\",\"type\":\"null_value\"}]}"
+    let nf = extract_schema_fields(.Avro, nullable)
+    assert nf.len() == 2
+    assert nf[0].optional
+    assert !nf[1].optional
+}
+
+test "protobuf extraction handles single lines comments and labels" {
+    let one_line = "syntax = \"proto3\"; message User { optional string id = 1; repeated int32 tags = 2; }"
+    let fields = extract_schema_fields(.Protobuf, one_line)
+    assert fields.len() == 2
+    assert fields[0].name == "id" && fields[0].type_name == "string"
+    assert fields[1].name == "tags" && fields[1].type_name == "int32"
+
+    let commented = "/* string ghost = 9; */\nmessage User {\n  // int phantom = 8;\n  map<string, int32> attrs = 3;\n}\n"
+    let cf = extract_schema_fields(.Protobuf, commented)
+    assert cf.len() == 1
+    assert cf[0].name == "attrs"
+    assert cf[0].type_name == "map<string, int32>"
+
+    let pb_a = "message M { string id = 1; }"
+    let pb_b = "message M { optional string id = 1; string extra = 2; }"
+    assert is_schema_compatible(.Backward, .Protobuf, pb_a, .Protobuf, pb_b)
+}
+
+test "schema registry compatibility uses empty subject override and http method statuses" {
+    let reg = SchemaRegistry.new()
+    reg.set_subject_compatibility("", CompatibilityMode.None)
+    let old = "{\"type\":\"record\",\"name\":\"U\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"}]}"
+    let changed = "{\"type\":\"record\",\"name\":\"U\",\"fields\":[{\"name\":\"id\",\"type\":\"string\"}]}"
+    assert result_id(reg.register("", .Avro, old)) == 1
+    assert result_id(reg.register("", .Avro, changed)) == 2
+
+    let reg2 = SchemaRegistry.new()
+    let s = "{\"type\":\"record\",\"name\":\"U\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"}]}"
+    let body = "{\"schema\":${json_quote(s)}}"
+    assert reg2.handle_http("POST", "/subjects/u/versions", body).status == 200
+    assert reg2.handle_http("POST", "/subjects", "").status == 405
+    assert reg2.handle_http("GET", "/subjects/u/versions/1", "").status == 200
+    assert reg2.handle_http("DELETE", "/subjects/u/versions/1", "").status == 200
+    assert reg2.handle_http("POST", "/subjects/u/versions/1", "").status == 405
+    assert reg2.handle_http("POST", "/schemas/ids/1", "").status == 405
+    assert reg2.handle_http("GET", "/schemas/ids/%31", "").status == 200
+    assert reg2.handle_http("PATCH", "/config", "").status == 405
+    assert reg2.handle_http("GET", "/config/u", "").status == 200
+    assert reg2.handle_http("POST", "/config/u", "").status == 405
+    assert reg2.handle_http("GET", "/compatibility/subjects/u/versions/latest", "").status == 405
+    assert reg2.handle_http("POST", "/subjects/x/versions", "{\"schema\":123}").status == 422
+}
+
+test "schema registry transitive compatibility modes and parsing" {
+    assert parse_compatibility_mode("BACKWARD_TRANSITIVE") is .Some(CompatibilityMode.BackwardTransitive)
+    assert parse_compatibility_mode("forward_transitive") is .Some(CompatibilityMode.ForwardTransitive)
+    assert parse_compatibility_mode(" FULL_TRANSITIVE ") is .Some(CompatibilityMode.FullTransitive)
+    assert compatibility_mode_name(.BackwardTransitive) == "BACKWARD_TRANSITIVE"
+    assert compatibility_mode_name(.ForwardTransitive) == "FORWARD_TRANSITIVE"
+    assert compatibility_mode_name(.FullTransitive) == "FULL_TRANSITIVE"
+    assert parse_compatibility_mode("BOGUS") is .None
+
+    let reg = SchemaRegistry.new()
+    let v1 = "{\"type\":\"record\",\"name\":\"U\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"}]}"
+    let v2 = "{\"type\":\"record\",\"name\":\"U\",\"fields\":[]}"
+    let v3 = "{\"type\":\"record\",\"name\":\"U\",\"fields\":[{\"name\":\"id\",\"type\":\"int\",\"default\":0}]}"
+    assert result_id(reg.register("u-value", .Avro, v1)) == 1
+    reg.set_subject_compatibility("u-value", CompatibilityMode.None)
+    assert result_id(reg.register("u-value", .Avro, v2)) == 2
+    reg.set_subject_compatibility("u-value", .FullTransitive)
+    assert reg.register("u-value", .Avro, v3).is_err()
+    assert reg.check_compatible("u-value", "latest", .Avro, v3) == .Ok(false)
+    assert reg.check_compatible("u-value", "1", .Avro, v3) == .Ok(false)
+    assert reg.schema_count() == 2
+
+    let reg2 = SchemaRegistry.new()
+    let old = "{\"type\":\"record\",\"name\":\"O\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"}]}"
+    let added = "{\"type\":\"record\",\"name\":\"O\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"x\",\"type\":\"string\",\"default\":\"\"}]}"
+    let added_req = "{\"type\":\"record\",\"name\":\"O\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"x\",\"type\":\"string\"}]}"
+    reg2.set_global_compatibility(.BackwardTransitive)
+    assert result_id(reg2.register("o-value", .Avro, old)) == 1
+    assert result_id(reg2.register("o-value", .Avro, added)) == 2
+    assert reg2.register("o-value", .Avro, added_req).is_err()
+    let cfg = reg2.handle_http("PUT", "/config/o-value", "{\"compatibility\":\"FULL_TRANSITIVE\"}")
+    assert cfg.status == 200 && cfg.body.contains("FULL_TRANSITIVE")
+    assert reg2.handle_http("GET", "/config/o-value", "").body.contains("FULL_TRANSITIVE")
+}
+
+test "schema registry soft and hard subject deletion" {
+    let reg = SchemaRegistry.new()
+    let s1 = "{\"type\":\"record\",\"name\":\"U\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"}]}"
+    let s2 = "{\"type\":\"record\",\"name\":\"U\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"email\",\"type\":\"string\",\"default\":\"\"}]}"
+    let body1 = "{\"schema\":${json_quote(s1)}}"
+    let body2 = "{\"schema\":${json_quote(s2)}}"
+    assert reg.handle_http("POST", "/subjects/users-value/versions", body1).status == 200
+    assert reg.handle_http("POST", "/subjects/users-value/versions", body2).status == 200
+    assert reg.handle_http("GET", "/subjects", "").body == "[\"users-value\"]"
+
+    let soft = reg.handle_http("DELETE", "/subjects/users-value", "")
+    assert soft.status == 200 && soft.body == "[1,2]"
+    assert reg.handle_http("GET", "/subjects/users-value/versions", "").status == 404
+    assert reg.handle_http("GET", "/subjects", "").body == "[]"
+    assert reg.handle_http("GET", "/schemas/ids/1", "").status == 200
+    assert reg.handle_http("GET", "/schemas/ids/2", "").status == 200
+    assert reg.schema_count() == 2
+    let hard = reg.handle_http("DELETE", "/subjects/users-value?permanent=true", "")
+    assert hard.status == 200 && hard.body == "[1,2]"
+    assert reg.handle_http("GET", "/schemas/ids/1", "").status == 404
+    assert reg.handle_http("GET", "/schemas/ids/2", "").status == 404
+    assert reg.schema_count() == 0
+    assert reg.handle_http("DELETE", "/subjects/users-value?permanent=true", "").status == 404
+
+    let reg3 = SchemaRegistry.new()
+    assert reg3.register("revive-value", .Avro, s1) == .Ok(1)
+    assert reg3.register("revive-value", .Avro, s2) == .Ok(2)
+    assert reg3.handle_http("DELETE", "/subjects/revive-value", "").body == "[1,2]"
+    assert reg3.register("revive-value", .Avro, s1) == .Ok(1)
+    let revived = reg3.subject("revive-value") ?? SchemaSubject { name: "", versions: [] }
+    assert revived.versions.len() == 1 && revived.versions[0].version == 1 && revived.versions[0].schema_id == 1
+
+    let reg2 = SchemaRegistry.new()
+    let shared = "{\"type\":\"record\",\"name\":\"S\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"}]}"
+    assert reg2.register("a-value", .Avro, shared) == .Ok(1)
+    assert reg2.register("b-value", .Avro, shared) == .Ok(1)
+    let h = reg2.handle_http("DELETE", "/subjects/a-value?permanent=true", "")
+    assert h.status == 200
+    assert reg2.handle_http("GET", "/schemas/ids/1", "").status == 200
+    assert reg2.register("a-value", .Avro, shared) == .Ok(1)
+    assert reg2.handle_http("DELETE", "/subjects/b-value?permanent=true", "").status == 200
+    assert reg2.handle_http("GET", "/schemas/ids/1", "").status == 200
+}
+test "schema registry rejects invalid payloads and validates schema kinds" {
+    let reg = SchemaRegistry.new()
+    let bad_json = reg.handle_http("POST", "/subjects/x/versions", "{\"schema\":")
+    assert bad_json.status == 422 && bad_json.body.contains("42201")
+    let bad_avro = reg.handle_http("POST", "/subjects/x/versions", "{\"schema\":\"{\\\"type\\\":\\\"record\\\"}\"}")
+    assert bad_avro.status == 422
+    let bad_avro_json = reg.handle_http("POST", "/subjects/x/versions", "{\"schema\":\"not-json\"}")
+    assert bad_avro_json.status == 422
+    let bad_proto = reg.handle_http("POST", "/subjects/x/versions", "{\"schema\":\"not a protobuf schema\",\"schemaType\":\"PROTOBUF\"}")
+    assert bad_proto.status == 422
+    let bad_proto2 = reg.handle_http("POST", "/subjects/x/versions", "{\"schema\":\"message M { string id = 1;\",\"schemaType\":\"PROTOBUF\"}")
+    assert bad_proto2.status == 422
+    let bad_json_schema = reg.handle_http("POST", "/subjects/x/versions", "{\"schema\":\"{\\\"properties\\\":[]}\",\"schemaType\":\"JSON\"}")
+    assert bad_json_schema.status == 422
+    let bad_type_val = reg.handle_http("POST", "/subjects/x/versions", "{\"schema\":\"x\",\"schemaType\":123}")
+    assert bad_type_val.status == 422 && bad_type_val.body.contains("42202")
+    let bad_schema_val = reg.handle_http("POST", "/subjects/x/versions", "{\"schema\":123}")
+    assert bad_schema_val.status == 422 && bad_schema_val.body.contains("42201")
+    let empty_union = reg.handle_http("POST", "/subjects/x/versions", "{\"schema\":\"[ ]\"}")
+    assert empty_union.status == 422
+    assert reg.schema_count() == 0
+
+    let pb_schema = "syntax = \"proto3\";\nmessage User { string id = 1; }\n"
+    let pb_body = "{\"schema\":${json_quote(pb_schema)},\"schemaType\":\"PROTOBUF\"}"
+    let pb = reg.handle_http("POST", "/subjects/pb-value/versions", pb_body)
+    assert pb.status == 200 && pb.body == "{\"id\":1}"
+    let js_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}},\"required\":[\"id\"]}"
+    let js_body = "{\"schema\":${json_quote(js_schema)},\"schemaType\":\"JSON\"}"
+    let js = reg.handle_http("POST", "/subjects/js-value/versions", js_body)
+    assert js.status == 200 && js.body == "{\"id\":2}"
+    let dup = reg.handle_http("POST", "/subjects/js-copy/versions", js_body)
+    assert dup.status == 200 && dup.body == "{\"id\":2}"
+    assert reg.schema_count() == 2
+}

@@ -1,0 +1,596 @@
+namespace tailbird_proto
+
+@derive(Copy, Eq, Show)
+pub enum ProtoErrorKind {
+    Truncated,
+    InvalidVarint,
+    InvalidUtf8,
+    InvalidLength,
+    InvalidBool,
+    InvalidMagic,
+    CrcMismatch,
+    BatchTooShort,
+    BatchLengthMismatch,
+    RecordCountMismatch,
+    UnsupportedCompression,
+    UnsupportedApi,
+    UnsupportedVersion,
+    InvalidTaggedFields,
+    TrailingBytes,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProtoError {
+    pub kind: ProtoErrorKind
+    pub offset: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Uuid {
+    pub bytes: [u8; 16]
+}
+
+pub fn Uuid.zero() -> Uuid {
+    Uuid { bytes: b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" }
+}
+
+pub fn Uuid.from_bytes(bytes: [u8; 16]) -> Uuid {
+    Uuid { bytes }
+}
+
+pub fn Uuid.is_zero(u: Uuid) -> bool {
+    std.bytes.load_u64_be(u.bytes, 0) == 0 && std.bytes.load_u64_be(u.bytes, 8) == 0
+}
+
+@inline
+@overflow(wrap)
+pub fn zigzag_encode_i32(v: i32) -> u32 {
+    (v.to_u32() << 1) ^ (v >> 31).to_u32()
+}
+
+@inline
+@overflow(wrap)
+pub fn zigzag_decode_i32(v: u32) -> i32 {
+    let half: i32 = (v >> 1).to_i32()
+    let sign: i32 = (v & 1).to_i32()
+    half ^ (-sign)
+}
+
+@inline
+@overflow(wrap)
+pub fn zigzag_encode_i64(v: i64) -> u64 {
+    (v.to_u64() << 1) ^ (v >> 63).to_u64()
+}
+
+@inline
+@overflow(wrap)
+pub fn zigzag_decode_i64(v: u64) -> i64 {
+    let half: i64 = (v >> 1).to_i64()
+    let sign: i64 = (v & 1).to_i64()
+    half ^ (-sign)
+}
+
+@inline
+@overflow(wrap)
+priv fn uvarint_len(v: u64) -> u64 {
+    if v < 0x80 {
+        1
+    } else if v < 0x4000 {
+        2
+    } else {
+        let bits: u64 = 64u64 - (v | 1u64).leading_zeros()
+        ((bits + 6u64) * 9363u64) >> 16u64
+    }
+}
+
+@inline
+priv fn write_be_u32_at(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf.put_u32_be(off, v)
+}
+
+@inline
+priv fn read_be_u32_at(data: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_be(data, off)
+}
+
+@derive(Copy)
+pub struct WireReader {
+    data: [u8],
+    pos: u64
+}
+
+pub fn WireReader.new(data: [u8]) -> WireReader from { data } {
+    WireReader { data, pos: 0 }
+}
+
+@inline
+pub fn WireReader.pos(r: WireReader) -> u64 {
+    r.pos
+}
+
+@inline
+pub fn WireReader.remaining(r: WireReader) -> u64 {
+    r.data.len() - r.pos
+}
+
+@inline
+pub fn WireReader.is_empty(r: WireReader) -> bool {
+    r.pos == r.data.len()
+}
+
+@inline
+pub fn WireReader.skip(mut r: WireReader, n: u64) -> () fails { ProtoError } {
+    let at: u64 = r.pos
+    if n > r.data.len() - at { fail ProtoError { kind: .Truncated, offset: at } }
+    r.pos = at + n
+}
+
+@inline
+pub fn WireReader.read_u8(mut r: WireReader) -> u8 fails { ProtoError } {
+    let at: u64 = r.pos
+    if at >= r.data.len() { fail ProtoError { kind: .Truncated, offset: at } }
+    r.pos = at + 1
+    r.data[at]
+}
+
+@inline
+pub fn WireReader.read_i8(mut r: WireReader) -> i8 fails { ProtoError } {
+    r.read_u8()?.to_i8()
+}
+
+@inline
+pub fn WireReader.read_u16(mut r: WireReader) -> u16 fails { ProtoError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 2 { fail ProtoError { kind: .Truncated, offset: at } }
+    r.pos = at + 2
+    std.bytes.load_u16_be(r.data, at)
+}
+
+@inline
+pub fn WireReader.read_i16(mut r: WireReader) -> i16 fails { ProtoError } {
+    r.read_u16()?.to_i16()
+}
+
+@inline
+pub fn WireReader.read_u32(mut r: WireReader) -> u32 fails { ProtoError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 4 { fail ProtoError { kind: .Truncated, offset: at } }
+    r.pos = at + 4
+    std.bytes.load_u32_be(r.data, at)
+}
+
+@inline
+pub fn WireReader.read_i32(mut r: WireReader) -> i32 fails { ProtoError } {
+    r.read_u32()?.to_i32()
+}
+
+@inline
+pub fn WireReader.read_u64(mut r: WireReader) -> u64 fails { ProtoError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 8 { fail ProtoError { kind: .Truncated, offset: at } }
+    r.pos = at + 8
+    std.bytes.load_u64_be(r.data, at)
+}
+
+@inline
+pub fn WireReader.read_i64(mut r: WireReader) -> i64 fails { ProtoError } {
+    r.read_u64()?.to_i64()
+}
+
+pub fn WireReader.read_bool(mut r: WireReader) -> bool fails { ProtoError } {
+    let at: u64 = r.pos
+    if at >= r.data.len() { fail ProtoError { kind: .Truncated, offset: at } }
+    let b: u8 = r.data[at]
+    if b == 0 { r.pos = at + 1; return false }
+    if b == 1 { r.pos = at + 1; return true }
+    fail ProtoError { kind: .InvalidBool, offset: at }
+}
+
+@inline
+pub fn WireReader.read_uvarint32(mut r: WireReader) -> u32 fails { ProtoError } {
+    let at: u64 = r.pos
+    let n: u64 = r.data.len()
+    if at >= n { fail ProtoError { kind: .Truncated, offset: at } }
+    let b0: u8 = r.data[at]
+    if b0 < 0x80 {
+        r.pos = at + 1
+        return b0.to_u32()
+    }
+    let result: u32 = (b0 & 0x7f).to_u32()
+    if at + 1 >= n { fail ProtoError { kind: .Truncated, offset: at + 1 } }
+    let b1: u8 = r.data[at + 1]
+    if b1 < 0x80 {
+        r.pos = at + 2
+        return result | (b1.to_u32() << 7)
+    }
+    let r1: u32 = result | ((b1 & 0x7f).to_u32() << 7)
+    if at + 2 >= n { fail ProtoError { kind: .Truncated, offset: at + 2 } }
+    let b2: u8 = r.data[at + 2]
+    if b2 < 0x80 {
+        r.pos = at + 3
+        return r1 | (b2.to_u32() << 14)
+    }
+    let r2: u32 = r1 | ((b2 & 0x7f).to_u32() << 14)
+    if at + 3 >= n { fail ProtoError { kind: .Truncated, offset: at + 3 } }
+    let b3: u8 = r.data[at + 3]
+    if b3 < 0x80 {
+        r.pos = at + 4
+        return r2 | (b3.to_u32() << 21)
+    }
+    let r3: u32 = r2 | ((b3 & 0x7f).to_u32() << 21)
+    if at + 4 >= n { fail ProtoError { kind: .Truncated, offset: at + 4 } }
+    let b4: u8 = r.data[at + 4]
+    if b4 > 0x0f { fail ProtoError { kind: .InvalidVarint, offset: at } }
+    r.pos = at + 5
+    r3 | (b4.to_u32() << 28)
+}
+
+@inline
+@overflow(wrap)
+pub fn WireReader.read_uvarint64(mut r: WireReader) -> u64 fails { ProtoError } {
+    let at: u64 = r.pos
+    let n: u64 = r.data.len()
+    if at >= n { fail ProtoError { kind: .Truncated, offset: at } }
+    let b0: u8 = r.data[at]
+    if b0 < 0x80 {
+        r.pos = at + 1
+        return b0.to_u64()
+    }
+    if at + 1 >= n { fail ProtoError { kind: .Truncated, offset: at + 1 } }
+    let b1: u8 = r.data[at + 1]
+    let result0: u64 = (b0 & 0x7f).to_u64()
+    if b1 < 0x80 {
+        r.pos = at + 2
+        return result0 | (b1.to_u64() << 7)
+    }
+    let res: u64 = result0 | ((b1 & 0x7f).to_u64() << 7)
+    let p: u64 = at + 2
+    let shift: u64 = 14
+    while shift < 63 {
+        if p >= n { fail ProtoError { kind: .Truncated, offset: p } }
+        let b: u8 = r.data[p]
+        p += 1
+        res |= (b & 0x7f).to_u64() << shift
+        if b < 0x80 {
+            r.pos = p
+            return res
+        }
+        shift += 7
+    }
+    if p >= n { fail ProtoError { kind: .Truncated, offset: p } }
+    let b9: u8 = r.data[p]
+    if b9 > 0x01 { fail ProtoError { kind: .InvalidVarint, offset: at } }
+    r.pos = p + 1
+    res | (b9.to_u64() << 63)
+}
+
+@inline
+pub fn WireReader.read_zigzag_i32(mut r: WireReader) -> i32 fails { ProtoError } {
+    zigzag_decode_i32(r.read_uvarint32()?)
+}
+
+@inline
+pub fn WireReader.read_zigzag_i64(mut r: WireReader) -> i64 fails { ProtoError } {
+    zigzag_decode_i64(r.read_uvarint64()?)
+}
+
+pub fn WireReader.read_raw_vec(mut r: WireReader, n: u64) -> Vec<u8> fails { ProtoError } {
+    let at: u64 = r.pos
+    if n > r.data.len() - at { fail ProtoError { kind: .Truncated, offset: at } }
+    let out: Vec<u8> = std.slice.to_vec(r.data[at..at + n])
+    r.pos = at + n
+    out
+}
+
+priv fn wire_read_utf8(mut r: WireReader, n: u64, at: u64) -> str fails { ProtoError } {
+    let start: u64 = r.pos
+    if n > r.data.len() - start { fail ProtoError { kind: .Truncated, offset: at } }
+    r.pos = start + n
+    let s = try { std.text.from_utf8_slice(r.data[start..start + n])? } catch {
+        _ => { fail ProtoError { kind: .InvalidUtf8, offset: at } }
+    }
+    s
+}
+
+pub fn WireReader.read_string(mut r: WireReader) -> str fails { ProtoError } {
+    let at: u64 = r.pos
+    let n: i16 = r.read_i16()?
+    if n < 0 { fail ProtoError { kind: .InvalidLength, offset: at } }
+    wire_read_utf8(mut r, n.to_u64(), at)?
+}
+
+pub fn WireReader.read_nullable_string(mut r: WireReader) -> Option<str> fails { ProtoError } {
+    let at: u64 = r.pos
+    let n: i16 = r.read_i16()?
+    if n == -1 { return .None }
+    if n < -1 { fail ProtoError { kind: .InvalidLength, offset: at } }
+    .Some(wire_read_utf8(mut r, n.to_u64(), at)?)
+}
+
+pub fn WireReader.read_compact_string(mut r: WireReader) -> str fails { ProtoError } {
+    let at: u64 = r.pos
+    let n: u32 = r.read_uvarint32()?
+    if n == 0 { fail ProtoError { kind: .InvalidLength, offset: at } }
+    wire_read_utf8(mut r, (n - 1).to_u64(), at)?
+}
+
+pub fn WireReader.read_compact_nullable_string(mut r: WireReader) -> Option<str> fails { ProtoError } {
+    let at: u64 = r.pos
+    let n: u32 = r.read_uvarint32()?
+    if n == 0 { return .None }
+    .Some(wire_read_utf8(mut r, (n - 1).to_u64(), at)?)
+}
+
+pub fn WireReader.read_bytes(mut r: WireReader) -> Vec<u8> fails { ProtoError } {
+    let at: u64 = r.pos
+    let n: i32 = r.read_i32()?
+    if n < 0 { fail ProtoError { kind: .InvalidLength, offset: at } }
+    r.read_raw_vec(n.to_u64())?
+}
+
+pub fn WireReader.read_nullable_bytes(mut r: WireReader) -> Option<Vec<u8>> fails { ProtoError } {
+    let at: u64 = r.pos
+    let n: i32 = r.read_i32()?
+    if n == -1 { return .None }
+    if n < -1 { fail ProtoError { kind: .InvalidLength, offset: at } }
+    .Some(r.read_raw_vec(n.to_u64())?)
+}
+
+pub fn WireReader.read_compact_bytes(mut r: WireReader) -> Vec<u8> fails { ProtoError } {
+    let at: u64 = r.pos
+    let n: u32 = r.read_uvarint32()?
+    if n == 0 { fail ProtoError { kind: .InvalidLength, offset: at } }
+    r.read_raw_vec((n - 1).to_u64())?
+}
+
+pub fn WireReader.read_compact_nullable_bytes(mut r: WireReader) -> Option<Vec<u8>> fails { ProtoError } {
+    let n: u32 = r.read_uvarint32()?
+    if n == 0 { return .None }
+    .Some(r.read_raw_vec((n - 1).to_u64())?)
+}
+
+pub fn WireReader.read_uuid(mut r: WireReader) -> Uuid fails { ProtoError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 16 { fail ProtoError { kind: .Truncated, offset: at } }
+    let out: [u8; 16] = b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    let _ = std.slice.copy_from(mut out, r.data[at..at + 16])
+    r.pos = at + 16
+    Uuid { bytes: out }
+}
+
+pub fn skip_tagged_fields(mut r: WireReader) -> () fails { ProtoError } {
+    let count: u32 = r.read_uvarint32()?
+    if count != 0 {
+        let prev: u32 = 0
+        let first: bool = true
+        let i: u32 = 0
+        while i < count {
+            let tag_at: u64 = r.pos
+            let tag: u32 = r.read_uvarint32()?
+            if !first && tag <= prev {
+                fail ProtoError { kind: .InvalidTaggedFields, offset: tag_at }
+            }
+            let size: u32 = r.read_uvarint32()?
+            r.skip(size.to_u64())?
+            prev = tag
+            first = false
+            i += 1
+        }
+    }
+}
+
+pub struct WireWriter {
+    b: std.bytes.Bytes
+}
+
+pub fn WireWriter.new() -> WireWriter {
+    WireWriter { b: std.bytes.Bytes.new() }
+}
+
+pub fn WireWriter.with_capacity(cap: u64) -> WireWriter {
+    WireWriter { b: std.bytes.Bytes.with_capacity(cap) }
+}
+
+@inline
+pub fn WireWriter.into_vec(move w: WireWriter) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.b)
+}
+
+@inline
+pub fn WireWriter.write_u8(mut w: WireWriter, v: u8) {
+    w.b.push_byte(v)
+}
+
+@inline
+pub fn WireWriter.write_i8(mut w: WireWriter, v: i8) {
+    w.b.push_byte(v.to_u8())
+}
+
+@inline
+pub fn WireWriter.write_u16(mut w: WireWriter, v: u16) {
+    w.b.push_u16_be(v)
+}
+
+@inline
+pub fn WireWriter.write_i16(mut w: WireWriter, v: i16) {
+    w.b.push_u16_be(v.to_u16())
+}
+
+@inline
+pub fn WireWriter.write_u32(mut w: WireWriter, v: u32) {
+    w.b.push_u32_be(v)
+}
+
+@inline
+pub fn WireWriter.write_i32(mut w: WireWriter, v: i32) {
+    w.b.push_u32_be(v.to_u32())
+}
+
+@inline
+pub fn WireWriter.write_u64(mut w: WireWriter, v: u64) {
+    w.b.push_u64_be(v)
+}
+
+@inline
+pub fn WireWriter.write_i64(mut w: WireWriter, v: i64) {
+    w.b.push_u64_be(v.to_u64())
+}
+
+@inline
+pub fn WireWriter.write_bool(mut w: WireWriter, v: bool) {
+    w.b.push_byte(if v { 1 } else { 0 })
+}
+
+@inline
+@overflow(wrap)
+priv fn wire_push_uvarint32(mut w: WireWriter, value: u32) {
+    let v: u32 = value
+    while v >= 0x80 {
+        w.b.push_byte(((v & 0x7f) | 0x80).to_u8())
+        v >>= 7
+    }
+    w.b.push_byte(v.to_u8())
+}
+
+@inline
+@overflow(wrap)
+pub fn WireWriter.write_uvarint32(mut w: WireWriter, value: u32) {
+    if value < 0x80 {
+        w.b.push_byte(value.to_u8())
+    } else if value < 0x4000 {
+        let word: u16 = (0x80u32 | (value & 0x7fu32) | ((value & 0x3f80u32) << 1u32)).to_u16()
+        w.b.push_u16_le(word)
+    } else {
+        w.b.reserve(uvarint_len(value.to_u64()))
+        wire_push_uvarint32(mut w, value)
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn WireWriter.write_uvarint64(mut w: WireWriter, value: u64) {
+    if value < 0x80 {
+        w.b.push_byte(value.to_u8())
+    } else if value < 0x4000 {
+        let word: u16 = (0x80u64 | (value & 0x7fu64) | ((value & 0x3f80u64) << 1u64)).to_u16()
+        w.b.push_u16_le(word)
+    } else {
+        w.b.reserve(uvarint_len(value))
+        let v: u64 = value
+        while v >= 0x80 {
+            w.b.push_byte(((v & 0x7f) | 0x80).to_u8())
+            v >>= 7
+        }
+        w.b.push_byte(v.to_u8())
+    }
+}
+
+@inline
+pub fn WireWriter.write_zigzag_i32(mut w: WireWriter, v: i32) {
+    w.write_uvarint32(zigzag_encode_i32(v))
+}
+
+@inline
+pub fn WireWriter.write_zigzag_i64(mut w: WireWriter, v: i64) {
+    w.write_uvarint64(zigzag_encode_i64(v))
+}
+
+@inline
+pub fn WireWriter.write_raw(mut w: WireWriter, data: [u8]) {
+    w.b.push_bytes(data)
+}
+
+@inline
+priv fn wire_write_raw_str(mut w: WireWriter, s: str) {
+    w.b.push_str(s)
+}
+
+@inline
+pub fn WireWriter.write_string(mut w: WireWriter, s: str) {
+    w.b.reserve(2 + s.len())
+    w.write_i16(s.len().to_i16())
+    w.b.push_str(s)
+}
+
+@inline
+pub fn WireWriter.write_nullable_string(mut w: WireWriter, s: Option<str>) {
+    if s is .Some(v) {
+        w.write_string(v)
+    } else {
+        w.write_i16(-1)
+    }
+}
+
+@inline
+pub fn WireWriter.write_compact_string(mut w: WireWriter, s: str) {
+    let n: u64 = s.len() + 1
+    w.b.reserve(n + uvarint_len(n))
+    wire_push_uvarint32(mut w, n.to_u32())
+    w.b.push_str(s)
+}
+
+@inline
+pub fn WireWriter.write_compact_nullable_string(mut w: WireWriter, s: Option<str>) {
+    if s is .Some(v) {
+        w.write_compact_string(v)
+    } else {
+        w.b.push_byte(0)
+    }
+}
+
+@inline
+pub fn WireWriter.write_bytes(mut w: WireWriter, data: [u8]) {
+    w.b.reserve(4 + data.len())
+    w.write_i32(data.len().to_i32())
+    w.b.push_bytes(data)
+}
+
+@inline
+pub fn WireWriter.write_nullable_bytes(mut w: WireWriter, data: Option<Vec<u8>>) {
+    if data is .Some(v) {
+        w.write_bytes(v)
+    } else {
+        w.write_i32(-1)
+    }
+}
+
+@inline
+pub fn WireWriter.write_compact_bytes(mut w: WireWriter, data: [u8]) {
+    let n: u64 = data.len() + 1
+    w.b.reserve(n + uvarint_len(n))
+    wire_push_uvarint32(mut w, n.to_u32())
+    w.b.push_bytes(data)
+}
+
+@inline
+pub fn WireWriter.write_compact_nullable_bytes(mut w: WireWriter, data: Option<Vec<u8>>) {
+    if data is .Some(v) {
+        w.write_compact_bytes(v)
+    } else {
+        w.b.push_byte(0)
+    }
+}
+
+@inline
+pub fn WireWriter.write_uuid(mut w: WireWriter, u: Uuid) {
+    w.b.push_bytes(u.bytes)
+}
+
+@inline
+pub fn write_empty_tagged_fields(mut w: WireWriter) {
+    w.b.push_byte(0)
+}
+
+pub fn frame_encode(payload: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(payload.len() + 4)
+    b.push_u32_be(payload.len().to_u32())
+    b.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn frame_decode_len(header: [u8]) -> u32 fails { ProtoError } {
+    if header.len() < 4 { fail ProtoError { kind: .Truncated, offset: header.len() } }
+    let n: u32 = read_be_u32_at(header, 0)
+    if n > 2147483647 { fail ProtoError { kind: .InvalidLength, offset: 0 } }
+    n
+}

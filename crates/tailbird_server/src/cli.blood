@@ -1,0 +1,227 @@
+namespace tailbird_server
+
+fn say(s: str) -> () needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn usage_text() -> str {
+    "tailbird - Blood Kafka-compatible broker\n\nusage:\n  tailbird start [--host HOST] [--port 9092] [--http-port 8080] [--data-dir DIR] [--node-id 1] [--durable] [--sasl-user USER:PASS] [--require-auth]\n  tailbird storage check [--dir DIR]\n  tailbird storage move --from DIR --to DIR\n  tailbird sim [--seeds 100] [--ops 200] [--bug none|ack-before-flush|commit-old-term|drop-idempotence|premature-object-delete|allow-split-brain-commit]\n  tailbird version\n  tailbird help | --help | -h\n\nflags:\n  --require-auth  require SASL authentication before other Kafka APIs are allowed\n"
+}
+
+fn flag_present(args: Vec<str>, start: u64, flag: str) -> bool {
+    let i = start
+    while i < args.len() {
+        if args[i] == flag {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn flag_str(args: Vec<str>, start: u64, flag: str, alt: str, fallback: str) -> str {
+    let out = fallback.clone()
+    let i = start
+    while i + 1 < args.len() {
+        if args[i] == flag || (!alt.is_empty() && args[i] == alt) {
+            out = args[i + 1].clone()
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+fn flag_u64(args: Vec<str>, start: u64, flag: str, alt: str, fallback: u64) -> u64 {
+    let raw = flag_str(args, start, flag, alt, "")
+    if raw.is_empty() {
+        fallback
+    } else {
+        try { std.num.parse_u64(raw)? } catch { std.Malformed => fallback, std.Overflow => fallback }
+    }
+}
+
+pub fn parse_sasl_user_pair(spec: str) -> Option<(str, str)> {
+    let colon_opt: Option<u64> = try {
+        .Some(spec.find(":")?)
+    } catch {
+        std.NotFound => .None
+    }
+    if colon_opt is .Some(colon) {
+        if colon > 0 {
+            let user = spec[0..colon].clone()
+            let pass = spec[(colon + 1)..spec.len()].clone()
+            return .Some((user, pass))
+        }
+    }
+    .None
+}
+
+pub fn parse_sasl_users(args: Vec<str>, start: u64) -> Vec<(str, str)> {
+    let capacity: u64 = if args.len() > start { (args.len() - start) / 2 } else { 0 }
+    let users: Vec<(str, str)> = Vec.with_capacity(capacity)
+    let i = start
+    while i + 1 < args.len() {
+        if args[i] == "--sasl-user" {
+            if parse_sasl_user_pair(args[i + 1]) is .Some(pair) {
+                users.push(pair)
+            }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    users
+}
+
+fn parse_bug(name: str) -> tailbird_sim.PlantedBug {
+    let b = std.text.ascii_lower_str(name.trim())
+    if b == "ack-before-flush" || b == "ack_before_flush" { return .AckBeforeFlush }
+    if b == "commit-old-term" || b == "commit_old_term" { return .CommitOldTerm }
+    if b == "drop-idempotence" || b == "drop_idempotence" { return .DropIdempotence }
+    if b == "premature-object-delete" || b == "premature_object_delete" { return .PrematureObjectDelete }
+    if b == "allow-split-brain-commit" || b == "allow_split_brain_commit" { return .AllowSplitBrainCommit }
+    .None
+}
+
+fn cmd_start(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    if flag_present(args, 1, "--help") || flag_present(args, 1, "-h") {
+        say(usage_text())
+        return 0
+    }
+    let host = flag_str(args, 1, "--host", "", "127.0.0.1")
+    let kafka_port = flag_u64(args, 1, "--port", "--kafka-port", 9092).to_i32()
+    let http_port = flag_u64(args, 1, "--http-port", "", 8080).to_i32()
+    let data_dir = flag_str(args, 1, "--data-dir", "", "/tmp/tailbird-data")
+    let node_id = flag_u64(args, 1, "--node-id", "", 1).to_i32()
+    let durable = flag_present(args, 1, "--durable")
+    let require_auth = flag_present(args, 1, "--require-auth")
+    let sasl_users = parse_sasl_users(args, 1)
+    let config = tailbird_types.ClusterConfig {
+        cluster_id: "tailbird-cluster-1"
+        node_id: node_id
+        host: host.clone()
+        kafka_port: kafka_port
+        http_port: http_port
+        data_dir: data_dir
+    }
+    say("tailbird server listening on kafka=${host}:${kafka_port} http=${host}:${http_port}\n")
+    let ok: bool = try {
+        let state = if durable {
+            ServerState.open_durable(config)?
+        } else {
+            ServerState.new(config)
+        }
+        state.require_auth = require_auth
+        for entry in sasl_users {
+            let _ = register_sasl_user(mut state, entry.0, entry.1)
+        }
+        serve_state(config, move state)?
+        true
+    } catch {
+        std.sys.IoError { .. } => { say("tailbird server failed\n"); false }, std.Malformed => { say("tailbird server failed\n"); false }
+    }
+    if ok { 0 } else { 1 }
+}
+
+fn cmd_storage(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if flag_present(args, 1, "--help") || flag_present(args, 1, "-h") {
+        say(usage_text())
+        return 0
+    }
+    if args.len() < 2 {
+        say("usage: tailbird storage check [--dir DIR] | tailbird storage move --from DIR --to DIR\n")
+        return 2
+    }
+    let sub = args[1].clone()
+    if sub == "check" {
+        let dir = flag_str(args, 2, "--dir", "", "/tmp/tailbird-data")
+        let store = tailbird_storage.ObjectStore.from_disk(tailbird_storage.DiskObjectStore.new(dir))
+        let ok: bool = try {
+            tailbird_storage.storage_check(mut store)?
+        } catch {
+            err => {
+                say("storage check failed: ${err}\n")
+                false
+            }
+        }
+        if ok {
+            say("storage check ok\n")
+            0
+        } else {
+            1
+        }
+    } else if sub == "move" {
+        let from_dir = flag_str(args, 2, "--from", "", "")
+        let to_dir = flag_str(args, 2, "--to", "", "")
+        if from_dir.is_empty() || to_dir.is_empty() {
+            say("storage move requires --from DIR and --to DIR\n")
+            return 2
+        }
+        let source = tailbird_storage.ObjectStore.from_disk(tailbird_storage.DiskObjectStore.new(from_dir))
+        let dest = tailbird_storage.ObjectStore.from_disk(tailbird_storage.DiskObjectStore.new(to_dir))
+        let moved_opt: Option<u64> = try {
+            .Some(tailbird_storage.storage_move(mut source, mut dest)?)
+        } catch {
+            err => {
+                say("storage move failed: ${err}\n")
+                .None
+            }
+        }
+        let .Some(moved) = moved_opt else { return 1 }
+        say("storage move copied ${moved} objects\n")
+        0
+    } else {
+        say("unknown storage command: $sub\n")
+        2
+    }
+}
+
+fn cmd_sim(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if flag_present(args, 1, "--help") || flag_present(args, 1, "-h") {
+        say(usage_text())
+        return 0
+    }
+    let seeds = flag_u64(args, 1, "--seeds", "", 100)
+    let ops = flag_u64(args, 1, "--ops", "", 200)
+    let bug_name = flag_str(args, 1, "--bug", "", "none")
+    let report = tailbird_sim.run_suite(0, seeds, ops, parse_bug(bug_name))
+    let ok_text = if report.ok { "true" } else { "false" }
+    say("tailbird sim: seeds=${report.seeds} ops=${report.ops} bug=$bug_name total=${report.total} passed=${report.passed} failed=${report.failed} clean=${report.clean} violations=${report.violations} caught=${report.caught} hash=${report.hash} ok=$ok_text\n")
+    if report.violations > 0 || report.failed > 0 { 1 } else { 0 }
+}
+
+pub fn cli_main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    let args = std.os.args()
+    if args.len() < 1 {
+        say(usage_text())
+        return 0
+    }
+    let cmd = args[0].clone()
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+        say("tailbird ${version()}\n")
+        return 0
+    }
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        say(usage_text())
+        return 0
+    }
+    if cmd == "start" { return cmd_start(args) }
+    if cmd == "storage" { return cmd_storage(args) }
+    if cmd == "sim" { return cmd_sim(args) }
+    say("unknown command: $cmd\n")
+    say(usage_text())
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        cli_main()
+    }
+}

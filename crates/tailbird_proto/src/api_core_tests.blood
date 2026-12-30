@@ -1,0 +1,412 @@
+namespace tailbird_proto
+
+test "metadata v1 request response roundtrip" {
+    let rtopics: Vec<MetadataRequestTopic> = []
+    rtopics.push(MetadataRequestTopic { topic_id: Uuid.zero(), name: .Some("orders") })
+    let req = MetadataRequest { topics: .Some(rtopics), allow_auto_topic_creation: true }
+    assert req_ok(API_METADATA, 1, .Metadata(req))?
+
+    let brokers: Vec<MetadataResponseBroker> = []
+    brokers.push(MetadataResponseBroker { node_id: 1, host: "broker1", port: 9092, rack: .Some("rack-a") })
+    let parts: Vec<MetadataResponsePartition> = []
+    parts.push(MetadataResponsePartition {
+        error_code: 0
+        partition_index: 0
+        leader_id: 1
+        leader_epoch: -1
+        replica_nodes: i32s2(1, 2)
+        isr_nodes: i32s2(1, 2)
+        offline_replicas: []
+    })
+    let topics: Vec<MetadataResponseTopic> = []
+    topics.push(MetadataResponseTopic {
+        error_code: 0
+        name: .Some("orders")
+        topic_id: Uuid.zero()
+        is_internal: false
+        partitions: parts
+        topic_authorized_operations: -2147483648
+    })
+    let resp = MetadataResponse {
+        throttle_time_ms: 0
+        brokers
+        cluster_id: .None
+        controller_id: 3
+        topics
+        cluster_authorized_operations: -2147483648
+    }
+    assert resp_ok(API_METADATA, 1, .Metadata(resp))?
+}
+
+test "metadata v9 flexible roundtrip" {
+    let all = MetadataRequest {
+        topics: .None
+        allow_auto_topic_creation: false
+        include_cluster_authorized_operations: true
+        include_topic_authorized_operations: true
+    }
+    assert req_ok(API_METADATA, 9, .Metadata(all))?
+
+    let rtopics: Vec<MetadataRequestTopic> = []
+    rtopics.push(MetadataRequestTopic { topic_id: Uuid.zero(), name: .Some("t1") })
+    let req2 = MetadataRequest {
+        topics: .Some(rtopics)
+        allow_auto_topic_creation: true
+        include_cluster_authorized_operations: false
+        include_topic_authorized_operations: true
+    }
+    assert req_ok(API_METADATA, 9, .Metadata(req2))?
+
+    let brokers: Vec<MetadataResponseBroker> = []
+    brokers.push(MetadataResponseBroker { node_id: 2, host: "b2", port: 9093, rack: .None })
+    let parts: Vec<MetadataResponsePartition> = []
+    parts.push(MetadataResponsePartition {
+        error_code: 3
+        partition_index: 2
+        leader_id: 2
+        leader_epoch: 7
+        replica_nodes: i32s2(2, 3)
+        isr_nodes: i32s2(2, 3)
+        offline_replicas: i32s3(2, 3, 4)
+    })
+    let topics: Vec<MetadataResponseTopic> = []
+    topics.push(MetadataResponseTopic {
+        error_code: 0
+        name: .Some("t1")
+        topic_id: Uuid.zero()
+        is_internal: true
+        partitions: parts
+        topic_authorized_operations: 12345
+    })
+    let resp = MetadataResponse {
+        throttle_time_ms: 55
+        brokers
+        cluster_id: .Some("tailbird-cluster")
+        controller_id: 4
+        topics
+        cluster_authorized_operations: 54321
+    }
+    assert resp_ok(API_METADATA, 9, .Metadata(resp))?
+}
+
+test "metadata v12 topic ids and nullable names roundtrip" {
+    let rtopics: Vec<MetadataRequestTopic> = []
+    rtopics.push(MetadataRequestTopic { topic_id: sample_uuid(), name: .Some("t") })
+    rtopics.push(MetadataRequestTopic { topic_id: uuid2(), name: .None })
+    let req = MetadataRequest {
+        topics: .Some(rtopics)
+        allow_auto_topic_creation: true
+        include_cluster_authorized_operations: false
+        include_topic_authorized_operations: false
+    }
+    assert req_ok(API_METADATA, 12, .Metadata(req))?
+    assert req_ok(API_METADATA, 12, .Metadata(MetadataRequest { topics: .None, allow_auto_topic_creation: false }))?
+
+    let brokers: Vec<MetadataResponseBroker> = []
+    brokers.push(MetadataResponseBroker { node_id: 1, host: "b", port: 9092, rack: .Some("r") })
+    let parts: Vec<MetadataResponsePartition> = []
+    parts.push(MetadataResponsePartition {
+        error_code: 0
+        partition_index: 0
+        leader_id: 1
+        leader_epoch: 9
+        replica_nodes: i32s2(1, 1)
+        isr_nodes: i32s2(1, 1)
+        offline_replicas: []
+    })
+    let topics: Vec<MetadataResponseTopic> = []
+    topics.push(MetadataResponseTopic {
+        error_code: 0
+        name: .Some("t")
+        topic_id: sample_uuid()
+        is_internal: false
+        partitions: parts
+        topic_authorized_operations: 7
+    })
+    topics.push(MetadataResponseTopic {
+        error_code: 3
+        name: .None
+        topic_id: uuid2()
+        is_internal: true
+        partitions: []
+        topic_authorized_operations: -2147483648
+    })
+    let resp = MetadataResponse {
+        throttle_time_ms: 12
+        brokers
+        cluster_id: .Some("cid")
+        controller_id: 1
+        topics
+        cluster_authorized_operations: -2147483648
+    }
+    assert resp_ok(API_METADATA, 12, .Metadata(resp))?
+}
+
+test "produce v3 request response roundtrip" {
+    let p0: Vec<ProducePartitionData> = []
+    p0.push(ProducePartitionData { index: 0, records: .Some(b"batch-bytes") })
+    p0.push(ProducePartitionData { index: 1, records: .None })
+    let topics: Vec<ProduceTopicData> = []
+    topics.push(ProduceTopicData { name: "events", partitions: p0 })
+    let req = ProduceRequest { transactional_id: .None, acks: -1, timeout_ms: 30000, topics }
+    assert req_ok(API_PRODUCE, 3, .Produce(req))?
+
+    let req2 = ProduceRequest {
+        transactional_id: .Some("txn-1")
+        acks: 1
+        timeout_ms: 5000
+        topics: []
+    }
+    assert req_ok(API_PRODUCE, 3, .Produce(req2))?
+
+    let parts: Vec<ProducePartitionResponse> = []
+    parts.push(ProducePartitionResponse {
+        index: 0
+        error_code: 0
+        base_offset: 100
+        log_append_time_ms: 1700000000123
+    })
+    parts.push(ProducePartitionResponse { index: 1, error_code: 3, base_offset: 0 })
+    let rtopics: Vec<ProduceTopicResponse> = []
+    rtopics.push(ProduceTopicResponse { name: "events", partitions: parts })
+    let resp = ProduceResponse { responses: rtopics, throttle_time_ms: 0 }
+    assert resp_ok(API_PRODUCE, 3, .Produce(resp))?
+}
+
+test "produce v9 and v11 flexible roundtrip with record errors" {
+    let p0: Vec<ProducePartitionData> = []
+    p0.push(ProducePartitionData { index: 2, records: .Some(b"records") })
+    let topics: Vec<ProduceTopicData> = []
+    topics.push(ProduceTopicData { name: "events", partitions: p0 })
+    let req = ProduceRequest { transactional_id: .Some("txn"), acks: 1, timeout_ms: 1000, topics }
+    assert req_ok(API_PRODUCE, 9, .Produce(req.clone()))?
+    assert req_ok(API_PRODUCE, 11, .Produce(req))?
+
+    let errs: Vec<ProduceRecordError> = []
+    errs.push(ProduceRecordError { batch_index: 0, message: .Some("bad record") })
+    errs.push(ProduceRecordError { batch_index: 1, message: .None })
+    let parts: Vec<ProducePartitionResponse> = []
+    parts.push(ProducePartitionResponse {
+        index: 2
+        error_code: 10
+        base_offset: -1
+        log_append_time_ms: -1
+        log_start_offset: 5
+        record_errors: errs
+        error_message: .Some("too large")
+    })
+    let rtopics: Vec<ProduceTopicResponse> = []
+    rtopics.push(ProduceTopicResponse { name: "events", partitions: parts })
+    let resp = ProduceResponse { responses: rtopics, throttle_time_ms: 45 }
+    assert resp_ok(API_PRODUCE, 9, .Produce(resp.clone()))?
+    assert resp_ok(API_PRODUCE, 11, .Produce(resp))?
+}
+
+test "fetch v4 request response roundtrip" {
+    let parts: Vec<FetchPartition> = []
+    parts.push(FetchPartition { partition: 0, fetch_offset: 100, partition_max_bytes: 1048576 })
+    let topics: Vec<FetchTopic> = []
+    topics.push(FetchTopic { topic: "orders", topic_id: Uuid.zero(), partitions: parts })
+    let req = FetchRequest {
+        max_wait_ms: 500
+        min_bytes: 1
+        max_bytes: 52428800
+        isolation_level: 1
+        topics
+    }
+    assert req_ok(API_FETCH, 4, .Fetch(req))?
+
+    let ats: Vec<FetchAbortedTransaction> = []
+    ats.push(FetchAbortedTransaction { producer_id: 42, first_offset: 90 })
+    let rparts: Vec<FetchPartitionResponse> = []
+    rparts.push(FetchPartitionResponse {
+        partition_index: 0
+        error_code: 0
+        high_watermark: 200
+        last_stable_offset: 150
+        aborted_transactions: .Some(ats)
+        records: .Some(b"record-batch-bytes")
+    })
+    let rtopics: Vec<FetchTopicResponse> = []
+    rtopics.push(FetchTopicResponse { topic: "orders", topic_id: Uuid.zero(), partitions: rparts })
+    let resp = FetchResponse { responses: rtopics }
+    assert resp_ok(API_FETCH, 4, .Fetch(resp))?
+}
+
+test "fetch v12 flexible request response roundtrip" {
+    let parts: Vec<FetchPartition> = []
+    parts.push(FetchPartition {
+        partition: 1
+        current_leader_epoch: 7
+        fetch_offset: 500
+        last_fetched_epoch: 5
+        log_start_offset: 33
+        partition_max_bytes: 65536
+    })
+    let topics: Vec<FetchTopic> = []
+    topics.push(FetchTopic { topic: "orders", topic_id: Uuid.zero(), partitions: parts })
+    let forgotten: Vec<FetchForgottenTopic> = []
+    forgotten.push(FetchForgottenTopic { topic: "old", topic_id: Uuid.zero(), partitions: i32s2(0, 1) })
+    let req = FetchRequest {
+        cluster_id: .Some("cluster-a")
+        replica_id: -1
+        max_wait_ms: 250
+        min_bytes: 1
+        max_bytes: 1048576
+        isolation_level: 0
+        session_id: 12
+        session_epoch: 3
+        topics
+        forgotten_topics_data: forgotten
+        rack_id: "rack-1"
+    }
+    assert req_ok(API_FETCH, 12, .Fetch(req))?
+
+    let ats: Vec<FetchAbortedTransaction> = []
+    ats.push(FetchAbortedTransaction { producer_id: 7, first_offset: 12 })
+    let rparts: Vec<FetchPartitionResponse> = []
+    rparts.push(FetchPartitionResponse {
+        partition_index: 1
+        error_code: 0
+        high_watermark: 1000
+        last_stable_offset: 900
+        log_start_offset: 10
+        aborted_transactions: .Some(ats)
+        preferred_read_replica: 2
+        records: .Some(b"abc")
+    })
+    rparts.push(FetchPartitionResponse {
+        partition_index: 2
+        error_code: 3
+        high_watermark: 0
+        aborted_transactions: .None
+        records: .None
+    })
+    let rtopics: Vec<FetchTopicResponse> = []
+    rtopics.push(FetchTopicResponse { topic: "orders", topic_id: Uuid.zero(), partitions: rparts })
+    let resp = FetchResponse { throttle_time_ms: 17, error_code: 0, session_id: 77, responses: rtopics }
+    assert resp_ok(API_FETCH, 12, .Fetch(resp))?
+}
+
+test "fetch v16 topic ids roundtrip" {
+    let parts: Vec<FetchPartition> = []
+    parts.push(FetchPartition {
+        partition: 0
+        current_leader_epoch: 2
+        fetch_offset: 9
+        last_fetched_epoch: 1
+        log_start_offset: 0
+        partition_max_bytes: 4096
+    })
+    let topics: Vec<FetchTopic> = []
+    topics.push(FetchTopic { topic: "", topic_id: sample_uuid(), partitions: parts })
+    let forgotten: Vec<FetchForgottenTopic> = []
+    forgotten.push(FetchForgottenTopic { topic: "", topic_id: uuid2(), partitions: i32s2(3, 3) })
+    let req = FetchRequest {
+        cluster_id: .None
+        replica_id: -1
+        max_wait_ms: 100
+        min_bytes: 0
+        max_bytes: 8192
+        isolation_level: 1
+        session_id: 0
+        session_epoch: -1
+        topics
+        forgotten_topics_data: forgotten
+        rack_id: ""
+    }
+    assert req_ok(API_FETCH, 16, .Fetch(req))?
+
+    let rparts: Vec<FetchPartitionResponse> = []
+    rparts.push(FetchPartitionResponse {
+        partition_index: 0
+        error_code: 0
+        high_watermark: 50
+        last_stable_offset: 50
+        log_start_offset: 0
+        aborted_transactions: .None
+        preferred_read_replica: -1
+        records: .Some(b"batch")
+    })
+    let rtopics: Vec<FetchTopicResponse> = []
+    rtopics.push(FetchTopicResponse { topic: "", topic_id: sample_uuid(), partitions: rparts })
+    let resp = FetchResponse { throttle_time_ms: 0, error_code: 0, session_id: 4, responses: rtopics }
+    assert resp_ok(API_FETCH, 16, .Fetch(resp))?
+}
+
+test "list offsets v1 v6 v9 roundtrip" {
+    let lparts: Vec<ListOffsetsPartition> = []
+    lparts.push(ListOffsetsPartition { partition_index: 0, timestamp: -2 })
+    lparts.push(ListOffsetsPartition { partition_index: 1, timestamp: -1 })
+    lparts.push(ListOffsetsPartition { partition_index: 2, timestamp: 1700000000000 })
+    let ltopics: Vec<ListOffsetsTopic> = []
+    ltopics.push(ListOffsetsTopic { name: "orders", partitions: lparts })
+    let req1 = ListOffsetsRequest { replica_id: -1, isolation_level: 0, topics: ltopics.clone() }
+    assert req_ok(API_LIST_OFFSETS, 1, .ListOffsets(req1))?
+    let req6 = ListOffsetsRequest { replica_id: -1, isolation_level: 1, topics: ltopics.clone() }
+    assert req_ok(API_LIST_OFFSETS, 6, .ListOffsets(req6.clone()))?
+    assert req_ok(API_LIST_OFFSETS, 9, .ListOffsets(req6))?
+
+    let rparts: Vec<ListOffsetsPartitionResponse> = []
+    rparts.push(ListOffsetsPartitionResponse { partition_index: 0, error_code: 0, timestamp: 100, offset: 200, leader_epoch: -1 })
+    let rtopics: Vec<ListOffsetsTopicResponse> = []
+    rtopics.push(ListOffsetsTopicResponse { name: "orders", partitions: rparts.clone() })
+    assert resp_ok(API_LIST_OFFSETS, 1, .ListOffsets(ListOffsetsResponse { throttle_time_ms: 0, topics: rtopics.clone() }))?
+
+    let rparts6: Vec<ListOffsetsPartitionResponse> = []
+    rparts6.push(ListOffsetsPartitionResponse { partition_index: 0, error_code: 0, timestamp: 100, offset: 200, leader_epoch: 4 })
+    let rtopics6: Vec<ListOffsetsTopicResponse> = []
+    rtopics6.push(ListOffsetsTopicResponse { name: "orders", partitions: rparts6.clone() })
+    let resp6 = ListOffsetsResponse { throttle_time_ms: 33, topics: rtopics6.clone() }
+    assert resp_ok(API_LIST_OFFSETS, 6, .ListOffsets(resp6.clone()))?
+    assert resp_ok(API_LIST_OFFSETS, 9, .ListOffsets(resp6))?
+}
+
+test "metadata v13 carries top-level error code" {
+    let brokers: Vec<MetadataResponseBroker> = []
+    let topics: Vec<MetadataResponseTopic> = []
+    let resp = MetadataResponse {
+        throttle_time_ms: 1
+        brokers
+        cluster_id: .None
+        controller_id: -1
+        topics
+        cluster_authorized_operations: -2147483648
+        error_code: 73
+    }
+    let w = WireWriter.with_capacity(64)
+    resp.encode(mut w, 13)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    let dec = MetadataResponse.decode(mut r, 13)?
+    assert dec == resp
+    assert r.remaining() == 0
+}
+
+test "list offsets v0 max num offsets and v10 timeout" {
+    let parts0: Vec<ListOffsetsPartition> = []
+    parts0.push(ListOffsetsPartition { partition_index: 0, timestamp: -1, max_num_offsets: 3 })
+    let topics0: Vec<ListOffsetsTopic> = []
+    topics0.push(ListOffsetsTopic { name: "t", partitions: parts0 })
+    let req0 = ListOffsetsRequest { replica_id: -1, isolation_level: 0, topics: topics0, timeout_ms: 0 }
+    let w0 = WireWriter.with_capacity(64)
+    req0.encode(mut w0, 0)
+    let d0: Vec<u8> = w0.into_vec()
+    let r0 = WireReader.new(d0)
+    let dec0 = ListOffsetsRequest.decode(mut r0, 0)?
+    assert dec0 == req0
+    assert r0.remaining() == 0
+
+    let parts10: Vec<ListOffsetsPartition> = []
+    parts10.push(ListOffsetsPartition { partition_index: 1, current_leader_epoch: 2, timestamp: 5 })
+    let topics10: Vec<ListOffsetsTopic> = []
+    topics10.push(ListOffsetsTopic { name: "t", partitions: parts10 })
+    let req10 = ListOffsetsRequest { replica_id: -1, isolation_level: 1, topics: topics10, timeout_ms: 2500 }
+    let w10 = WireWriter.with_capacity(64)
+    req10.encode(mut w10, 10)
+    let d10: Vec<u8> = w10.into_vec()
+    let r10 = WireReader.new(d10)
+    let dec10 = ListOffsetsRequest.decode(mut r10, 10)?
+    assert dec10 == req10
+    assert r10.remaining() == 0
+}

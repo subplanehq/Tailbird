@@ -1,0 +1,785 @@
+namespace tailbird_proto
+
+priv fn wire_error_kind_of_truncated_u32() -> ProtoErrorKind {
+    let data: Vec<u8> = b"\x01\x02"
+    let r = WireReader.new(data)
+    let out: ProtoErrorKind = .InvalidLength
+    try {
+        let _ = r.read_u32()?
+    } catch {
+        ProtoError { kind, .. } => { out = kind }
+    }
+    out
+}
+
+test "wire fixed-width big-endian integers and bool" {
+    let w = WireWriter.new()
+    w.write_i8(-5)
+    w.write_u8(250)
+    w.write_i16(-12345)
+    w.write_u16(54321)
+    w.write_i32(-123456789)
+    w.write_u32(4000000000)
+    w.write_i64(-1234567890123456)
+    w.write_u64(18000000000000000000)
+    w.write_bool(true)
+    w.write_bool(false)
+    let data: Vec<u8> = w.into_vec()
+    assert data.len() == 1 + 1 + 2 + 2 + 4 + 4 + 8 + 8 + 1 + 1
+
+    let r = WireReader.new(data)
+    assert r.read_i8()? == -5
+    assert r.read_u8()? == 250
+    assert r.read_i16()? == -12345
+    assert r.read_u16()? == 54321
+    assert r.read_i32()? == -123456789
+    assert r.read_u32()? == 4000000000
+    assert r.read_i64()? == -1234567890123456
+    assert r.read_u64()? == 18000000000000000000
+    assert r.read_bool()? == true
+    assert r.read_bool()? == false
+    assert r.remaining() == 0
+    assert r.pos() == data.len()
+}
+
+test "wire fixed-width byte order" {
+    let w = WireWriter.new()
+    w.write_u16(0x1234)
+    w.write_u32(0x12345678)
+    w.write_u64(0x0102030405060708)
+    let data: Vec<u8> = w.into_vec()
+    assert data[0] == 0x12 && data[1] == 0x34
+    assert data[2] == 0x12 && data[3] == 0x34 && data[4] == 0x56 && data[5] == 0x78
+    assert data[6] == 1 && data[7] == 2 && data[8] == 3 && data[9] == 4
+    assert data[10] == 5 && data[11] == 6 && data[12] == 7 && data[13] == 8
+}
+
+test "wire unsigned varints" {
+    let vals: Vec<u32> = []
+    vals.push(0)
+    vals.push(1)
+    vals.push(127)
+    vals.push(128)
+    vals.push(300)
+    vals.push(16384)
+    vals.push(2147483647)
+    vals.push(4294967295)
+    let w = WireWriter.new()
+    for v in vals { w.write_uvarint32(v) }
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    for v in vals { assert r.read_uvarint32()? == v }
+    assert r.remaining() == 0
+
+    let w2 = WireWriter.new()
+    w2.write_uvarint32(300)
+    let d2: Vec<u8> = w2.into_vec()
+    assert d2.len() == 2 && d2[0] == 0xac && d2[1] == 0x02
+
+    let w3 = WireWriter.new()
+    let big: Vec<u64> = []
+    big.push(0)
+    big.push(127)
+    big.push(128)
+    big.push(16384)
+    big.push(4294967295)
+    big.push(18446744073709551615)
+    for v in big { w3.write_uvarint64(v) }
+    let d3: Vec<u8> = w3.into_vec()
+    let r3 = WireReader.new(d3)
+    for v in big { assert r3.read_uvarint64()? == v }
+    assert r3.remaining() == 0
+}
+
+test "wire zigzag varints" {
+    let i32s: Vec<i32> = []
+    i32s.push(0)
+    i32s.push(-1)
+    i32s.push(1)
+    i32s.push(-2)
+    i32s.push(2)
+    i32s.push(2147483647)
+    i32s.push(-2147483648)
+    let w = WireWriter.new()
+    for v in i32s { w.write_zigzag_i32(v) }
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    for v in i32s { assert r.read_zigzag_i32()? == v }
+    assert r.remaining() == 0
+    assert zigzag_encode_i32(-1) == 1
+    assert zigzag_decode_i32(1) == -1
+    assert zigzag_encode_i32(1) == 2
+    assert zigzag_decode_i32(2) == 1
+
+    let i64s: Vec<i64> = []
+    i64s.push(0)
+    i64s.push(-1)
+    i64s.push(1)
+    i64s.push(-2)
+    i64s.push(9223372036854775807)
+    i64s.push(-9223372036854775808)
+    let w2 = WireWriter.new()
+    for v in i64s { w2.write_zigzag_i64(v) }
+    let d2: Vec<u8> = w2.into_vec()
+    let r2 = WireReader.new(d2)
+    for v in i64s { assert r2.read_zigzag_i64()? == v }
+    assert r2.remaining() == 0
+    assert zigzag_encode_i64(-1) == 1
+    assert zigzag_decode_i64(1) == -1
+}
+
+test "wire varint errors" {
+    let bad32: Vec<u8> = b"\x80\x80\x80\x80\x10"
+    let r = WireReader.new(bad32)
+    let k: ProtoErrorKind = .InvalidLength
+    try { let _ = r.read_uvarint32()? } catch { ProtoError { kind, .. } => { k = kind } }
+    assert k == .InvalidVarint
+
+    let badcont: Vec<u8> = b"\x80\x80\x80\x80\x80"
+    let r2 = WireReader.new(badcont)
+    let k2: ProtoErrorKind = .InvalidLength
+    try { let _ = r2.read_uvarint32()? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .InvalidVarint
+
+    let bad64: Vec<u8> = b"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x02"
+    let r3 = WireReader.new(bad64)
+    let k3: ProtoErrorKind = .InvalidLength
+    try { let _ = r3.read_uvarint64()? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .InvalidVarint
+
+    let trunc: Vec<u8> = b"\x80"
+    let r4 = WireReader.new(trunc)
+    let k4: ProtoErrorKind = .InvalidLength
+    try { let _ = r4.read_uvarint32()? } catch { ProtoError { kind, .. } => { k4 = kind } }
+    assert k4 == .Truncated
+}
+
+test "wire strings regular nullable compact" {
+    let w = WireWriter.new()
+    w.write_string("hello")
+    w.write_nullable_string(.Some("world"))
+    w.write_nullable_string(.None)
+    w.write_compact_string("hi")
+    w.write_compact_nullable_string(.Some("there"))
+    w.write_compact_nullable_string(.None)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    assert r.read_string()? == "hello"
+    assert r.read_nullable_string()? == .Some("world")
+    assert r.read_nullable_string()? == .None
+    assert r.read_compact_string()? == "hi"
+    assert r.read_compact_nullable_string()? == .Some("there")
+    assert r.read_compact_nullable_string()? == .None
+    assert r.remaining() == 0
+}
+
+test "wire string unicode roundtrip" {
+    let w = WireWriter.new()
+    w.write_string("héllo-日本語")
+    w.write_compact_string("κ0")
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    assert r.read_string()? == "héllo-日本語"
+    assert r.read_compact_string()? == "κ0"
+    assert r.remaining() == 0
+}
+
+test "wire string and bytes errors" {
+    let neg: Vec<u8> = b"\xff\xfe"
+    let r = WireReader.new(neg)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = r.read_string()? } catch { ProtoError { kind, .. } => { k = kind } }
+    assert k == .InvalidLength
+
+    let badutf: Vec<u8> = b"\x00\x02\xff\xfe"
+    let r2 = WireReader.new(badutf)
+    let k2: ProtoErrorKind = .Truncated
+    try { let _ = r2.read_string()? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .InvalidUtf8
+
+    let zero_compact: Vec<u8> = b"\x00"
+    let r3 = WireReader.new(zero_compact)
+    let k3: ProtoErrorKind = .Truncated
+    try { let _ = r3.read_compact_string()? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .InvalidLength
+
+    let short: Vec<u8> = b"\x00\x05\x61\x62"
+    let r4 = WireReader.new(short)
+    let k4: ProtoErrorKind = .InvalidLength
+    try { let _ = r4.read_string()? } catch { ProtoError { kind, .. } => { k4 = kind } }
+    assert k4 == .Truncated
+
+    let tiny: Vec<u8> = b"\x00"
+    let r5 = WireReader.new(tiny)
+    let k5: ProtoErrorKind = .InvalidLength
+    try { let _ = r5.read_i16()? } catch { ProtoError { kind, .. } => { k5 = kind } }
+    assert k5 == .Truncated
+}
+
+test "wire bytes nullable compact" {
+    let a: Vec<u8> = b"\x00\x01\x02"
+    let empty: Vec<u8> = []
+    let w = WireWriter.new()
+    w.write_bytes(a)
+    w.write_nullable_bytes(.Some(empty.clone()))
+    w.write_nullable_bytes(.None)
+    w.write_compact_bytes(a)
+    w.write_compact_nullable_bytes(.Some(empty.clone()))
+    w.write_compact_nullable_bytes(.None)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    assert r.read_bytes()? == a
+    assert r.read_nullable_bytes()? == .Some(empty.clone())
+    assert r.read_nullable_bytes()? == .None
+    assert r.read_compact_bytes()? == a
+    assert r.read_compact_nullable_bytes()? == .Some(empty)
+    assert r.read_compact_nullable_bytes()? == .None
+    assert r.remaining() == 0
+
+    let negbytes: Vec<u8> = b"\xff\xff\xff\xfe"
+    let r2 = WireReader.new(negbytes)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = r2.read_bytes()? } catch { ProtoError { kind, .. } => { k = kind } }
+    assert k == .InvalidLength
+}
+
+test "wire uuid" {
+    let raw: [u8; 16] = b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f"
+    let u = Uuid.from_bytes(raw)
+    assert !u.is_zero()
+    assert Uuid.zero().is_zero()
+    let w = WireWriter.new()
+    w.write_uuid(u)
+    let data: Vec<u8> = w.into_vec()
+    assert data.len() == 16
+    let r = WireReader.new(data)
+    let u2 = r.read_uuid()?
+    assert u2 == u
+    assert r.remaining() == 0
+
+    let short: Vec<u8> = b"\x01\x02\x03"
+    let r2 = WireReader.new(short)
+    let k: ProtoErrorKind = .InvalidLength
+    try { let _ = r2.read_uuid()? } catch { ProtoError { kind, .. } => { k = kind } }
+    assert k == .Truncated
+}
+
+test "wire tagged fields skip and write empty" {
+    let w = WireWriter.new()
+    w.write_uvarint32(2)
+    w.write_uvarint32(0)
+    w.write_uvarint32(3)
+    w.write_raw(b"ABC")
+    w.write_uvarint32(7)
+    w.write_uvarint32(0)
+    w.write_u32(42)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    skip_tagged_fields(mut r)?
+    assert r.read_u32()? == 42
+    assert r.remaining() == 0
+
+    let ew = WireWriter.new()
+    write_empty_tagged_fields(mut ew)
+    let empty: Vec<u8> = ew.into_vec()
+    assert empty.len() == 1 && empty[0] == 0
+    let er = WireReader.new(empty)
+    skip_tagged_fields(mut er)?
+    assert er.remaining() == 0
+
+    let trunc: Vec<u8> = b"\x01\x00\x05\x41"
+    let r2 = WireReader.new(trunc)
+    let k: ProtoErrorKind = .InvalidLength
+    try { skip_tagged_fields(mut r2)? } catch { ProtoError { kind, .. } => { k = kind } }
+    assert k == .Truncated
+}
+
+test "wire framing" {
+    let payload: Vec<u8> = b"hello"
+    let framed: Vec<u8> = frame_encode(payload)
+    assert framed.len() == 9
+    assert framed[0] == 0 && framed[1] == 0 && framed[2] == 0 && framed[3] == 5
+    assert framed[4] == 'h' && framed[8] == 'o'
+    let len: u32 = frame_decode_len(framed[0..4])?
+    assert len == 5
+    let len2: u32 = frame_decode_len(framed)?
+    assert len2 == 5
+
+    let short: Vec<u8> = b"\x00\x01"
+    let k: ProtoErrorKind = .InvalidLength
+    try { let _ = frame_decode_len(short)? } catch { ProtoError { kind, .. } => { k = kind } }
+    assert k == .Truncated
+
+    let neg: Vec<u8> = b"\xff\xff\xff\xff"
+    let k2: ProtoErrorKind = .Truncated
+    try { let _ = frame_decode_len(neg)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .InvalidLength
+}
+
+test "wire invalid bool and truncated fixed reads" {
+    let badbool: Vec<u8> = b"\x02"
+    let r = WireReader.new(badbool)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = r.read_bool()? } catch { ProtoError { kind, .. } => { k = kind } }
+    assert k == .InvalidBool
+
+    let kind: ProtoErrorKind = wire_error_kind_of_truncated_u32()
+    assert kind == .Truncated
+
+    let empty: Vec<u8> = []
+    let r2 = WireReader.new(empty)
+    assert r2.is_empty()
+    let k2: ProtoErrorKind = .InvalidLength
+    try { let _ = r2.read_u64()? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .Truncated
+}
+
+test "wire tagged fields reject duplicate and unordered tags" {
+    let dup: Vec<u8> = b"\x02\x01\x00\x01\x00"
+    let r = WireReader.new(dup)
+    let k: ProtoErrorKind = .Truncated
+    try { skip_tagged_fields(mut r)? } catch { ProtoError { kind, .. } => { k = kind } }
+    assert k == .InvalidTaggedFields
+
+    let unordered: Vec<u8> = b"\x02\x02\x00\x01\x00"
+    let r2 = WireReader.new(unordered)
+    let k2: ProtoErrorKind = .Truncated
+    try { skip_tagged_fields(mut r2)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .InvalidTaggedFields
+
+    let missing_tag: Vec<u8> = b"\x01"
+    let r3 = WireReader.new(missing_tag)
+    let k3: ProtoErrorKind = .InvalidVarint
+    try { skip_tagged_fields(mut r3)? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .Truncated
+}
+
+test "wire varint boundary lengths and truncation" {
+    let max32: Vec<u8> = b"\xff\xff\xff\xff\x0f"
+    let r = WireReader.new(max32)
+    assert r.read_uvarint32()? == 4294967295
+    assert r.remaining() == 0
+
+    let short32: Vec<u8> = b"\xff\xff\xff\xff"
+    let r2 = WireReader.new(short32)
+    let k: ProtoErrorKind = .InvalidVarint
+    try { let _ = r2.read_uvarint32()? } catch { ProtoError { kind, .. } => { k = kind } }
+    assert k == .Truncated
+
+    let max64: Vec<u8> = b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01"
+    let r3 = WireReader.new(max64)
+    assert r3.read_uvarint64()? == 18446744073709551615
+    assert r3.remaining() == 0
+
+    let short64: Vec<u8> = b"\xff\xff\xff\xff\xff\xff\xff\xff\xff"
+    let r4 = WireReader.new(short64)
+    let k2: ProtoErrorKind = .InvalidVarint
+    try { let _ = r4.read_uvarint64()? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .Truncated
+}
+
+test "wire nullable sentinels and compact empty values" {
+    let w = WireWriter.new()
+    w.write_nullable_string(.Some(""))
+    w.write_nullable_string(.None)
+    w.write_compact_nullable_string(.Some(""))
+    w.write_compact_nullable_string(.None)
+    let empty: Vec<u8> = []
+    w.write_nullable_bytes(.Some(empty.clone()))
+    w.write_nullable_bytes(.None)
+    w.write_compact_nullable_bytes(.Some(empty.clone()))
+    w.write_compact_nullable_bytes(.None)
+    let data: Vec<u8> = w.into_vec()
+    let r = WireReader.new(data)
+    assert r.read_nullable_string()? == .Some("")
+    assert r.read_nullable_string()? == .None
+    assert r.read_compact_nullable_string()? == .Some("")
+    assert r.read_compact_nullable_string()? == .None
+    assert r.read_nullable_bytes()? == .Some(empty.clone())
+    assert r.read_nullable_bytes()? == .None
+    assert r.read_compact_nullable_bytes()? == .Some(empty.clone())
+    assert r.read_compact_nullable_bytes()? == .None
+    assert r.remaining() == 0
+
+    let bad_str: Vec<u8> = b"\xff\xfe"
+    let r2 = WireReader.new(bad_str)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = r2.read_nullable_string()? } catch { ProtoError { kind, .. } => { k = kind } }
+    assert k == .InvalidLength
+
+    let bad_bytes: Vec<u8> = b"\xff\xff\xff\xfe"
+    let r3 = WireReader.new(bad_bytes)
+    let k2: ProtoErrorKind = .Truncated
+    try { let _ = r3.read_nullable_bytes()? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .InvalidLength
+
+    let zero_compact: Vec<u8> = b"\x00"
+    let r4 = WireReader.new(zero_compact)
+    let k3: ProtoErrorKind = .Truncated
+    try { let _ = r4.read_compact_bytes()? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .InvalidLength
+}
+
+test "wire skip failure preserves cursor and frame limits" {
+    let data: Vec<u8> = b"\x01\x02"
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .InvalidLength
+    try { r.skip(3)? } catch { ProtoError { kind, .. } => { k = kind } }
+    assert k == .Truncated
+    assert r.pos() == 0 && r.remaining() == 2
+
+    let empty: Vec<u8> = []
+    let framed: Vec<u8> = frame_encode(empty)
+    assert framed.len() == 4
+    assert frame_decode_len(framed[0..4])? == 0
+    let max_len: Vec<u8> = b"\x7f\xff\xff\xff"
+    assert frame_decode_len(max_len)? == 2147483647
+    let over_len: Vec<u8> = b"\x80\x00\x00\x00"
+    let k2: ProtoErrorKind = .Truncated
+    try { let _ = frame_decode_len(over_len)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .InvalidLength
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wire_bomb_metadata_v1(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = MetadataRequest.decode(mut r, 1)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wire_bomb_metadata_v9(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = MetadataRequest.decode(mut r, 9)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wire_bomb_offset_fetch_v1(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = OffsetFetchRequest.decode(mut r, 1)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wire_bomb_delete_groups(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = DeleteGroupsRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wire_bomb_create_topics(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = CreateTopicsRequest.decode(mut r, 0)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wire_bomb_topic_partitions(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = TopicPartitions.decode(mut r, false)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wire_bomb_request_header(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = RequestHeader.decode_v1(mut r)? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wire_bomb_read_bytes(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = r.read_bytes()? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wire_bomb_read_compact_bytes(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = r.read_compact_bytes()? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wire_bomb_read_string(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = r.read_string()? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wire_bomb_read_compact_string(data: [u8]) -> ProtoErrorKind {
+    let r = WireReader.new(data)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = r.read_compact_string()? } catch { ProtoError { kind, .. } => { k = kind } }
+    k
+}
+
+priv fn wire_padded_i32_bomb() -> Vec<u8> {
+    let w = WireWriter.new()
+    w.write_i32(2147483647)
+    let i: u32 = 0
+    while i < 16 {
+        w.write_u8(0)
+        i += 1
+    }
+    w.into_vec()
+}
+
+priv fn wire_padded_uvarint_bomb() -> Vec<u8> {
+    let w = WireWriter.new()
+    w.write_uvarint32(4294967295)
+    let i: u32 = 0
+    while i < 15 {
+        w.write_u8(0)
+        i += 1
+    }
+    w.into_vec()
+}
+
+test "wire array length bombs fail without allocation" {
+    assert wire_bomb_metadata_v1(wire_padded_i32_bomb()) == .InvalidLength
+    assert wire_bomb_metadata_v9(wire_padded_uvarint_bomb()) == .InvalidLength
+    assert wire_bomb_delete_groups(wire_padded_i32_bomb()) == .InvalidLength
+    assert wire_bomb_create_topics(wire_padded_i32_bomb()) == .InvalidLength
+
+    let wg = WireWriter.new()
+    wg.write_string("g")
+    wg.write_i32(2147483647)
+    let i: u32 = 0
+    while i < 13 {
+        wg.write_u8(0)
+        i += 1
+    }
+    let group_bomb: Vec<u8> = wg.into_vec()
+    assert group_bomb.len() == 20
+    assert wire_bomb_offset_fetch_v1(group_bomb) == .InvalidLength
+
+    let wt = WireWriter.new()
+    let j: u32 = 0
+    while j < 16 {
+        wt.write_u8(0)
+        j += 1
+    }
+    wt.write_i32(2147483647)
+    let tp_bomb: Vec<u8> = wt.into_vec()
+    assert tp_bomb.len() == 20
+    assert wire_bomb_topic_partitions(tp_bomb) == .InvalidLength
+
+    let wh = WireWriter.new()
+    wh.write_i16(0)
+    wh.write_i16(0)
+    wh.write_i32(0)
+    wh.write_i16(32767)
+    let k: u32 = 0
+    while k < 10 {
+        wh.write_u8(0)
+        k += 1
+    }
+    let header_bomb: Vec<u8> = wh.into_vec()
+    assert header_bomb.len() == 20
+    assert wire_bomb_request_header(header_bomb) == .Truncated
+
+    assert wire_bomb_read_bytes(wire_padded_i32_bomb()) == .Truncated
+    assert wire_bomb_read_compact_bytes(wire_padded_uvarint_bomb()) == .Truncated
+
+    let ws = WireWriter.new()
+    ws.write_i16(32767)
+    let m: u32 = 0
+    while m < 18 {
+        ws.write_u8(0)
+        m += 1
+    }
+    let str_bomb: Vec<u8> = ws.into_vec()
+    assert str_bomb.len() == 20
+    assert wire_bomb_read_string(str_bomb) == .Truncated
+    assert wire_bomb_read_compact_string(wire_padded_uvarint_bomb()) == .Truncated
+}
+
+test "wire varint rejects overlong and malformed encodings" {
+    let overlong32: Vec<u8> = []
+    let i: u8 = 0
+    while i < 5 {
+        overlong32.push(0x80)
+        i += 1
+    }
+    overlong32.push(0)
+    let r = WireReader.new(overlong32)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = r.read_uvarint32()? } catch { ProtoError { kind, .. } => { k = kind } }
+    assert k == .InvalidVarint
+
+    let overlong64: Vec<u8> = []
+    let j: u8 = 0
+    while j < 10 {
+        overlong64.push(0x80)
+        j += 1
+    }
+    overlong64.push(0)
+    let r2 = WireReader.new(overlong64)
+    let k2: ProtoErrorKind = .Truncated
+    try { let _ = r2.read_uvarint64()? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .InvalidVarint
+
+    let zig32: Vec<u8> = []
+    let a: u8 = 0
+    while a < 4 {
+        zig32.push(0x80)
+        a += 1
+    }
+    zig32.push(0x10)
+    let r3 = WireReader.new(zig32)
+    let k3: ProtoErrorKind = .Truncated
+    try { let _ = r3.read_zigzag_i32()? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .InvalidVarint
+
+    let zig64: Vec<u8> = []
+    let b: u8 = 0
+    while b < 9 {
+        zig64.push(0x80)
+        b += 1
+    }
+    zig64.push(0x02)
+    let r4 = WireReader.new(zig64)
+    let k4: ProtoErrorKind = .Truncated
+    try { let _ = r4.read_zigzag_i64()? } catch { ProtoError { kind, .. } => { k4 = kind } }
+    assert k4 == .InvalidVarint
+
+    let trunc_zig: Vec<u8> = []
+    trunc_zig.push(0x80)
+    let r5 = WireReader.new(trunc_zig)
+    let k5: ProtoErrorKind = .InvalidLength
+    try { let _ = r5.read_zigzag_i64()? } catch { ProtoError { kind, .. } => { k5 = kind } }
+    assert k5 == .Truncated
+}
+
+test "wire tagged fields reject malformed counts and sizes" {
+    let bad_count: Vec<u8> = []
+    let a: u8 = 0
+    while a < 4 {
+        bad_count.push(0x80)
+        a += 1
+    }
+    bad_count.push(0x10)
+    let r = WireReader.new(bad_count)
+    let k: ProtoErrorKind = .Truncated
+    try { skip_tagged_fields(mut r)? } catch { ProtoError { kind, .. } => { k = kind } }
+    assert k == .InvalidVarint
+
+    let trunc_tag: Vec<u8> = []
+    trunc_tag.push(1)
+    trunc_tag.push(0x80)
+    let r2 = WireReader.new(trunc_tag)
+    let k2: ProtoErrorKind = .InvalidLength
+    try { skip_tagged_fields(mut r2)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .Truncated
+
+    let trunc_size: Vec<u8> = []
+    trunc_size.push(1)
+    trunc_size.push(0)
+    trunc_size.push(0x80)
+    let r3 = WireReader.new(trunc_size)
+    let k3: ProtoErrorKind = .InvalidLength
+    try { skip_tagged_fields(mut r3)? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .Truncated
+
+    let huge_payload: Vec<u8> = []
+    huge_payload.push(1)
+    huge_payload.push(0)
+    huge_payload.push(0xff)
+    huge_payload.push(0xff)
+    huge_payload.push(0xff)
+    huge_payload.push(0xff)
+    huge_payload.push(0x0f)
+    let r4 = WireReader.new(huge_payload)
+    let k4: ProtoErrorKind = .InvalidLength
+    try { skip_tagged_fields(mut r4)? } catch { ProtoError { kind, .. } => { k4 = kind } }
+    assert k4 == .Truncated
+}
+
+priv fn wire_fetch_v12_prefix(mut w: WireWriter, tag_count: u8) {
+    w.write_i32(-1)
+    w.write_i32(0)
+    w.write_i32(0)
+    w.write_i32(0)
+    w.write_i8(0)
+    w.write_i32(0)
+    w.write_i32(-1)
+    w.write_uvarint32(1)
+    w.write_uvarint32(1)
+    w.write_compact_string("")
+    w.write_u8(tag_count)
+}
+
+test "wire fetch request tags reject malformed payloads" {
+    let w = WireWriter.new()
+    wire_fetch_v12_prefix(mut w, 1)
+    w.write_uvarint32(0)
+    w.write_uvarint32(0)
+    let empty_payload: Vec<u8> = w.into_vec()
+    let r = WireReader.new(empty_payload)
+    let k: ProtoErrorKind = .Truncated
+    try { let _ = FetchRequest.decode(mut r, 12)? } catch { ProtoError { kind, .. } => { k = kind } }
+    assert k == .InvalidTaggedFields
+
+    let w2 = WireWriter.new()
+    wire_fetch_v12_prefix(mut w2, 1)
+    w2.write_uvarint32(0)
+    w2.write_uvarint32(3)
+    w2.write_compact_string("a")
+    w2.write_u8(0)
+    let extra_payload: Vec<u8> = w2.into_vec()
+    let r2 = WireReader.new(extra_payload)
+    let k2: ProtoErrorKind = .Truncated
+    try { let _ = FetchRequest.decode(mut r2, 12)? } catch { ProtoError { kind, .. } => { k2 = kind } }
+    assert k2 == .InvalidTaggedFields
+
+    let w3 = WireWriter.new()
+    wire_fetch_v12_prefix(mut w3, 2)
+    w3.write_uvarint32(0)
+    w3.write_uvarint32(2)
+    w3.write_compact_string("a")
+    w3.write_uvarint32(0)
+    w3.write_uvarint32(2)
+    w3.write_compact_string("b")
+    let dup_tag: Vec<u8> = w3.into_vec()
+    let r3 = WireReader.new(dup_tag)
+    let k3: ProtoErrorKind = .Truncated
+    try { let _ = FetchRequest.decode(mut r3, 12)? } catch { ProtoError { kind, .. } => { k3 = kind } }
+    assert k3 == .InvalidTaggedFields
+
+    let w4 = WireWriter.new()
+    wire_fetch_v12_prefix(mut w4, 1)
+    w4.write_uvarint32(0)
+    w4.write_uvarint32(5)
+    w4.write_compact_string("a")
+    let trunc_tag: Vec<u8> = w4.into_vec()
+    let r4 = WireReader.new(trunc_tag)
+    let k4: ProtoErrorKind = .Truncated
+    try { let _ = FetchRequest.decode(mut r4, 12)? } catch { ProtoError { kind, .. } => { k4 = kind } }
+    assert k4 == .Truncated
+
+    let w5 = WireWriter.new()
+    wire_fetch_v12_prefix(mut w5, 1)
+    w5.write_uvarint32(0)
+    w5.write_uvarint32(2)
+    w5.write_compact_string("a")
+    let ok_tag: Vec<u8> = w5.into_vec()
+    let r5 = WireReader.new(ok_tag)
+    let req = FetchRequest.decode(mut r5, 12)?
+    assert req.cluster_id == .Some("a")
+    assert r5.remaining() == 0
+}

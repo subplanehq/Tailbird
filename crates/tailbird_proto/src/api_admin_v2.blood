@@ -1,0 +1,772 @@
+namespace tailbird_proto
+
+priv fn admin_v2_read_nullable_i32_vec(mut r: WireReader, flex: bool) -> Option<Vec<i32>> fails { ProtoError } {
+    let maybe_n: Option<u32> = codec_read_nullable_array_len(mut r, flex)?
+    if maybe_n is .Some(n) {
+        let out: Vec<i32> = Vec.with_capacity(codec_vec_cap(n))
+        let i: u32 = 0
+        while i < n {
+            out.push(r.read_i32()?)
+            i += 1
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn admin_v2_write_nullable_i32_vec(mut w: WireWriter, items: Option<Vec<i32>>, flex: bool) {
+    if items is .Some(xs) {
+        codec_write_i32_vec(mut w, xs, flex)
+    } else {
+        codec_write_null_array(mut w, flex)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct OffsetForLeaderPartition {
+    pub partition: i32
+    pub current_leader_epoch: i32 = -1
+    pub leader_epoch: i32
+}
+
+@derive(Eq, Show)
+pub struct OffsetForLeaderTopic {
+    pub topic: str
+    pub partitions: Vec<OffsetForLeaderPartition>
+}
+
+@derive(Eq, Show)
+pub struct OffsetForLeaderEpochRequest {
+    pub replica_id: i32 = -2
+    pub topics: Vec<OffsetForLeaderTopic>
+}
+
+pub fn OffsetForLeaderEpochRequest.decode(mut r: WireReader, version: i16) -> OffsetForLeaderEpochRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_OFFSET_FOR_LEADER_EPOCH, version)
+    let replica_id: i32 = if version >= 3 { r.read_i32()? } else { -2 }
+    let tn: u32 = codec_read_array_len(mut r, flex)?
+    let topics: Vec<OffsetForLeaderTopic> = Vec.with_capacity(codec_vec_cap(tn))
+    let ti: u32 = 0
+    while ti < tn {
+        let topic: str = codec_read_str(mut r, flex)?
+        let pn: u32 = codec_read_array_len(mut r, flex)?
+        let partitions: Vec<OffsetForLeaderPartition> = Vec.with_capacity(codec_vec_cap(pn))
+        let pi: u32 = 0
+        while pi < pn {
+            let partition: i32 = r.read_i32()?
+            let current_leader_epoch: i32 = if version >= 2 { r.read_i32()? } else { -1 }
+            let leader_epoch: i32 = r.read_i32()?
+            codec_skip_tags(mut r, flex)?
+            partitions.push(OffsetForLeaderPartition { partition, current_leader_epoch, leader_epoch })
+            pi += 1
+        }
+        codec_skip_tags(mut r, flex)?
+        topics.push(OffsetForLeaderTopic { topic, partitions })
+        ti += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    OffsetForLeaderEpochRequest { replica_id, topics }
+}
+
+pub fn OffsetForLeaderEpochRequest.encode(req: OffsetForLeaderEpochRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_OFFSET_FOR_LEADER_EPOCH, version)
+    if version >= 3 { w.write_i32(req.replica_id) }
+    codec_write_array_len(mut w, req.topics.len(), flex)
+    for t in req.topics {
+        codec_write_str(mut w, t.topic, flex)
+        codec_write_array_len(mut w, t.partitions.len(), flex)
+        for p in t.partitions {
+            w.write_i32(p.partition)
+            if version >= 2 { w.write_i32(p.current_leader_epoch) }
+            w.write_i32(p.leader_epoch)
+            codec_write_tags(mut w, flex)
+        }
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Copy, Eq, Show)
+pub struct EpochEndOffset {
+    pub error_code: i16 = 0
+    pub partition: i32
+    pub leader_epoch: i32 = -1
+    pub end_offset: i64 = -1
+}
+
+@derive(Eq, Show)
+pub struct OffsetForLeaderTopicResult {
+    pub topic: str
+    pub partitions: Vec<EpochEndOffset>
+}
+
+@derive(Eq, Show)
+pub struct OffsetForLeaderEpochResponse {
+    pub throttle_time_ms: i32 = 0
+    pub topics: Vec<OffsetForLeaderTopicResult>
+}
+
+pub fn OffsetForLeaderEpochResponse.decode(mut r: WireReader, version: i16) -> OffsetForLeaderEpochResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_OFFSET_FOR_LEADER_EPOCH, version)
+    let throttle_time_ms: i32 = if version >= 2 { r.read_i32()? } else { 0 }
+    let tn: u32 = codec_read_array_len(mut r, flex)?
+    let topics: Vec<OffsetForLeaderTopicResult> = Vec.with_capacity(codec_vec_cap(tn))
+    let ti: u32 = 0
+    while ti < tn {
+        let topic: str = codec_read_str(mut r, flex)?
+        let pn: u32 = codec_read_array_len(mut r, flex)?
+        let partitions: Vec<EpochEndOffset> = Vec.with_capacity(codec_vec_cap(pn))
+        let pi: u32 = 0
+        while pi < pn {
+            let error_code: i16 = r.read_i16()?
+            let partition: i32 = r.read_i32()?
+            let leader_epoch: i32 = if version >= 1 { r.read_i32()? } else { -1 }
+            let end_offset: i64 = r.read_i64()?
+            codec_skip_tags(mut r, flex)?
+            partitions.push(EpochEndOffset { error_code, partition, leader_epoch, end_offset })
+            pi += 1
+        }
+        codec_skip_tags(mut r, flex)?
+        topics.push(OffsetForLeaderTopicResult { topic, partitions })
+        ti += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    OffsetForLeaderEpochResponse { throttle_time_ms, topics }
+}
+
+pub fn OffsetForLeaderEpochResponse.encode(resp: OffsetForLeaderEpochResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_OFFSET_FOR_LEADER_EPOCH, version)
+    if version >= 2 { w.write_i32(resp.throttle_time_ms) }
+    codec_write_array_len(mut w, resp.topics.len(), flex)
+    for t in resp.topics {
+        codec_write_str(mut w, t.topic, flex)
+        codec_write_array_len(mut w, t.partitions.len(), flex)
+        for p in t.partitions {
+            w.write_i16(p.error_code)
+            w.write_i32(p.partition)
+            if version >= 1 { w.write_i32(p.leader_epoch) }
+            w.write_i64(p.end_offset)
+            codec_write_tags(mut w, flex)
+        }
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct ElectLeadersTopicPartitions {
+    pub topic: str
+    pub partitions: Vec<i32>
+}
+
+@derive(Eq, Show)
+pub struct ElectLeadersRequest {
+    pub election_type: i8 = 0
+    pub topic_partitions: Option<Vec<ElectLeadersTopicPartitions>> = .None
+    pub timeout_ms: i32 = 60000
+}
+
+pub fn ElectLeadersRequest.decode(mut r: WireReader, version: i16) -> ElectLeadersRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_ELECT_LEADERS, version)
+    let election_type: i8 = if version >= 1 { r.read_i8()? } else { 0 }
+    let maybe_tp: Option<u32> = codec_read_nullable_array_len(mut r, flex)?
+    let topic_partitions: Option<Vec<ElectLeadersTopicPartitions>> = .None
+    if maybe_tp is .Some(n) {
+        let items: Vec<ElectLeadersTopicPartitions> = Vec.with_capacity(codec_vec_cap(n))
+        let i: u32 = 0
+        while i < n {
+            let topic: str = codec_read_str(mut r, flex)?
+            let partitions: Vec<i32> = codec_read_i32_vec(mut r, flex)?
+            codec_skip_tags(mut r, flex)?
+            items.push(ElectLeadersTopicPartitions { topic, partitions })
+            i += 1
+        }
+        topic_partitions = .Some(items)
+    }
+    let timeout_ms: i32 = r.read_i32()?
+    codec_skip_tags(mut r, flex)?
+    ElectLeadersRequest { election_type, topic_partitions, timeout_ms }
+}
+
+pub fn ElectLeadersRequest.encode(req: ElectLeadersRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_ELECT_LEADERS, version)
+    if version >= 1 { w.write_i8(req.election_type) }
+    if req.topic_partitions is .Some(items) {
+        codec_write_array_len(mut w, items.len(), flex)
+        for t in items {
+            codec_write_str(mut w, t.topic, flex)
+            codec_write_i32_vec(mut w, t.partitions, flex)
+            codec_write_tags(mut w, flex)
+        }
+    } else {
+        codec_write_null_array(mut w, flex)
+    }
+    w.write_i32(req.timeout_ms)
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct PartitionResult {
+    pub partition_id: i32
+    pub error_code: i16 = 0
+    pub error_message: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct ReplicaElectionResult {
+    pub topic: str
+    pub partition_result: Vec<PartitionResult>
+}
+
+@derive(Eq, Show)
+pub struct ElectLeadersResponse {
+    pub throttle_time_ms: i32 = 0
+    pub error_code: i16 = 0
+    pub replica_election_results: Vec<ReplicaElectionResult>
+}
+
+pub fn ElectLeadersResponse.decode(mut r: WireReader, version: i16) -> ElectLeadersResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_ELECT_LEADERS, version)
+    let throttle_time_ms: i32 = r.read_i32()?
+    let error_code: i16 = if version >= 1 { r.read_i16()? } else { 0 }
+    let rn: u32 = codec_read_array_len(mut r, flex)?
+    let replica_election_results: Vec<ReplicaElectionResult> = Vec.with_capacity(codec_vec_cap(rn))
+    let ri: u32 = 0
+    while ri < rn {
+        let topic: str = codec_read_str(mut r, flex)?
+        let pn: u32 = codec_read_array_len(mut r, flex)?
+        let partition_result: Vec<PartitionResult> = Vec.with_capacity(codec_vec_cap(pn))
+        let pi: u32 = 0
+        while pi < pn {
+            let partition_id: i32 = r.read_i32()?
+            let error_code: i16 = r.read_i16()?
+            let error_message: Option<str> = codec_read_nullable_str(mut r, flex)?
+            codec_skip_tags(mut r, flex)?
+            partition_result.push(PartitionResult { partition_id, error_code, error_message })
+            pi += 1
+        }
+        codec_skip_tags(mut r, flex)?
+        replica_election_results.push(ReplicaElectionResult { topic, partition_result })
+        ri += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    ElectLeadersResponse { throttle_time_ms, error_code, replica_election_results }
+}
+
+pub fn ElectLeadersResponse.encode(resp: ElectLeadersResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_ELECT_LEADERS, version)
+    w.write_i32(resp.throttle_time_ms)
+    if version >= 1 { w.write_i16(resp.error_code) }
+    codec_write_array_len(mut w, resp.replica_election_results.len(), flex)
+    for r in resp.replica_election_results {
+        codec_write_str(mut w, r.topic, flex)
+        codec_write_array_len(mut w, r.partition_result.len(), flex)
+        for p in r.partition_result {
+            w.write_i32(p.partition_id)
+            w.write_i16(p.error_code)
+            codec_write_nullable_str(mut w, p.error_message, flex)
+            codec_write_tags(mut w, flex)
+        }
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct ReassignablePartition {
+    pub partition_index: i32
+    pub replicas: Option<Vec<i32>> = .None
+}
+
+@derive(Eq, Show)
+pub struct ReassignableTopic {
+    pub name: str
+    pub partitions: Vec<ReassignablePartition>
+}
+
+@derive(Eq, Show)
+pub struct AlterPartitionReassignmentsRequest {
+    pub timeout_ms: i32 = 60000
+    pub topics: Vec<ReassignableTopic>
+}
+
+pub fn AlterPartitionReassignmentsRequest.decode(mut r: WireReader, version: i16) -> AlterPartitionReassignmentsRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_ALTER_PARTITION_REASSIGNMENTS, version)
+    let timeout_ms: i32 = r.read_i32()?
+    let tn: u32 = codec_read_array_len(mut r, flex)?
+    let topics: Vec<ReassignableTopic> = Vec.with_capacity(codec_vec_cap(tn))
+    let ti: u32 = 0
+    while ti < tn {
+        let name: str = codec_read_str(mut r, flex)?
+        let pn: u32 = codec_read_array_len(mut r, flex)?
+        let partitions: Vec<ReassignablePartition> = Vec.with_capacity(codec_vec_cap(pn))
+        let pi: u32 = 0
+        while pi < pn {
+            let partition_index: i32 = r.read_i32()?
+            let replicas: Option<Vec<i32>> = admin_v2_read_nullable_i32_vec(mut r, flex)?
+            codec_skip_tags(mut r, flex)?
+            partitions.push(ReassignablePartition { partition_index, replicas })
+            pi += 1
+        }
+        codec_skip_tags(mut r, flex)?
+        topics.push(ReassignableTopic { name, partitions })
+        ti += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    AlterPartitionReassignmentsRequest { timeout_ms, topics }
+}
+
+pub fn AlterPartitionReassignmentsRequest.encode(req: AlterPartitionReassignmentsRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_ALTER_PARTITION_REASSIGNMENTS, version)
+    w.write_i32(req.timeout_ms)
+    codec_write_array_len(mut w, req.topics.len(), flex)
+    for t in req.topics {
+        codec_write_str(mut w, t.name, flex)
+        codec_write_array_len(mut w, t.partitions.len(), flex)
+        for p in t.partitions {
+            w.write_i32(p.partition_index)
+            admin_v2_write_nullable_i32_vec(mut w, p.replicas, flex)
+            codec_write_tags(mut w, flex)
+        }
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct ReassignablePartitionResponse {
+    pub partition_index: i32
+    pub error_code: i16 = 0
+    pub error_message: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct ReassignableTopicResponse {
+    pub name: str
+    pub partitions: Vec<ReassignablePartitionResponse>
+}
+
+@derive(Eq, Show)
+pub struct AlterPartitionReassignmentsResponse {
+    pub throttle_time_ms: i32 = 0
+    pub error_code: i16 = 0
+    pub error_message: Option<str> = .None
+    pub responses: Vec<ReassignableTopicResponse>
+}
+
+pub fn AlterPartitionReassignmentsResponse.decode(mut r: WireReader, version: i16) -> AlterPartitionReassignmentsResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_ALTER_PARTITION_REASSIGNMENTS, version)
+    let throttle_time_ms: i32 = r.read_i32()?
+    let error_code: i16 = r.read_i16()?
+    let error_message: Option<str> = codec_read_nullable_str(mut r, flex)?
+    let rn: u32 = codec_read_array_len(mut r, flex)?
+    let responses: Vec<ReassignableTopicResponse> = Vec.with_capacity(codec_vec_cap(rn))
+    let ri: u32 = 0
+    while ri < rn {
+        let name: str = codec_read_str(mut r, flex)?
+        let pn: u32 = codec_read_array_len(mut r, flex)?
+        let partitions: Vec<ReassignablePartitionResponse> = Vec.with_capacity(codec_vec_cap(pn))
+        let pi: u32 = 0
+        while pi < pn {
+            let partition_index: i32 = r.read_i32()?
+            let error_code: i16 = r.read_i16()?
+            let error_message: Option<str> = codec_read_nullable_str(mut r, flex)?
+            codec_skip_tags(mut r, flex)?
+            partitions.push(ReassignablePartitionResponse { partition_index, error_code, error_message })
+            pi += 1
+        }
+        codec_skip_tags(mut r, flex)?
+        responses.push(ReassignableTopicResponse { name, partitions })
+        ri += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    AlterPartitionReassignmentsResponse { throttle_time_ms, error_code, error_message, responses }
+}
+
+pub fn AlterPartitionReassignmentsResponse.encode(resp: AlterPartitionReassignmentsResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_ALTER_PARTITION_REASSIGNMENTS, version)
+    w.write_i32(resp.throttle_time_ms)
+    w.write_i16(resp.error_code)
+    codec_write_nullable_str(mut w, resp.error_message, flex)
+    codec_write_array_len(mut w, resp.responses.len(), flex)
+    for t in resp.responses {
+        codec_write_str(mut w, t.name, flex)
+        codec_write_array_len(mut w, t.partitions.len(), flex)
+        for p in t.partitions {
+            w.write_i32(p.partition_index)
+            w.write_i16(p.error_code)
+            codec_write_nullable_str(mut w, p.error_message, flex)
+            codec_write_tags(mut w, flex)
+        }
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct ListPartitionReassignmentsTopics {
+    pub name: str
+    pub partition_indexes: Vec<i32>
+}
+
+@derive(Eq, Show)
+pub struct ListPartitionReassignmentsRequest {
+    pub timeout_ms: i32 = 60000
+    pub topics: Option<Vec<ListPartitionReassignmentsTopics>> = .None
+}
+
+pub fn ListPartitionReassignmentsRequest.decode(mut r: WireReader, version: i16) -> ListPartitionReassignmentsRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_LIST_PARTITION_REASSIGNMENTS, version)
+    let timeout_ms: i32 = r.read_i32()?
+    let maybe_tn: Option<u32> = codec_read_nullable_array_len(mut r, flex)?
+    let topics: Option<Vec<ListPartitionReassignmentsTopics>> = .None
+    if maybe_tn is .Some(tn) {
+        let items: Vec<ListPartitionReassignmentsTopics> = Vec.with_capacity(codec_vec_cap(tn))
+        let ti: u32 = 0
+        while ti < tn {
+            let name: str = codec_read_str(mut r, flex)?
+            let partition_indexes: Vec<i32> = codec_read_i32_vec(mut r, flex)?
+            codec_skip_tags(mut r, flex)?
+            items.push(ListPartitionReassignmentsTopics { name, partition_indexes })
+            ti += 1
+        }
+        topics = .Some(items)
+    }
+    codec_skip_tags(mut r, flex)?
+    ListPartitionReassignmentsRequest { timeout_ms, topics }
+}
+
+pub fn ListPartitionReassignmentsRequest.encode(req: ListPartitionReassignmentsRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_LIST_PARTITION_REASSIGNMENTS, version)
+    w.write_i32(req.timeout_ms)
+    if req.topics is .Some(topics) {
+        codec_write_array_len(mut w, topics.len(), flex)
+        for t in topics {
+            codec_write_str(mut w, t.name, flex)
+            codec_write_i32_vec(mut w, t.partition_indexes, flex)
+            codec_write_tags(mut w, flex)
+        }
+    } else {
+        codec_write_null_array(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct OngoingPartitionReassignment {
+    pub partition_index: i32
+    pub replicas: Vec<i32>
+    pub adding_replicas: Vec<i32>
+    pub removing_replicas: Vec<i32>
+}
+
+@derive(Eq, Show)
+pub struct OngoingTopicReassignment {
+    pub name: str
+    pub partitions: Vec<OngoingPartitionReassignment>
+}
+
+@derive(Eq, Show)
+pub struct ListPartitionReassignmentsResponse {
+    pub throttle_time_ms: i32 = 0
+    pub error_code: i16 = 0
+    pub error_message: Option<str> = .None
+    pub topics: Vec<OngoingTopicReassignment>
+}
+
+pub fn ListPartitionReassignmentsResponse.decode(mut r: WireReader, version: i16) -> ListPartitionReassignmentsResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_LIST_PARTITION_REASSIGNMENTS, version)
+    let throttle_time_ms: i32 = r.read_i32()?
+    let error_code: i16 = r.read_i16()?
+    let error_message: Option<str> = codec_read_nullable_str(mut r, flex)?
+    let tn: u32 = codec_read_array_len(mut r, flex)?
+    let topics: Vec<OngoingTopicReassignment> = Vec.with_capacity(codec_vec_cap(tn))
+    let ti: u32 = 0
+    while ti < tn {
+        let name: str = codec_read_str(mut r, flex)?
+        let pn: u32 = codec_read_array_len(mut r, flex)?
+        let partitions: Vec<OngoingPartitionReassignment> = Vec.with_capacity(codec_vec_cap(pn))
+        let pi: u32 = 0
+        while pi < pn {
+            let partition_index: i32 = r.read_i32()?
+            let replicas: Vec<i32> = codec_read_i32_vec(mut r, flex)?
+            let adding_replicas: Vec<i32> = codec_read_i32_vec(mut r, flex)?
+            let removing_replicas: Vec<i32> = codec_read_i32_vec(mut r, flex)?
+            codec_skip_tags(mut r, flex)?
+            partitions.push(OngoingPartitionReassignment {
+                partition_index
+                replicas
+                adding_replicas
+                removing_replicas
+            })
+            pi += 1
+        }
+        codec_skip_tags(mut r, flex)?
+        topics.push(OngoingTopicReassignment { name, partitions })
+        ti += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    ListPartitionReassignmentsResponse { throttle_time_ms, error_code, error_message, topics }
+}
+
+pub fn ListPartitionReassignmentsResponse.encode(resp: ListPartitionReassignmentsResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_LIST_PARTITION_REASSIGNMENTS, version)
+    w.write_i32(resp.throttle_time_ms)
+    w.write_i16(resp.error_code)
+    codec_write_nullable_str(mut w, resp.error_message, flex)
+    codec_write_array_len(mut w, resp.topics.len(), flex)
+    for t in resp.topics {
+        codec_write_str(mut w, t.name, flex)
+        codec_write_array_len(mut w, t.partitions.len(), flex)
+        for p in t.partitions {
+            w.write_i32(p.partition_index)
+            codec_write_i32_vec(mut w, p.replicas, flex)
+            codec_write_i32_vec(mut w, p.adding_replicas, flex)
+            codec_write_i32_vec(mut w, p.removing_replicas, flex)
+            codec_write_tags(mut w, flex)
+        }
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct UserName {
+    pub name: str
+}
+
+@derive(Eq, Show)
+pub struct DescribeUserScramCredentialsRequest {
+    pub users: Option<Vec<UserName>> = .None
+}
+
+pub fn DescribeUserScramCredentialsRequest.decode(mut r: WireReader, version: i16) -> DescribeUserScramCredentialsRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_DESCRIBE_USER_SCRAM_CREDENTIALS, version)
+    let maybe_un: Option<u32> = codec_read_nullable_array_len(mut r, flex)?
+    let users: Option<Vec<UserName>> = .None
+    if maybe_un is .Some(un) {
+        let items: Vec<UserName> = Vec.with_capacity(codec_vec_cap(un))
+        let ui: u32 = 0
+        while ui < un {
+            let name: str = codec_read_str(mut r, flex)?
+            codec_skip_tags(mut r, flex)?
+            items.push(UserName { name })
+            ui += 1
+        }
+        users = .Some(items)
+    }
+    codec_skip_tags(mut r, flex)?
+    DescribeUserScramCredentialsRequest { users }
+}
+
+pub fn DescribeUserScramCredentialsRequest.encode(req: DescribeUserScramCredentialsRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_DESCRIBE_USER_SCRAM_CREDENTIALS, version)
+    if req.users is .Some(users) {
+        codec_write_array_len(mut w, users.len(), flex)
+        for u in users {
+            codec_write_str(mut w, u.name, flex)
+            codec_write_tags(mut w, flex)
+        }
+    } else {
+        codec_write_null_array(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Copy, Eq, Show)
+pub struct CredentialInfo {
+    pub mechanism: i8
+    pub iterations: i32
+}
+
+@derive(Eq, Show)
+pub struct DescribeUserScramCredentialsResult {
+    pub user: str
+    pub error_code: i16 = 0
+    pub error_message: Option<str> = .None
+    pub credential_infos: Vec<CredentialInfo>
+}
+
+@derive(Eq, Show)
+pub struct DescribeUserScramCredentialsResponse {
+    pub throttle_time_ms: i32 = 0
+    pub error_code: i16 = 0
+    pub error_message: Option<str> = .None
+    pub results: Vec<DescribeUserScramCredentialsResult>
+}
+
+pub fn DescribeUserScramCredentialsResponse.decode(mut r: WireReader, version: i16) -> DescribeUserScramCredentialsResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_DESCRIBE_USER_SCRAM_CREDENTIALS, version)
+    let throttle_time_ms: i32 = r.read_i32()?
+    let error_code: i16 = r.read_i16()?
+    let error_message: Option<str> = codec_read_nullable_str(mut r, flex)?
+    let rn: u32 = codec_read_array_len(mut r, flex)?
+    let results: Vec<DescribeUserScramCredentialsResult> = Vec.with_capacity(codec_vec_cap(rn))
+    let ri: u32 = 0
+    while ri < rn {
+        let user: str = codec_read_str(mut r, flex)?
+        let error_code: i16 = r.read_i16()?
+        let error_message: Option<str> = codec_read_nullable_str(mut r, flex)?
+        let cn: u32 = codec_read_array_len(mut r, flex)?
+        let credential_infos: Vec<CredentialInfo> = Vec.with_capacity(codec_vec_cap(cn))
+        let ci: u32 = 0
+        while ci < cn {
+            let mechanism: i8 = r.read_i8()?
+            let iterations: i32 = r.read_i32()?
+            codec_skip_tags(mut r, flex)?
+            credential_infos.push(CredentialInfo { mechanism, iterations })
+            ci += 1
+        }
+        codec_skip_tags(mut r, flex)?
+        results.push(DescribeUserScramCredentialsResult {
+            user
+            error_code
+            error_message
+            credential_infos
+        })
+        ri += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    DescribeUserScramCredentialsResponse { throttle_time_ms, error_code, error_message, results }
+}
+
+pub fn DescribeUserScramCredentialsResponse.encode(resp: DescribeUserScramCredentialsResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_DESCRIBE_USER_SCRAM_CREDENTIALS, version)
+    w.write_i32(resp.throttle_time_ms)
+    w.write_i16(resp.error_code)
+    codec_write_nullable_str(mut w, resp.error_message, flex)
+    codec_write_array_len(mut w, resp.results.len(), flex)
+    for r in resp.results {
+        codec_write_str(mut w, r.user, flex)
+        w.write_i16(r.error_code)
+        codec_write_nullable_str(mut w, r.error_message, flex)
+        codec_write_array_len(mut w, r.credential_infos.len(), flex)
+        for c in r.credential_infos {
+            w.write_i8(c.mechanism)
+            w.write_i32(c.iterations)
+            codec_write_tags(mut w, flex)
+        }
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct ScramCredentialDeletion {
+    pub name: str
+    pub mechanism: i8
+}
+
+@derive(Eq, Show)
+pub struct ScramCredentialUpsertion {
+    pub name: str
+    pub mechanism: i8
+    pub iterations: i32
+    pub salt: Vec<u8>
+    pub salted_password: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct AlterUserScramCredentialsRequest {
+    pub deletions: Vec<ScramCredentialDeletion>
+    pub upsertions: Vec<ScramCredentialUpsertion>
+}
+
+pub fn AlterUserScramCredentialsRequest.decode(mut r: WireReader, version: i16) -> AlterUserScramCredentialsRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_ALTER_USER_SCRAM_CREDENTIALS, version)
+    let dn: u32 = codec_read_array_len(mut r, flex)?
+    let deletions: Vec<ScramCredentialDeletion> = Vec.with_capacity(codec_vec_cap(dn))
+    let di: u32 = 0
+    while di < dn {
+        let name: str = codec_read_str(mut r, flex)?
+        let mechanism: i8 = r.read_i8()?
+        codec_skip_tags(mut r, flex)?
+        deletions.push(ScramCredentialDeletion { name, mechanism })
+        di += 1
+    }
+    let un: u32 = codec_read_array_len(mut r, flex)?
+    let upsertions: Vec<ScramCredentialUpsertion> = Vec.with_capacity(codec_vec_cap(un))
+    let ui: u32 = 0
+    while ui < un {
+        let name: str = codec_read_str(mut r, flex)?
+        let mechanism: i8 = r.read_i8()?
+        let iterations: i32 = r.read_i32()?
+        let salt: Vec<u8> = codec_read_bytes(mut r, flex)?
+        let salted_password: Vec<u8> = codec_read_bytes(mut r, flex)?
+        codec_skip_tags(mut r, flex)?
+        upsertions.push(ScramCredentialUpsertion {
+            name
+            mechanism
+            iterations
+            salt
+            salted_password
+        })
+        ui += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    AlterUserScramCredentialsRequest { deletions, upsertions }
+}
+
+pub fn AlterUserScramCredentialsRequest.encode(req: AlterUserScramCredentialsRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_ALTER_USER_SCRAM_CREDENTIALS, version)
+    codec_write_array_len(mut w, req.deletions.len(), flex)
+    for d in req.deletions {
+        codec_write_str(mut w, d.name, flex)
+        w.write_i8(d.mechanism)
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_array_len(mut w, req.upsertions.len(), flex)
+    for u in req.upsertions {
+        codec_write_str(mut w, u.name, flex)
+        w.write_i8(u.mechanism)
+        w.write_i32(u.iterations)
+        codec_write_bytes(mut w, u.salt, flex)
+        codec_write_bytes(mut w, u.salted_password, flex)
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct AlterUserScramCredentialsResult {
+    pub user: str
+    pub error_code: i16 = 0
+    pub error_message: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct AlterUserScramCredentialsResponse {
+    pub throttle_time_ms: i32 = 0
+    pub results: Vec<AlterUserScramCredentialsResult>
+}
+
+pub fn AlterUserScramCredentialsResponse.decode(mut r: WireReader, version: i16) -> AlterUserScramCredentialsResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_ALTER_USER_SCRAM_CREDENTIALS, version)
+    let throttle_time_ms: i32 = r.read_i32()?
+    let rn: u32 = codec_read_array_len(mut r, flex)?
+    let results: Vec<AlterUserScramCredentialsResult> = Vec.with_capacity(codec_vec_cap(rn))
+    let ri: u32 = 0
+    while ri < rn {
+        let user: str = codec_read_str(mut r, flex)?
+        let error_code: i16 = r.read_i16()?
+        let error_message: Option<str> = codec_read_nullable_str(mut r, flex)?
+        codec_skip_tags(mut r, flex)?
+        results.push(AlterUserScramCredentialsResult { user, error_code, error_message })
+        ri += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    AlterUserScramCredentialsResponse { throttle_time_ms, results }
+}
+
+pub fn AlterUserScramCredentialsResponse.encode(resp: AlterUserScramCredentialsResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_ALTER_USER_SCRAM_CREDENTIALS, version)
+    w.write_i32(resp.throttle_time_ms)
+    codec_write_array_len(mut w, resp.results.len(), flex)
+    for r in resp.results {
+        codec_write_str(mut w, r.user, flex)
+        w.write_i16(r.error_code)
+        codec_write_nullable_str(mut w, r.error_message, flex)
+        codec_write_tags(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}

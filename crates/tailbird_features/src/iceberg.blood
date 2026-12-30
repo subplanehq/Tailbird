@@ -1,0 +1,989 @@
+namespace tailbird_features
+
+@derive(Eq, Show)
+pub struct IcebergField {
+    pub id: i32
+    pub name: str
+    pub type_name: str
+    pub required: bool
+}
+
+@derive(Eq, Show)
+pub struct IcebergSnapshot {
+    pub snapshot_id: i64
+    pub sequence_number: i64
+    pub timestamp_ms: i64
+    pub operation: str
+    pub added_records: u64
+    pub added_files: u64
+    pub added_bytes: u64
+}
+
+@derive(Eq, Show)
+pub struct OffsetWatermark {
+    pub topic: str
+    pub partition: i32
+    pub committed_offset: i64
+}
+
+@derive(Eq, Show)
+pub struct ErrorRecord {
+    pub topic: str
+    pub partition: i32
+    pub offset: i64
+    pub key: str
+    pub value: str
+    pub error_table: str
+    pub reason: str
+}
+
+@derive(Eq, Show)
+pub struct TopicSinkSpec {
+    pub topic: str
+    pub table: str
+    pub location: str
+    pub error_table: str = ""
+}
+
+@derive(Eq, Show)
+pub struct TableMapping {
+    pub topic: str
+    pub table: str
+    pub table_namespace: str
+    pub table_name: str
+    pub table_uuid: str
+    pub location: str
+    pub error_table: str
+    pub schema_id: i32 = 0
+    pub fields: Vec<IcebergField>
+    pub last_sequence_number: i64 = 0
+    pub last_updated_ms: i64 = 0
+    pub current_snapshot_id: i64 = -1
+    pub snapshots: Vec<IcebergSnapshot>
+    pub watermarks: Vec<OffsetWatermark>
+    pub records_committed: u64 = 0
+    pub bytes_committed: u64 = 0
+    pub records_since_snapshot: u64 = 0
+    pub bytes_since_snapshot: u64 = 0
+    pub error_records_routed: u64 = 0
+}
+
+@inline
+priv fn default_error_table(table: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(table.len() + 7)
+    b.push_str(table)
+    b.push_str("_errors")
+    b.into_str() ?? ""
+}
+
+pub fn TableMapping.new(topic: str, table: str, location: str) -> TableMapping {
+    let clean_topic = topic.trim().clone()
+    let clean_table = table.trim().clone()
+    let clean_location = location.trim().clone()
+    let dot: u64 = 0
+    let found = false
+    let di: u64 = 0
+    while di < clean_table.len() {
+        if clean_table.byte(di) == 46u8 {
+            dot = di
+            found = true
+        }
+        di += 1
+    }
+    let split = found && dot > 0 && dot + 1 < clean_table.len()
+    let ns = if split { clean_table[0..dot].clone() } else { "default" }
+    let tname = if split { clean_table[dot + 1..clean_table.len()].clone() } else { clean_table.clone() }
+    let uuid_buf = std.bytes.Bytes.with_capacity(clean_topic.len() + clean_table.len() + 2)
+    uuid_buf.push_str(clean_topic)
+    uuid_buf.push_byte(58)
+    uuid_buf.push_str(clean_table)
+    let error_table = default_error_table(clean_table)
+    let table_uuid = uuid_from_text(uuid_buf.to_str() ?? "")
+    TableMapping {
+        topic: clean_topic,
+        table: clean_table,
+        table_namespace: ns,
+        table_name: tname,
+        table_uuid: table_uuid,
+        location: clean_location,
+        error_table: error_table,
+        fields: [],
+        snapshots: [],
+        watermarks: [],
+    }
+}
+
+pub fn TableMapping.with_error_table(move t: TableMapping, error_table: str) -> TableMapping {
+    let trimmed = error_table.trim()
+    let et = if trimmed.is_empty() {
+        default_error_table(t.table)
+    } else {
+        trimmed.clone()
+    }
+    t.error_table = et
+    t
+}
+
+priv fn valid_iceberg_type(type_name: str) -> bool {
+    let t = type_name.trim()
+    match t {
+        "boolean" | "int" | "long" | "float" | "double" | "date" | "time" | "timestamp" | "timestamptz" | "timestamp_ns" | "timestamptz_ns" | "string" | "uuid" | "binary" => true,
+        _ => {
+            if t.starts_with("decimal(") && t.ends_with(")") && t.len() > 9 {
+                let inner = t[8..t.len() - 1]
+                if find_substr(inner, ",") is .Some(comma) {
+                    if find_substr_from(inner, ",", comma + 1).is_none() {
+                        if parse_u32_str(inner[0..comma]) is .Some(precision) && parse_u32_str(inner[comma + 1..inner.len()]) is .Some(scale) {
+                            return precision >= 1 && precision <= 38 && scale <= precision
+                        }
+                    }
+                }
+                false
+            } else if t.starts_with("fixed[") && t.ends_with("]") && t.len() > 7 {
+                if parse_u32_str(t[6..t.len() - 1]) is .Some(length) {
+                    length >= 1
+                } else {
+                    false
+                }
+            } else if t.starts_with("fixed(") && t.ends_with(")") && t.len() > 7 {
+                if parse_u32_str(t[6..t.len() - 1]) is .Some(length) {
+                    length >= 1
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+    }
+}
+
+pub fn TableMapping.with_field(move t: TableMapping, name: str, type_name: str, required: bool) -> TableMapping {
+    let trimmed_name = name.trim()
+    if trimmed_name.is_empty() || !valid_iceberg_type(type_name) { return t }
+    let max_id: i32 = 0
+    let fi: u64 = 0
+    while fi < t.fields.len() {
+        if t.fields[fi].name.trim() == trimmed_name { return t }
+        if t.fields[fi].id > max_id { max_id = t.fields[fi].id }
+        fi += 1
+    }
+    if max_id == 2147483647i32 { return t }
+    let id = max_id + 1
+    t.fields.push(IcebergField { id: id, name: trimmed_name.clone(), type_name: type_name.trim().clone(), required: required })
+    if t.schema_id < 2147483647i32 { t.schema_id += 1 }
+    t
+}
+
+@derive(Eq, Show)
+pub enum CommitOutcome {
+    Committed { table: str, partition: i32, offset: i64, sequence_number: i64 }
+    RoutedToError { error_table: str, partition: i32, offset: i64, reason: str }
+    Duplicate { topic: str, partition: i32, offset: i64, committed_offset: i64 }
+    NoTable { topic: str }
+}
+
+priv fn table_watermark(t: TableMapping, partition: i32) -> i64 {
+    let i = 0
+    while i < t.watermarks.len() {
+        if t.watermarks[i].partition == partition {
+            return t.watermarks[i].committed_offset
+        }
+        i += 1
+    }
+    -1
+}
+
+pub fn TableMapping.set_watermark(move t: TableMapping, topic: str, partition: i32, offset: i64) -> TableMapping {
+    if offset < 0 || partition < 0 { return t }
+    let i = 0
+    while i < t.watermarks.len() {
+        if t.watermarks[i].partition == partition {
+            if offset > t.watermarks[i].committed_offset {
+                t.watermarks[i].committed_offset = offset
+            }
+            return t
+        }
+        i += 1
+    }
+    t.watermarks.push(OffsetWatermark { topic: topic.clone(), partition: partition, committed_offset: offset })
+    t
+}
+
+priv fn starts_null_at(s: str, at: u64) -> bool {
+    let n = s.len()
+    if at + 4 > n { return false }
+    s.byte(at) == 110u8 && s.byte(at + 1) == 117u8 && s.byte(at + 2) == 108u8 && s.byte(at + 3) == 108u8
+}
+
+@inline
+priv fn is_json_number_token(s: str, start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    let c = s.byte(start)
+    c == 45u8 || (c >= 48u8 && c <= 57u8)
+}
+
+priv fn is_json_integer_token(s: str, start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    let i = start
+    if s.byte(i) == 45u8 { i += 1 }
+    if i >= end { return false }
+    while i < end {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 { return false }
+        i += 1
+    }
+    true
+}
+
+@inline
+priv fn is_temporal_type(t: str) -> bool {
+    t == "date" || t == "time" || t == "timestamp" || t == "timestamptz" || t == "timestamp_ns" || t == "timestamptz_ns"
+}
+
+priv fn value_matches_type(s: str, start: u64, end: u64, type_name: str) -> bool {
+    if start >= end { return false }
+    let t = type_name.trim()
+    let first = s.byte(start)
+    if t == "string" || t == "uuid" {
+        return first == 34u8
+    }
+    if t == "binary" || t.starts_with("fixed[") || t.starts_with("fixed(") {
+        return first == 34u8 || first == 91u8
+    }
+    if t == "boolean" {
+        return starts_at(s, start, "true") || starts_at(s, start, "false")
+    }
+    if t == "int" || t == "long" {
+        return is_json_integer_token(s, start, end)
+    }
+    if t == "float" || t == "double" {
+        return is_json_number_token(s, start, end)
+    }
+    if t.starts_with("decimal(") {
+        return is_json_number_token(s, start, end) || first == 34u8
+    }
+    if is_temporal_type(t) {
+        return is_json_integer_token(s, start, end) || first == 34u8
+    }
+    false
+}
+
+priv fn validate_record(t: TableMapping, value: str) -> bool {
+    if !is_valid_json(value) { return false }
+    let n = value.len()
+    let first = skip_ws(value, 0)
+    if first >= n || value.byte(first) != 123u8 { return false }
+    let seen: Vec<u8> = Vec.with_capacity(t.fields.len())
+    let si: u64 = 0
+    while si < t.fields.len() {
+        seen.push(0u8)
+        si += 1
+    }
+    let i = first + 1
+    while i < n {
+        let k = skip_ws(value, i)
+        if k >= n { break }
+        let kb = value.byte(k)
+        if kb == 125u8 { break }
+        if kb == 44u8 {
+            i = k + 1
+            continue
+        }
+        if kb != 34u8 { return false }
+        let .Some(key_end) = skip_json_string(value, k) else { return false }
+        let colon = skip_ws(value, key_end)
+        if colon >= n || value.byte(colon) != 58u8 { return false }
+        let val = skip_ws(value, colon + 1)
+        if val >= n { return false }
+        let .Some(after) = scan_json_value_end(value, val) else { return false }
+        let .Some(pair) = decode_json_string_from(value, k + 1) else { return false }
+        let key = pair.0
+        let fi: u64 = 0
+        while fi < t.fields.len() {
+            let f = t.fields[fi]
+            if f.name.trim() == key {
+                if seen[fi] == 0u8 {
+                    seen[fi] = 1u8
+                    if starts_null_at(value, val) && after - val == 4 {
+                        if f.required { return false }
+                    } else if !value_matches_type(value, val, after, f.type_name) {
+                        return false
+                    }
+                }
+                break
+            }
+            fi += 1
+        }
+        i = after
+    }
+    let ri: u64 = 0
+    while ri < t.fields.len() {
+        if t.fields[ri].required && seen[ri] == 0u8 { return false }
+        ri += 1
+    }
+    true
+}
+
+priv fn valid_table_identifier(table: str) -> bool {
+    let t = table.trim()
+    if t.is_empty() { return false }
+    if t.byte(0) == 46u8 || t.byte(t.len() - 1) == 46u8 { return false }
+    let i: u64 = 0
+    while i < t.len() {
+        if t.byte(i) == 46u8 && i + 1 < t.len() && t.byte(i + 1) == 46u8 { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn valid_mapping_fields(fields: Vec<IcebergField>) -> bool {
+    let i: u64 = 0
+    while i < fields.len() {
+        let f = fields[i]
+        if f.id <= 0 || f.name.trim().is_empty() || !valid_iceberg_type(f.type_name) { return false }
+        let j = i + 1
+        while j < fields.len() {
+            if fields[j].id == f.id || fields[j].name.trim() == f.name.trim() { return false }
+            j += 1
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn table_max_sequence(t: TableMapping) -> i64 {
+    let max_seq = if t.last_sequence_number > 0 { t.last_sequence_number } else { 0i64 }
+    let i: u64 = 0
+    while i < t.snapshots.len() {
+        if t.snapshots[i].sequence_number > max_seq { max_seq = t.snapshots[i].sequence_number }
+        i += 1
+    }
+    max_seq
+}
+
+@derive(Eq, Show)
+pub struct IcebergSink {
+    pub tables: Map<str, TableMapping>
+    pub error_records: Vec<ErrorRecord>
+    pub total_committed: u64 = 0
+    pub total_duplicates_rejected: u64 = 0
+    pub total_errors_routed: u64 = 0
+    pub next_snapshot_id: i64 = 1000000000
+}
+
+pub fn IcebergSink.new() -> IcebergSink {
+    IcebergSink {
+        tables: Map.new<str, TableMapping>(),
+        error_records: [],
+    }
+}
+
+pub fn IcebergSink.register_table(mut s: IcebergSink, mapping: TableMapping) -> bool {
+    let topic = mapping.topic.trim()
+    let table = mapping.table.trim()
+    let location = mapping.location.trim()
+    if topic.is_empty() || location.is_empty() || !valid_table_identifier(table) { return false }
+    if mapping.topic != topic || mapping.table != table || mapping.location != location { return false }
+    if !valid_mapping_fields(mapping.fields) { return false }
+    if s.tables.contains_str(topic) { return false }
+    for existing in s.tables.values_view() {
+        if existing.table.trim() == table { return false }
+    }
+    let stored = mapping.clone()
+    stored.topic = topic.clone()
+    stored.table = table.clone()
+    stored.location = location.clone()
+    let et = stored.error_table.trim()
+    if et.is_empty() {
+        stored.error_table = default_error_table(stored.table)
+    } else {
+        stored.error_table = et.clone()
+    }
+    s.tables.put(stored.topic.clone(), stored)
+    true
+}
+
+pub fn IcebergSink.map_topic(mut s: IcebergSink, topic: str, table: str, location: str) -> bool {
+    s.register_table(TableMapping.new(topic, table, location))
+}
+
+pub fn IcebergSink.map_topic_with_error_table(mut s: IcebergSink, spec: TopicSinkSpec) -> bool {
+    let mapping = TableMapping.new(spec.topic, spec.table, spec.location).with_error_table(spec.error_table)
+    s.register_table(mapping)
+}
+
+pub fn IcebergSink.table_for(s: IcebergSink, topic: str) -> Option<TableMapping> {
+    s.tables.get_cloned_str(topic)
+}
+
+pub fn IcebergSink.topic_names(s: IcebergSink) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(s.tables.len())
+    for k in s.tables.keys_view() { out.push(k.clone()) }
+    out.sort()
+    out
+}
+
+pub fn IcebergSink.watermark(s: IcebergSink, topic: str, partition: i32) -> i64 {
+    if s.tables.get_view_str(topic) is .Some(t) {
+        return table_watermark(t, partition)
+    }
+    -1
+}
+
+pub fn IcebergSink.error_table_for(s: IcebergSink, topic: str) -> str {
+    if s.tables.get_view_str(topic) is .Some(t) {
+        return t.error_table.clone()
+    }
+    ""
+}
+
+pub fn IcebergSink.error_records_for_topic(s: IcebergSink, topic: str) -> Vec<ErrorRecord> {
+    let out: Vec<ErrorRecord> = []
+    for rec in s.error_records {
+        if rec.topic == topic { out.push(rec.clone()) }
+    }
+    out
+}
+
+pub fn IcebergSink.commit_record(
+    mut s: IcebergSink,
+    topic: str,
+    partition: i32,
+    offset: i64,
+    key: str,
+    value: str,
+    schema_valid: bool,
+) -> CommitOutcome {
+    let current = if s.tables.get_view_str(topic) is .Some(t) {
+        table_watermark(t, partition)
+    } else {
+        return .NoTable { topic: topic.clone() }
+    }
+    if offset < 0 || partition < 0 || offset <= current {
+        s.total_duplicates_rejected += 1
+        return .Duplicate { topic: topic.clone(), partition: partition, offset: offset, committed_offset: current }
+    }
+    let .Some(table) = s.tables.remove(topic) else {
+        return .NoTable { topic: topic.clone() }
+    }
+    let max_seq = table_max_sequence(table)
+    let seq = if max_seq < 9223372036854775807i64 { max_seq + 1 } else { 9223372036854775807i64 }
+    if schema_valid && max_seq < 9223372036854775807i64 {
+        let table_name = table.table.clone()
+        let byte_count = value.len()
+        let updated = table.set_watermark(topic, partition, offset)
+        updated.records_committed += 1
+        updated.bytes_committed += byte_count
+        updated.records_since_snapshot += 1
+        updated.bytes_since_snapshot += byte_count
+        s.tables.insert(topic.clone(), updated)
+        s.total_committed += 1
+        return .Committed { table: table_name, partition: partition, offset: offset, sequence_number: seq }
+    }
+    let err_table_raw = table.error_table.trim()
+    let err_table = if err_table_raw.is_empty() {
+        default_error_table(table.table)
+    } else {
+        err_table_raw.clone()
+    }
+    let reason = if schema_valid { "sequence number exhausted" } else { "schema validation failed" }
+    let updated = table.set_watermark(topic, partition, offset)
+    updated.error_table = err_table.clone()
+    updated.error_records_routed += 1
+    s.tables.insert(topic.clone(), updated)
+    s.error_records.push(ErrorRecord {
+        topic: topic.clone(),
+        partition: partition,
+        offset: offset,
+        key: key.clone(),
+        value: value.clone(),
+        error_table: err_table.clone(),
+        reason: reason.clone(),
+    })
+    s.total_errors_routed += 1
+    .RoutedToError { error_table: err_table, partition: partition, offset: offset, reason: reason }
+}
+
+pub fn IcebergSink.commit(
+    mut s: IcebergSink,
+    topic: str,
+    partition: i32,
+    offset: i64,
+    key: str,
+    value: str,
+) -> CommitOutcome {
+    let .Some(t) = s.tables.get_view_str(topic) else {
+        return .NoTable { topic: topic.clone() }
+    }
+    let valid = validate_record(t, value)
+    s.commit_record(topic, partition, offset, key, value, valid)
+}
+
+pub fn IcebergSink.flush(mut s: IcebergSink, topic: str, timestamp_ms: i64) -> Option<IcebergSnapshot> {
+    let has_pending = if s.tables.get_view_str(topic) is .Some(t) {
+        t.records_since_snapshot != 0 || t.bytes_since_snapshot != 0
+    } else {
+        return .None
+    }
+    if !has_pending { return .None }
+    let .Some(table) = s.tables.remove(topic) else { return .None }
+    let max_snapshot = table.current_snapshot_id
+    let si: u64 = 0
+    while si < table.snapshots.len() {
+        if table.snapshots[si].snapshot_id > max_snapshot { max_snapshot = table.snapshots[si].snapshot_id }
+        si += 1
+    }
+    let max_seq = table_max_sequence(table)
+    if max_snapshot == 9223372036854775807i64 || max_seq == 9223372036854775807i64 {
+        s.tables.insert(topic.clone(), table)
+        return .None
+    }
+    let seq = max_seq + 1
+    let candidate = if max_snapshot < 0 { 0i64 } else { max_snapshot + 1 }
+    let floor = if candidate > 1000000000i64 { candidate } else { 1000000000i64 }
+    let snap_id = if s.next_snapshot_id >= floor { s.next_snapshot_id } else { floor }
+    if snap_id < 9223372036854775807i64 {
+        s.next_snapshot_id = snap_id + 1
+    } else {
+        s.next_snapshot_id = snap_id
+    }
+    let ts = if timestamp_ms < table.last_updated_ms { table.last_updated_ms } else { timestamp_ms }
+    let added_records = std.mem.replace(mut table.records_since_snapshot, 0u64)
+    let added_bytes = std.mem.replace(mut table.bytes_since_snapshot, 0u64)
+    let snap = IcebergSnapshot {
+        snapshot_id: snap_id,
+        sequence_number: seq,
+        timestamp_ms: ts,
+        operation: "append",
+        added_records: added_records,
+        added_files: if added_records > 0 || added_bytes > 0 { 1u64 } else { 0u64 },
+        added_bytes: added_bytes,
+    }
+    table.last_sequence_number = seq
+    table.last_updated_ms = ts
+    table.current_snapshot_id = snap_id
+    table.snapshots.push(snap.clone())
+    s.tables.insert(topic.clone(), table)
+    .Some(snap)
+}
+
+priv fn push_iceberg_schema(mut b: std.bytes.Bytes, t: TableMapping) {
+    push_json_i64_field(mut b, "{\"type\":\"struct\",\"schema-id\":", t.schema_id.to_i64())
+    b.push_str(",\"fields\":[")
+    let i = 0
+    while i < t.fields.len() {
+        if i > 0 { b.push_byte(44) }
+        let f = t.fields[i]
+        push_json_i64_field(mut b, "{\"id\":", f.id.to_i64())
+        push_json_str_field(mut b, ",\"name\":", f.name)
+        push_json_str_field(mut b, ",\"type\":", f.type_name)
+        push_json_bool_field(mut b, ",\"required\":", f.required)
+        b.push_byte(125)
+        i += 1
+    }
+    b.push_str("]}")
+}
+
+priv fn push_iceberg_snapshot(mut b: std.bytes.Bytes, snap: IcebergSnapshot, location: str) {
+    push_json_i64_field(mut b, "{\"snapshot-id\":", snap.snapshot_id)
+    push_json_i64_field(mut b, ",\"sequence-number\":", snap.sequence_number)
+    push_json_i64_field(mut b, ",\"timestamp-ms\":", snap.timestamp_ms)
+    push_json_str_field(mut b, ",\"operation\":", snap.operation)
+    b.push_str(",\"manifest-list\":")
+    b.push_byte(34)
+    let loc_len = location.len()
+    while loc_len > 0 && location.byte(loc_len - 1) == 47u8 { loc_len -= 1 }
+    push_json_escaped(mut b, location[0..loc_len])
+    b.push_str("/metadata/snap-")
+    b.push_i64(snap.snapshot_id)
+    b.push_str("-1.avro\"")
+    push_json_str_field(mut b, ",\"summary\":{\"operation\":", snap.operation)
+    b.push_str(",\"added-records\":\"")
+    b.push_u64(snap.added_records)
+    b.push_str("\",\"added-files\":\"")
+    b.push_u64(snap.added_files)
+    b.push_str("\",\"added-bytes\":\"")
+    b.push_u64(snap.added_bytes)
+    b.push_str("\"}}")
+}
+
+priv fn push_iceberg_watermarks(mut b: std.bytes.Bytes, t: TableMapping) {
+    b.push_byte(91)
+    let i = 0
+    while i < t.watermarks.len() {
+        if i > 0 { b.push_byte(44) }
+        let w = t.watermarks[i]
+        push_json_str_field(mut b, "{\"topic\":", w.topic)
+        push_json_i64_field(mut b, ",\"partition\":", w.partition.to_i64())
+        push_json_i64_field(mut b, ",\"committed-offset\":", w.committed_offset)
+        b.push_byte(125)
+        i += 1
+    }
+    b.push_byte(93)
+}
+
+pub fn IcebergSink.render_metadata_json(s: IcebergSink, topic: str) -> str {
+    let .Some(t) = s.tables.get_view_str(topic) else { return "{}" }
+    let max_col = 0
+    let fi = 0
+    while fi < t.fields.len() {
+        if t.fields[fi].id > max_col { max_col = t.fields[fi].id }
+        fi += 1
+    }
+    let cap: u64 = 1024 + t.fields.len() * 128 + t.snapshots.len() * 512 + t.watermarks.len() * 128 + t.table_uuid.len() + t.location.len() * 2 + t.topic.len() * 2 + t.error_table.len() * 2
+    let b = std.bytes.Bytes.with_capacity(cap)
+    b.push_str("{\"format-version\":2")
+    push_json_str_field(mut b, ",\"table-uuid\":", t.table_uuid)
+    push_json_str_field(mut b, ",\"location\":", t.location)
+    push_json_i64_field(mut b, ",\"last-sequence-number\":", t.last_sequence_number)
+    push_json_i64_field(mut b, ",\"last-updated-ms\":", t.last_updated_ms)
+    push_json_i64_field(mut b, ",\"last-column-id\":", max_col.to_i64())
+    push_json_i64_field(mut b, ",\"current-schema-id\":", t.schema_id.to_i64())
+    b.push_str(",\"schemas\":[")
+    push_iceberg_schema(mut b, t)
+    b.push_str("],\"default-spec-id\":0,\"partition-specs\":[{\"spec-id\":0,\"fields\":[]}],\"last-partition-id\":999,\"default-sort-order-id\":0,\"sort-orders\":[{\"order-id\":0,\"fields\":[]}],\"properties\":{\"write.format.default\":\"parquet\"")
+    push_json_str_field(mut b, ",\"tailbird.topic\":", t.topic)
+    push_json_str_field(mut b, ",\"tailbird.error-table\":", t.error_table)
+    push_json_i64_field(mut b, "},\"current-snapshot-id\":", t.current_snapshot_id)
+    b.push_str(",\"snapshots\":[")
+    let si = 0
+    while si < t.snapshots.len() {
+        if si > 0 { b.push_byte(44) }
+        push_iceberg_snapshot(mut b, t.snapshots[si], t.location)
+        si += 1
+    }
+    b.push_str("],\"snapshot-log\":[")
+    let li = 0
+    while li < t.snapshots.len() {
+        if li > 0 { b.push_byte(44) }
+        let snap = t.snapshots[li]
+        push_json_i64_field(mut b, "{\"snapshot-id\":", snap.snapshot_id)
+        push_json_i64_field(mut b, ",\"timestamp-ms\":", snap.timestamp_ms)
+        b.push_byte(125)
+        li += 1
+    }
+    push_json_i64_field(mut b, "],\"metadata-log\":[],\"refs\":{\"main\":{\"snapshot-id\":", t.current_snapshot_id)
+    b.push_str(",\"type\":\"branch\"}},\"tailbird-committed-offsets\":")
+    push_iceberg_watermarks(mut b, t)
+    b.push_byte(125)
+    b.into_str() ?? ""
+}
+
+test "iceberg sink commits watermarks and rejects duplicate offsets" {
+    let sink = IcebergSink.new()
+    assert sink.map_topic("orders", "db.orders", "s3://tailbird-warehouse/db/orders")
+    assert !sink.map_topic("orders", "db.other", "s3://tailbird-warehouse/db/other")
+    assert sink.topic_names().len() == 1
+    assert sink.watermark("orders", 0) == -1
+    let table = sink.table_for("orders") ?? TableMapping.new("", "", "")
+    assert table.table_namespace == "db" && table.table_name == "orders"
+    assert table.error_table == "db.orders_errors"
+    assert table.table_uuid.len() == 36
+
+    let c0 = sink.commit_record("orders", 0, 0, "tailbird", "{\"id\":1}", true)
+    assert c0 is .Committed { .. }
+    let c1 = sink.commit_record("orders", 0, 1, "k1", "{\"id\":2}", true)
+    assert c1 is .Committed { .. }
+    let c2 = sink.commit_record("orders", 0, 2, "k2", "{\"id\":3}", true)
+    assert c2 is .Committed { .. }
+    assert sink.watermark("orders", 0) == 2
+    assert sink.total_committed == 3
+
+    let dup = sink.commit_record("orders", 0, 1, "k1", "{\"id\":2}", true)
+    assert dup is .Duplicate { .. }
+    assert match dup {
+        .Duplicate { committed_offset, .. } => committed_offset == 2
+        _ => false
+    }
+    assert sink.watermark("orders", 0) == 2
+    assert sink.total_duplicates_rejected == 1
+    assert sink.total_committed == 3
+
+    assert sink.commit_record("orders", 1, 0, "p1", "{\"id\":9}", true) is .Committed { .. }
+    assert sink.watermark("orders", 1) == 0
+    assert sink.watermark("orders", 0) == 2
+
+    let none = sink.commit_record("unknown", 0, 0, "k", "v", true)
+    assert none is .NoTable { .. }
+    assert sink.error_table_for("unknown") == ""
+}
+
+test "iceberg v2 metadata json snapshots and offset summary" {
+    let sink = IcebergSink.new()
+    let mapping = TableMapping.new("events", "analytics.events", "s3://bucket/warehouse/analytics/events")
+    let mapping = mapping.with_field("id", "string", true)
+    let mapping = mapping.with_field("payload", "string", false)
+    assert sink.register_table(mapping)
+    assert sink.commit("events", 0, 0, "a", "{\"id\":\"a\",\"payload\":\"x\"}") is .Committed { .. }
+    assert sink.commit("events", 0, 1, "b", "{\"id\":\"b\"}") is .Committed { .. }
+    assert sink.commit("events", 0, 2, "c", "{\"id\":\"c\",\"payload\":\"y\"}") is .Committed { .. }
+
+    let snap1 = sink.flush("events", 1700000000000) ?? IcebergSnapshot {
+        snapshot_id: 0, sequence_number: 0, timestamp_ms: 0, operation: "", added_records: 0, added_files: 0, added_bytes: 0
+    }
+    assert snap1.sequence_number == 1
+    assert snap1.added_records == 3
+    assert snap1.added_files == 1
+    assert snap1.snapshot_id >= 1000000000
+
+    let meta = sink.render_metadata_json("events")
+    assert meta.starts_with("{") && meta.ends_with("}")
+    assert meta.contains("\"format-version\":2")
+    assert meta.contains("\"table-uuid\":\"")
+    assert meta.contains("\"location\":\"s3://bucket/warehouse/analytics/events\"")
+    assert meta.contains("\"last-sequence-number\":1")
+    assert meta.contains("\"current-snapshot-id\":${snap1.snapshot_id}")
+    assert meta.contains("\"snapshots\":[")
+    assert meta.contains("\"snapshot-id\":${snap1.snapshot_id}")
+    assert meta.contains("\"added-records\":\"3\"")
+    assert meta.contains("\"schemas\":[")
+    assert meta.contains("\"type\":\"struct\"")
+    assert meta.contains("\"name\":\"id\"")
+    assert meta.contains("\"required\":true")
+    assert meta.contains("\"name\":\"payload\"")
+    assert meta.contains("\"required\":false")
+    assert meta.contains("\"tailbird-committed-offsets\":[")
+    assert meta.contains("\"topic\":\"events\"")
+    assert meta.contains("\"partition\":0")
+    assert meta.contains("\"committed-offset\":2")
+    assert meta.contains("\"write.format.default\":\"parquet\"")
+
+    assert sink.commit("events", 0, 3, "d", "{\"id\":\"d\"}") is .Committed { .. }
+    let snap2 = match sink.flush("events", 1700000005000) {
+        .Some(x) => x,
+        .None => IcebergSnapshot { snapshot_id: 0, sequence_number: 0, timestamp_ms: 0, operation: "", added_records: 0, added_files: 0, added_bytes: 0 }
+    }
+    assert snap2.sequence_number == 2
+    assert snap2.added_records == 1
+    let meta2 = sink.render_metadata_json("events")
+    assert meta2.contains("\"last-sequence-number\":2")
+    assert meta2.contains("\"current-snapshot-id\":${snap2.snapshot_id}")
+    assert meta2.contains("\"snapshot-id\":${snap1.snapshot_id}")
+    assert meta2.contains("\"snapshot-id\":${snap2.snapshot_id}")
+    assert meta2.contains("\"committed-offset\":3")
+    assert sink.render_metadata_json("missing") == "{}"
+}
+
+test "iceberg error table routing for schema failures" {
+    let sink = IcebergSink.new()
+    let mapping = TableMapping.new("payments", "finance.payments", "s3://bucket/finance/payments")
+    let mapping = mapping.with_field("id", "string", true)
+    assert sink.register_table(mapping)
+
+    let ok = sink.commit("payments", 0, 0, "p0", "{\"id\":\"p0\",\"amount\":10}")
+    assert ok is .Committed { .. }
+    let bad = sink.commit("payments", 0, 1, "p1", "{\"amount\":20}")
+    assert bad is .RoutedToError { .. }
+    assert match bad {
+        .RoutedToError { error_table, offset, .. } => error_table == "finance.payments_errors" && offset == 1
+        _ => false
+    }
+    assert sink.watermark("payments", 0) == 1
+    assert sink.error_table_for("payments") == "finance.payments_errors"
+    assert sink.error_records.len() == 1
+    assert sink.error_records[0].offset == 1
+    assert sink.error_records[0].error_table == "finance.payments_errors"
+    assert sink.error_records_for_topic("payments").len() == 1
+    assert sink.total_errors_routed == 1
+    assert sink.total_committed == 1
+
+    let t = sink.table_for("payments") ?? mapping
+    assert t.records_committed == 1
+    assert t.error_records_routed == 1
+
+    let bad2 = sink.commit_record("payments", 0, 2, "p2", "not-json", false)
+    assert bad2 is .RoutedToError { .. }
+    assert sink.error_records.len() == 2
+    assert sink.watermark("payments", 0) == 2
+    let dup = sink.commit_record("payments", 0, 2, "p2", "not-json", false)
+    assert dup is .Duplicate { .. }
+    assert sink.error_records.len() == 2
+
+    assert sink.map_topic_with_error_table(TopicSinkSpec { topic: "clicks", table: "web.clicks", location: "s3://bucket/web/clicks", error_table: "web.clicks_dlq" })
+    let r = sink.commit_record("clicks", 0, 0, "c0", "raw", false)
+    assert match r {
+        .RoutedToError { error_table, .. } => error_table == "web.clicks_dlq"
+        _ => false
+    }
+}
+
+test "iceberg validation rejects lookalike values and empty flushes" {
+    let sink = IcebergSink.new()
+    let mapping = TableMapping.new("orders", "analytics.ops.orders", "s3://bucket/orders")
+    assert mapping.table_namespace == "analytics.ops" && mapping.table_name == "orders"
+    let mapping = mapping.with_field("id", "string", true)
+    assert sink.register_table(mapping)
+    assert sink.flush("orders", 1000) is .None
+    assert sink.table_for("orders") is .Some(_)
+    assert sink.commit("orders", 0, 0, "k", "{\"payload\":\"id\"}") is .RoutedToError { .. }
+    assert sink.commit("orders", 0, 1, "k", "{\"nested\":{\"id\":\"x\"}}") is .RoutedToError { .. }
+    assert sink.commit("orders", 0, 2, "k", "not-object") is .RoutedToError { .. }
+    let committed = sink.commit("orders", 0, 3, "k", "{\"id\":\"x\"}")
+    assert match committed {
+        .Committed { sequence_number, .. } => sequence_number == 1
+        _ => false
+    }
+    let snap = sink.flush("orders", 2000) ?? IcebergSnapshot {
+        snapshot_id: 0, sequence_number: 0, timestamp_ms: 0, operation: "", added_records: 0, added_files: 0, added_bytes: 0
+    }
+    assert snap.sequence_number == 1 && snap.added_records == 1
+    assert sink.flush("orders", 3000) is .None
+    assert sink.render_metadata_json("orders").contains("\"last-sequence-number\":1")
+
+    let m2 = TableMapping.new("t", "db.t", "s3://b/t")
+    m2.fields.push(IcebergField { id: 7, name: "a", type_name: "string", required: false })
+    let m3 = m2.with_field("c", "int", false)
+    assert m3.fields.len() == 2 && m3.fields[1].id == 8
+}
+
+test "iceberg rejects invalid mappings and schema evolution fields" {
+    let sink = IcebergSink.new()
+    assert !sink.map_topic("", "db.t", "s3://b/t")
+    assert !sink.map_topic("   ", "db.t", "s3://b/t")
+    assert !sink.map_topic("t", "", "s3://b/t")
+    assert !sink.map_topic("t", "db.t", " ")
+    assert sink.map_topic("t1", "db.shared", "s3://b/shared")
+    assert !sink.map_topic("t2", "db.shared", "s3://b/shared2")
+    assert !sink.map_topic("t3", " db.shared ", "s3://b/shared3")
+    assert sink.map_topic("t4", "db.other", "s3://b/other")
+    assert sink.topic_names().len() == 2
+
+    let base = TableMapping.new("events", "db.events", "s3://b/events")
+    let with_id = base.with_field("id", "string", true)
+    assert with_id.fields.len() == 1 && with_id.fields[0].id == 1
+    assert with_id.schema_id == 1
+    let dup = with_id.clone().with_field("id", "int", false)
+    assert dup.fields.len() == 1 && dup.schema_id == 1
+    let empty_name = with_id.clone().with_field("  ", "int", false)
+    assert empty_name.fields.len() == 1
+    let bad_type = with_id.clone().with_field("n", "not-a-type", false)
+    assert bad_type.fields.len() == 1 && bad_type.schema_id == 1
+    let bad_decimal = with_id.clone().with_field("d", "decimal(0,0)", false)
+    assert bad_decimal.fields.len() == 1
+    let bad_decimal2 = with_id.clone().with_field("d", "decimal(5,6)", false)
+    assert bad_decimal2.fields.len() == 1
+    let bad_fixed = with_id.clone().with_field("f", "fixed[0]", false)
+    assert bad_fixed.fields.len() == 1
+    let dec = with_id.clone().with_field("amount", "decimal(10, 2)", false)
+    assert dec.fields.len() == 2 && dec.fields[1].id == 2 && dec.schema_id == 2
+    let fixed = dec.with_field("hash", "fixed[16]", false)
+    assert fixed.fields.len() == 3 && fixed.fields[2].id == 3
+    let fixed2 = fixed.clone().with_field("hash2", "fixed(8)", false)
+    assert fixed2.fields.len() == 4
+    let long = fixed2.with_field("ts", "timestamp_ns", false)
+    assert long.fields.len() == 5 && long.schema_id == 5
+}
+
+test "iceberg stamps monotonic watermarks and validates null required fields" {
+    let mapping = TableMapping.new("orders", "db.orders", "s3://b/orders")
+    let mapping = mapping.with_field("id", "string", true)
+    let mapping = mapping.with_field("note", "string", false)
+    assert mapping.schema_id == 2
+    let marked = mapping.clone().set_watermark("orders", 0, 5)
+    let marked = marked.set_watermark("orders", 0, 2)
+    assert marked.watermarks[0].committed_offset == 5
+    let marked = marked.set_watermark("orders", 0, -1)
+    assert marked.watermarks[0].committed_offset == 5
+    let marked = marked.set_watermark("orders", 1, -1)
+    assert marked.watermarks.len() == 1
+    let marked = marked.set_watermark("orders", 1, 0)
+    assert marked.watermarks.len() == 2 && marked.watermarks[1].committed_offset == 0
+
+    let sink = IcebergSink.new()
+    assert sink.register_table(mapping)
+    assert sink.commit("orders", 0, 5, "k", "{\"id\":\"ok\"}") is .Committed { .. }
+    assert sink.commit("orders", 0, 4, "k", "{\"id\":\"old\"}") is .Duplicate { .. }
+    assert sink.watermark("orders", 0) == 5
+    assert sink.commit("orders", 0, 6, "k", "{\"id\":null}") is .RoutedToError { .. }
+    assert sink.commit("orders", 0, 7, "k", "{\"note\":\"x\"}") is .RoutedToError { .. }
+    assert sink.commit("orders", 0, 8, "k", "{\"id\":") is .RoutedToError { .. }
+    assert sink.commit("orders", 0, 9, "k", "[1,2]") is .RoutedToError { .. }
+    assert sink.commit("orders", 0, 10, "k", "{\"id\":\"ok\",\"note\":null}") is .Committed { .. }
+    assert sink.watermark("orders", 0) == 10
+    assert sink.error_records.len() == 4
+    assert sink.commit("orders", 0, 10, "k", "{\"id\":\"ok\"}") is .Duplicate { .. }
+    assert sink.error_records.len() == 4
+
+    assert sink.map_topic("raw", "db.raw", "s3://b/raw")
+    assert sink.commit("raw", 0, 0, "k", "not-json") is .RoutedToError { .. }
+    assert sink.watermark("raw", 0) == 0
+    assert sink.commit("raw", 0, 1, "k", "{\"anything\":1}") is .Committed { .. }
+    assert sink.flush("raw", 1000).is_some()
+}
+
+test "iceberg snapshot ids advance across tables and metadata escapes text" {
+    let sink = IcebergSink.new()
+    assert sink.map_topic("a", "db.a", "s3://bucket/we\"ird\npath/")
+    let mapping = TableMapping.new("b", "db.b", "s3://bucket/b")
+    let mapping = mapping.with_field("we\"ird", "string", true)
+    assert sink.register_table(mapping)
+    assert sink.commit("a", 0, 0, "k", "{\"id\":1}") is .Committed { .. }
+    let snap1 = sink.flush("a", 1000) ?? IcebergSnapshot {
+        snapshot_id: 0, sequence_number: 0, timestamp_ms: 0, operation: "", added_records: 0, added_files: 0, added_bytes: 0
+    }
+    assert sink.commit("a", 0, 1, "k", "{\"id\":2}") is .Committed { .. }
+    let snap2 = sink.flush("a", 2000) ?? snap1
+    assert snap2.snapshot_id > snap1.snapshot_id
+    assert snap1.sequence_number == 1 && snap2.sequence_number == 2
+    assert sink.commit("b", 0, 0, "k", "{\"we\\\"ird\":\"v\"}") is .Committed { .. }
+    let snap3 = sink.flush("b", 3000) ?? snap1
+    assert snap3.snapshot_id > snap2.snapshot_id
+    assert snap3.sequence_number == 1
+    let meta_a = sink.render_metadata_json("a")
+    let meta_b = sink.render_metadata_json("b")
+    assert is_valid_json(meta_a) && is_valid_json(meta_b)
+    assert meta_a.contains("we\\\"ird\\npath")
+    assert meta_b.contains("we\\\"ird")
+    assert meta_b.contains("\"current-snapshot-id\":${snap3.snapshot_id}")
+
+    let manual = TableMapping.new("c", "db.c", "s3://b/c")
+    manual.current_snapshot_id = 2000000000i64
+    manual.snapshots.push(IcebergSnapshot {
+        snapshot_id: 2000000000i64,
+        sequence_number: 1i64,
+        timestamp_ms: 1i64,
+        operation: "append",
+        added_records: 0u64,
+        added_files: 0u64,
+        added_bytes: 0u64,
+    })
+    assert sink.register_table(manual)
+    assert sink.commit("c", 0, 0, "k", "{\"id\":1}") is .Committed { .. }
+    let snap4 = sink.flush("c", 4000) ?? snap1
+    assert snap4.snapshot_id > 2000000000i64
+}
+
+test "iceberg custom error table routing records source metadata" {
+    let sink = IcebergSink.new()
+    let mapping = TableMapping.new("clicks", "web.clicks", "s3://b/clicks")
+    let mapping = mapping.with_error_table("web.clicks_dlq")
+    let mapping = mapping.with_field("id", "string", true)
+    assert sink.register_table(mapping)
+    assert sink.commit("clicks", 3, 7, "ck", "{\"bad\":true}") is .RoutedToError { .. }
+    let records = sink.error_records_for_topic("clicks")
+    assert records.len() == 1
+    assert records[0].error_table == "web.clicks_dlq"
+    assert records[0].partition == 3 && records[0].offset == 7
+    assert records[0].key == "ck" && records[0].value == "{\"bad\":true}"
+    assert records[0].reason == "schema validation failed"
+    assert sink.error_records_for_topic("other").len() == 0
+    assert sink.error_table_for("clicks") == "web.clicks_dlq"
+}
+
+test "iceberg rejects negative partitions and decodes escaped required keys" {
+    let sink = IcebergSink.new()
+    let mapping = TableMapping.new("orders", "db.orders", "s3://b/orders")
+    let mapping = mapping.with_field("id", "string", true)
+    assert sink.register_table(mapping)
+    assert sink.commit("orders", -1, 0, "k", "{\"id\":\"x\"}") is .Duplicate { .. }
+    assert sink.watermark("orders", 0) == -1
+    assert sink.commit("orders", 0, 0, "k", r#"{"i\u0064":"x"}"#) is .Committed { .. }
+    assert sink.commit("orders", 0, 1, "k", r#"{"i\u0064":null}"#) is .RoutedToError { .. }
+    assert sink.watermark("orders", 0) == 1
+    let m = TableMapping.new("t", "db.t", "s3://b/t")
+    let m = m.set_watermark("t", -1, 0)
+    assert m.watermarks.len() == 0
+    assert sink.map_topic("orders", "db.other", "s3://b/other") == false
+    assert sink.map_topic(" orders ", "db.other", "s3://b/other") == false
+}

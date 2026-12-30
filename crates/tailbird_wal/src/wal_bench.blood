@@ -1,0 +1,123 @@
+namespace tailbird_wal
+
+pub fn bench_wal_append_write_batch(mut b: std.perf.Bencher) -> u64 {
+    let ext: u64 = 1048576
+    let ring = WalRing.new(WalConfig { extent_size: ext, num_extents: 8, dir: "" })
+    let pending = WalPending.new(0, ext, 16384)
+    let payload = Vec.with_capacity<u8>(4096)
+    let i: u64 = 0
+    while i < 4096 {
+        payload.push(((i * 31 + 7) % 251).to_u8())
+        i += 1
+    }
+    let acc: u64 = 0
+    let seq: u64 = 0
+    while b.step() {
+        seq += 1
+        let lsn = pending.append(1, 7, seq, payload)
+        let batch = pending.take_batch(ring.flushed_lsn)
+        let end = ring.write_batch(batch)
+        let head_byte = ring.img.byte(batch.base_lsn % ring.size).to_u64()
+        let crc_byte = ring.img.byte((batch.base_lsn + 52) % ring.size).to_u64()
+        let tail_byte = ring.img.byte((end - 1) % ring.size).to_u64()
+        acc = acc.wrapping_add(lsn)
+            .wrapping_add(end)
+            .wrapping_add(batch.frame_count)
+            .wrapping_add(head_byte)
+            .wrapping_add(crc_byte)
+            .wrapping_add(tail_byte)
+    }
+    acc
+}
+
+pub fn bench_wal_append_write_pending(mut b: std.perf.Bencher) -> u64 {
+    let ext: u64 = 1048576
+    let ring = WalRing.new(WalConfig { extent_size: ext, num_extents: 8, dir: "" })
+    let pending = WalPending.new(0, ext, 16384)
+    let payload = Vec.with_capacity<u8>(4096)
+    let i: u64 = 0
+    while i < 4096 {
+        payload.push(((i * 31 + 7) % 251).to_u8())
+        i += 1
+    }
+    let acc: u64 = 0
+    let seq: u64 = 0
+    while b.step() {
+        seq += 1
+        let lsn = pending.append(1, 7, seq, payload)
+        let base_lsn = pending.base
+        let frames = pending.frame_count
+        let end = ring.write_pending(mut pending)
+        let head_byte = ring.img.byte(base_lsn % ring.size).to_u64()
+        let crc_byte = ring.img.byte((base_lsn + 52) % ring.size).to_u64()
+        let tail_byte = ring.img.byte((end - 1) % ring.size).to_u64()
+        acc = acc.wrapping_add(lsn)
+            .wrapping_add(end)
+            .wrapping_add(frames)
+            .wrapping_add(head_byte)
+            .wrapping_add(crc_byte)
+            .wrapping_add(tail_byte)
+    }
+    acc
+}
+
+pub fn bench_wal_append_direct(mut b: std.perf.Bencher) -> u64 {
+    let ext: u64 = 1048576
+    let ring = WalRing.new(WalConfig { extent_size: ext, num_extents: 8, dir: "" })
+    let payload = Vec.with_capacity<u8>(4096)
+    let i: u64 = 0
+    while i < 4096 {
+        payload.push(((i * 31 + 7) % 251).to_u8())
+        i += 1
+    }
+    let acc: u64 = 0
+    let seq: u64 = 0
+    while b.step() {
+        seq += 1
+        let base_lsn = ring.write_lsn
+        let lsn = ring.append_direct(1, 7, seq, payload)
+        let end = ring.flushed_lsn
+        let head_byte = ring.img.byte(base_lsn % ring.size).to_u64()
+        let crc_byte = ring.img.byte((base_lsn + 52) % ring.size).to_u64()
+        let tail_byte = ring.img.byte((end - 1) % ring.size).to_u64()
+        acc = acc.wrapping_add(lsn)
+            .wrapping_add(end)
+            .wrapping_add(1)
+            .wrapping_add(head_byte)
+            .wrapping_add(crc_byte)
+            .wrapping_add(tail_byte)
+    }
+    acc
+}
+
+pub fn bench_wal_recover(mut b: std.perf.Bencher) -> u64 {
+    let ext: u64 = 512
+    let ring = WalRing.new(WalConfig { extent_size: ext, num_extents: 8, dir: "" })
+    let pending = WalPending.new(0, ext, 65536)
+    let payload = Vec.with_capacity<u8>(64)
+    let i: u64 = 0
+    while i < 64 {
+        payload.push(((i * 13 + 3) % 251).to_u8())
+        i += 1
+    }
+    let n: u64 = 0
+    while n < 32 {
+        let _ = pending.append((n % 4).to_u32() + 1, 5, n + 1, payload)
+        n += 1
+    }
+    let batch = pending.take_batch(0)
+    let _ = ring.write_batch(batch)
+    let flushed = ring.flushed_lsn
+    let acc: u64 = 0
+    while b.step() {
+        let res = recover(ring, 0, flushed)
+        let total = res.valid_end_lsn.wrapping_add(res.frame_count)
+        for f in res.frames {
+            total = total.wrapping_add(f.lsn)
+                .wrapping_add(f.payload.len())
+                .wrapping_add(f.payload.byte(0).to_u64())
+        }
+        acc = acc.wrapping_add(total)
+    }
+    acc
+}

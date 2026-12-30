@@ -1,0 +1,57 @@
+namespace tailbird_features
+
+pub fn bench_features_render_metrics(mut b: std.perf.Bencher) -> u64 {
+    let m = MetricsRegistry.new()
+    m.record_produce(120)
+    m.record_produce(80)
+    m.record_fetch(64)
+    m.set_active_connections(3)
+    m.set_topics(4)
+    m.set_partitions(12)
+    m.set_raft_term(7)
+    m.inc_wal_flush()
+    m.set_schema_count(2)
+    m.set_consumer_lag(9)
+    let sample = m.render_prometheus()
+    let out = std.bytes.Bytes.with_capacity(1536)
+    let acc: u64 = sample.len()
+    while b.step() {
+        out.clear()
+        m.render_prometheus_into(mut out)
+        acc = acc.wrapping_add(out.len())
+        acc = acc.wrapping_add(out.byte(0).to_u64())
+    }
+    acc
+}
+
+pub fn bench_features_admin_topics_json(mut b: std.perf.Bencher) -> u64 {
+    let api = AdminApi.new()
+    let _ = api.add_topic(TopicInfo { name: "audit", partitions: 1, replication_factor: 1 })
+    let _ = api.add_topic(TopicInfo { name: "events", partitions: 2, replication_factor: 3, cleanup_policy: "Compact", kind: "Object" })
+    let _ = api.add_topic(TopicInfo { name: "orders", partitions: 4, replication_factor: 3, cleanup_policy: "Delete", kind: "Replicated" })
+    let _ = api.add_topic(TopicInfo { name: "payments", partitions: 8, replication_factor: 3 })
+    let req = HttpRequest.new("GET", "/api/v1/topics", "")
+    let acc: u64 = 0
+    while b.step() {
+        let reply = api.handle_http(req)
+        acc = acc.wrapping_add(reply.body.len())
+        acc = acc.wrapping_add(reply.body.byte(0).to_u64())
+    }
+    acc
+}
+
+pub fn bench_features_schema_register_lookup(mut b: std.perf.Bencher) -> u64 {
+    let reg = SchemaRegistry.new()
+    let s1 = "{\"type\":\"record\",\"name\":\"User\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"}]}"
+    let s2 = "{\"type\":\"record\",\"name\":\"User\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"email\",\"type\":\"string\",\"default\":\"\"}]}"
+    let acc: u64 = 0
+    while b.step() {
+        let id = result_id(reg.register("bench-value", .Avro, s1))
+        let found = reg.schema_by_id(id)
+        let compat = reg.check_compatible("bench-value", "latest", .Avro, s2)
+        let ok = if compat is .Ok(true) { 1u64 } else { 0u64 }
+        let present = if found is .Some(_) { 1u64 } else { 0u64 }
+        acc = acc.wrapping_add(id).wrapping_add(ok).wrapping_add(present)
+    }
+    acc
+}

@@ -1,0 +1,89 @@
+namespace tailbird_proto
+
+@derive(Eq, Show)
+pub struct TopicPartitions {
+    pub topic_id: Uuid
+    pub partitions: Vec<i32>
+}
+
+pub fn TopicPartitions.decode(mut r: WireReader, flex: bool) -> TopicPartitions fails { ProtoError } {
+    let topic_id: Uuid = r.read_uuid()?
+    let partitions: Vec<i32> = codec_read_i32_vec(mut r, flex)?
+    codec_skip_tags(mut r, flex)?
+    TopicPartitions { topic_id, partitions }
+}
+
+pub fn TopicPartitions.encode(t: TopicPartitions, mut w: WireWriter, flex: bool) {
+    w.write_uuid(t.topic_id)
+    codec_write_i32_vec(mut w, t.partitions, flex)
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct Assignment {
+    pub topic_partitions: Vec<TopicPartitions>
+}
+
+pub fn Assignment.decode(mut r: WireReader, flex: bool) -> Assignment fails { ProtoError } {
+    let n: u32 = codec_read_array_len(mut r, flex)?
+    let topic_partitions: Vec<TopicPartitions> = Vec.with_capacity(codec_vec_cap(n))
+    let i: u32 = 0
+    while i < n {
+        topic_partitions.push(TopicPartitions.decode(mut r, flex)?)
+        i += 1
+    }
+    codec_skip_tags(mut r, flex)?
+    Assignment { topic_partitions }
+}
+
+pub fn Assignment.encode(a: Assignment, mut w: WireWriter, flex: bool) {
+    codec_write_array_len(mut w, a.topic_partitions.len(), flex)
+    for tp in a.topic_partitions {
+        tp.encode(mut w, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Copy, Eq, Show)
+pub struct LeaderIdAndEpoch {
+    pub leader_id: i32 = -1
+    pub leader_epoch: i32 = -1
+}
+
+pub fn LeaderIdAndEpoch.decode(mut r: WireReader, flex: bool) -> LeaderIdAndEpoch fails { ProtoError } {
+    let leader_id: i32 = r.read_i32()?
+    let leader_epoch: i32 = r.read_i32()?
+    codec_skip_tags(mut r, flex)?
+    LeaderIdAndEpoch { leader_id, leader_epoch }
+}
+
+pub fn LeaderIdAndEpoch.encode(l: LeaderIdAndEpoch, mut w: WireWriter, flex: bool) {
+    w.write_i32(l.leader_id)
+    w.write_i32(l.leader_epoch)
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct NodeEndpoint {
+    pub node_id: i32
+    pub host: str
+    pub port: i32
+    pub rack: Option<str>
+}
+
+pub fn NodeEndpoint.decode(mut r: WireReader, flex: bool) -> NodeEndpoint fails { ProtoError } {
+    let node_id: i32 = r.read_i32()?
+    let host: str = codec_read_str(mut r, flex)?
+    let port: i32 = r.read_i32()?
+    let rack: Option<str> = codec_read_nullable_str(mut r, flex)?
+    codec_skip_tags(mut r, flex)?
+    NodeEndpoint { node_id, host, port, rack }
+}
+
+pub fn NodeEndpoint.encode(n: NodeEndpoint, mut w: WireWriter, flex: bool) {
+    w.write_i32(n.node_id)
+    codec_write_str(mut w, n.host, flex)
+    w.write_i32(n.port)
+    codec_write_nullable_str(mut w, n.rack, flex)
+    codec_write_tags(mut w, flex)
+}

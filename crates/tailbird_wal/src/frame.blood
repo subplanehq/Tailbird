@@ -1,0 +1,630 @@
+namespace tailbird_wal
+
+pub const HDR_LEN: u64 = 48
+pub const PAD_GROUP: u32 = 0xffffffff
+pub const MAX_PAYLOAD_LEN: u64 = 16777216
+pub const ALIGN_4K: u64 = 4096
+
+priv const WAL_CRC_POLY: u32 = 0x82f63b78
+priv const NORMAL_POLY: u32 = 0x1edc6f41
+priv const INV32: u64 = 0x7e6b086b
+priv const Y_INIT_ZERO: u32 = 0x2a26f826
+
+priv fn wal_crc_tables() -> [[u32; 256]; 8] {
+    let all: [[u32; 256]; 8] = [[0u32; 256]; 8]
+    let base: [u32; 256] = [0u32; 256]
+    for n in 0u64..256u64 {
+        let c: u32 = n.to_u32()
+        for _ in 0u64..8u64 {
+            c = if (c & 1u32) != 0u32 { (c >> 1) ^ WAL_CRC_POLY } else { c >> 1 }
+        }
+        base[n] = c
+    }
+    all[0] = base
+    for k in 1u64..8u64 {
+        let prev_row: [u32; 256] = all[k - 1u64]
+        let row: [u32; 256] = [0u32; 256]
+        for n in 0u64..256u64 {
+            let prev: u32 = prev_row[n]
+            row[n] = (prev >> 8) ^ base[(prev & 0xffu32).to_u64()]
+        }
+        all[k] = row
+    }
+    all
+}
+
+priv const WAL_CRC_T: [[u32; 256]; 8] = wal_crc_tables()
+
+@inline(always)
+@overflow(wrap)
+priv fn wal_crc_table4(c: u32, d: [u8], i: u64) -> u32 requires i <= d.len() && 4u64 <= d.len() - i {
+    let w: u32 = std.bytes.load_u32_le(d, i) ^ c
+    WAL_CRC_T[3][(w & 255u32).to_u64()] ^ WAL_CRC_T[2][((w >> 8) & 255u32).to_u64()]
+        ^ WAL_CRC_T[1][((w >> 16) & 255u32).to_u64()] ^ WAL_CRC_T[0][(w >> 24).to_u64()]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wal_crc_table8(c: u32, d: [u8], i: u64) -> u32 requires i <= d.len() && 8u64 <= d.len() - i {
+    let w: u32 = std.bytes.load_u32_le(d, i) ^ c
+    let v: u32 = std.bytes.load_u32_le(d, i + 4u64)
+    WAL_CRC_T[7][(w & 255u32).to_u64()] ^ WAL_CRC_T[6][((w >> 8) & 255u32).to_u64()]
+        ^ WAL_CRC_T[5][((w >> 16) & 255u32).to_u64()] ^ WAL_CRC_T[4][(w >> 24).to_u64()]
+        ^ WAL_CRC_T[3][(v & 255u32).to_u64()] ^ WAL_CRC_T[2][((v >> 8) & 255u32).to_u64()]
+        ^ WAL_CRC_T[1][((v >> 16) & 255u32).to_u64()] ^ WAL_CRC_T[0][(v >> 24).to_u64()]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wal_crc_tail(c_in: u32, d: [u8], i_in: u64) -> u32 requires i_in <= d.len() {
+    let c: u32 = c_in
+    let n: u64 = d.len()
+    let i = i_in
+    if n - i >= 8u64 { c = wal_crc_table8(c, d, i); i += 8u64 }
+    if n - i >= 4u64 { c = wal_crc_table4(c, d, i); i += 4u64 }
+    if i < n { c = WAL_CRC_T[0][((c ^ d[i].to_u32()) & 0xffu32).to_u64()] ^ (c >> 8); i += 1u64 }
+    if i < n { c = WAL_CRC_T[0][((c ^ d[i].to_u32()) & 0xffu32).to_u64()] ^ (c >> 8); i += 1u64 }
+    if i < n { c = WAL_CRC_T[0][((c ^ d[i].to_u32()) & 0xffu32).to_u64()] ^ (c >> 8) }
+    c ^ 0xffff_ffffu32
+}
+
+@overflow(wrap)
+priv fn normal_xtime(r: u32) -> u32 {
+    if (r & 0x8000_0000u32) != 0u32 {
+        (r << 1u32) ^ NORMAL_POLY
+    } else {
+        r << 1u32
+    }
+}
+
+priv fn normal_xtimes(base_in: u32, count: u64) -> u32 {
+    let r: u32 = base_in
+    let i: u64 = 0
+    while i < count {
+        r = normal_xtime(r)
+        i += 1
+    }
+    r
+}
+
+priv fn make_reduce_tbl() -> [[u32; 256]; 4] {
+    let out: [[u32; 256]; 4] = [[0u32; 256]; 4]
+    let k: u64 = 0
+    while k < 4 {
+        let t: [u32; 256] = [0u32; 256]
+        let base: u32 = normal_xtimes(1u32, 32u64 + k * 8u64)
+        let vals: [u32; 8] = [0u32; 8]
+        let j: u64 = 0
+        while j < 8 {
+            vals[j] = normal_xtimes(base, j)
+            j += 1
+        }
+        let b: u64 = 0
+        while b < 256 {
+            let v: u32 = 0u32
+            let j2: u64 = 0
+            while j2 < 8 {
+                if ((b >> j2) & 1u64) != 0u64 {
+                    v ^= vals[j2]
+                }
+                j2 += 1
+            }
+            t[b] = v
+            b += 1
+        }
+        out[k] = t
+        k += 1
+    }
+    out
+}
+
+priv const REDUCE_T: [[u32; 256]; 4] = make_reduce_tbl()
+
+priv fn make_fold_pow() -> [[u32; 4]; 33] {
+    let out: [[u32; 4]; 33] = [[0u32; 4]; 33]
+    let d: u64 = 0
+    while d < 33 {
+        let t: [u32; 4] = [0u32; 4]
+        let base: u32 = normal_xtimes(1u32, d * 128u64)
+        let i: u64 = 0
+        while i < 4 {
+            t[i] = normal_xtimes(base, i * 32u64)
+            i += 1
+        }
+        out[d] = t
+        d += 1
+    }
+    out
+}
+
+priv const FOLD_POW: [[u32; 4]; 33] = make_fold_pow()
+
+@inline(always)
+@overflow(wrap)
+priv fn reduce64(t: u64) -> u32 {
+    let r: u32 = (t & 0xffff_ffffu64).to_u32()
+    r ^ REDUCE_T[0][((t >> 32) & 0xffu64)]
+        ^ REDUCE_T[1][((t >> 40) & 0xffu64)]
+        ^ REDUCE_T[2][((t >> 48) & 0xffu64)]
+        ^ REDUCE_T[3][((t >> 56) & 0xffu64)]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_block(ylo: u64, yhi: u64, tailbird: u64, k1: u64, k2: u64, k3: u64, dlo: u64, dhi: u64) -> (u64, u64) {
+    let s: u64 = std.u64.clmul(ylo & 0xffff_ffffu64, tailbird)
+        ^ std.u64.clmul(ylo >> 32, k1)
+        ^ std.u64.clmul(yhi & 0xffff_ffffu64, k2)
+        ^ std.u64.clmul(yhi >> 32, k3)
+    (s ^ dlo, dhi)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_step128(ylo: u64, yhi: u64, dlo: u64, dhi: u64) -> (u64, u64) {
+    fold_block(ylo, yhi, 0x18571d18u64, 0xff60609eu64, 0x6503ea99u64, 0xe287e4bau64, dlo, dhi)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_final_raw(ylo: u64, yhi: u64) -> u32 {
+    let t: u64 = std.u64.clmul(ylo & 0xffff_ffffu64, 0x1edc6f41u64)
+        ^ std.u64.clmul(ylo >> 32, 0x3aab4576u64)
+        ^ std.u64.clmul(yhi & 0xffff_ffffu64, 0xd7a01665u64)
+        ^ std.u64.clmul(yhi >> 32, 0x18571d18u64)
+    std.u32.reverse_bits(reduce64(t))
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn fold_chunk4096(ylo_in: u64, yhi_in: u64, d: [u8], at: u64) -> (u64, u64)
+    requires at <= d.len() && 4096u64 <= d.len() - at {
+    let a0: u64 = ylo_in
+    let b0: u64 = yhi_in
+    let a1: u64 = 0u64
+    let b1: u64 = 0u64
+    let a2: u64 = 0u64
+    let b2: u64 = 0u64
+    let a3: u64 = 0u64
+    let b3: u64 = 0u64
+    let a4: u64 = 0u64
+    let b4: u64 = 0u64
+    let a5: u64 = 0u64
+    let b5: u64 = 0u64
+    let a6: u64 = 0u64
+    let b6: u64 = 0u64
+    let a7: u64 = 0u64
+    let b7: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 512 {
+        let d0: u64 = std.bytes.load_u64_le(d, at + k)
+        let e0: u64 = std.bytes.load_u64_le(d, at + k + 8)
+        let (na0, nb0) = fold_step128(a0, b0, std.u64.reverse_bits(e0), std.u64.reverse_bits(d0))
+        a0 = na0; b0 = nb0
+        let d1: u64 = std.bytes.load_u64_le(d, at + k + 512)
+        let e1: u64 = std.bytes.load_u64_le(d, at + k + 520)
+        let (na1, nb1) = fold_step128(a1, b1, std.u64.reverse_bits(e1), std.u64.reverse_bits(d1))
+        a1 = na1; b1 = nb1
+        let d2: u64 = std.bytes.load_u64_le(d, at + k + 1024)
+        let e2: u64 = std.bytes.load_u64_le(d, at + k + 1032)
+        let (na2, nb2) = fold_step128(a2, b2, std.u64.reverse_bits(e2), std.u64.reverse_bits(d2))
+        a2 = na2; b2 = nb2
+        let d3: u64 = std.bytes.load_u64_le(d, at + k + 1536)
+        let e3: u64 = std.bytes.load_u64_le(d, at + k + 1544)
+        let (na3, nb3) = fold_step128(a3, b3, std.u64.reverse_bits(e3), std.u64.reverse_bits(d3))
+        a3 = na3; b3 = nb3
+        let d4: u64 = std.bytes.load_u64_le(d, at + k + 2048)
+        let e4: u64 = std.bytes.load_u64_le(d, at + k + 2056)
+        let (na4, nb4) = fold_step128(a4, b4, std.u64.reverse_bits(e4), std.u64.reverse_bits(d4))
+        a4 = na4; b4 = nb4
+        let d5: u64 = std.bytes.load_u64_le(d, at + k + 2560)
+        let e5: u64 = std.bytes.load_u64_le(d, at + k + 2568)
+        let (na5, nb5) = fold_step128(a5, b5, std.u64.reverse_bits(e5), std.u64.reverse_bits(d5))
+        a5 = na5; b5 = nb5
+        let d6: u64 = std.bytes.load_u64_le(d, at + k + 3072)
+        let e6: u64 = std.bytes.load_u64_le(d, at + k + 3080)
+        let (na6, nb6) = fold_step128(a6, b6, std.u64.reverse_bits(e6), std.u64.reverse_bits(d6))
+        a6 = na6; b6 = nb6
+        let d7: u64 = std.bytes.load_u64_le(d, at + k + 3584)
+        let e7: u64 = std.bytes.load_u64_le(d, at + k + 3592)
+        let (na7, nb7) = fold_step128(a7, b7, std.u64.reverse_bits(e7), std.u64.reverse_bits(d7))
+        a7 = na7; b7 = nb7
+        k += 16u64
+    }
+    let (c1l, c1h) = fold_block(a0, b0, 0x2506c32eu64, 0x3f03ed7au64, 0x544b7b5cu64, 0x714d429eu64, a1, b1)
+    let (c2l, c2h) = fold_block(c1l, c1h, 0x2506c32eu64, 0x3f03ed7au64, 0x544b7b5cu64, 0x714d429eu64, a2, b2)
+    let (c3l, c3h) = fold_block(c2l, c2h, 0x2506c32eu64, 0x3f03ed7au64, 0x544b7b5cu64, 0x714d429eu64, a3, b3)
+    let (c4l, c4h) = fold_block(c3l, c3h, 0x2506c32eu64, 0x3f03ed7au64, 0x544b7b5cu64, 0x714d429eu64, a4, b4)
+    let (c5l, c5h) = fold_block(c4l, c4h, 0x2506c32eu64, 0x3f03ed7au64, 0x544b7b5cu64, 0x714d429eu64, a5, b5)
+    let (c6l, c6h) = fold_block(c5l, c5h, 0x2506c32eu64, 0x3f03ed7au64, 0x544b7b5cu64, 0x714d429eu64, a6, b6)
+    fold_block(c6l, c6h, 0x2506c32eu64, 0x3f03ed7au64, 0x544b7b5cu64, 0x714d429eu64, a7, b7)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_blocks_direct(ylo: u64, yhi: u64, d: [u8], at: u64, m: u64) -> (u64, u64)
+    requires m >= 1u64 && m <= 32u64 && at <= d.len() && m * 16u64 <= d.len() - at {
+    let acc: u64 = std.u64.clmul(ylo & 0xffff_ffffu64, FOLD_POW[m][0].to_u64())
+        ^ std.u64.clmul(ylo >> 32, FOLD_POW[m][1].to_u64())
+        ^ std.u64.clmul(yhi & 0xffff_ffffu64, FOLD_POW[m][2].to_u64())
+        ^ std.u64.clmul(yhi >> 32, FOLD_POW[m][3].to_u64())
+    let j: u64 = 0u64
+    while j + 1u64 < m {
+        let p = at + j * 16u64
+        let w0: u64 = std.bytes.load_u64_le(d, p)
+        let w1: u64 = std.bytes.load_u64_le(d, p + 8u64)
+        let dlo: u64 = std.u64.reverse_bits(w1)
+        let dhi: u64 = std.u64.reverse_bits(w0)
+        let dist: u64 = m - 1u64 - j
+        let pw = FOLD_POW[dist]
+        acc = acc
+            ^ std.u64.clmul(dlo & 0xffff_ffffu64, pw[0].to_u64())
+            ^ std.u64.clmul(dlo >> 32, pw[1].to_u64())
+            ^ std.u64.clmul(dhi & 0xffff_ffffu64, pw[2].to_u64())
+            ^ std.u64.clmul(dhi >> 32, pw[3].to_u64())
+        j += 1u64
+    }
+    let plast = at + (m - 1u64) * 16u64
+    let last0: u64 = std.bytes.load_u64_le(d, plast)
+    let last1: u64 = std.bytes.load_u64_le(d, plast + 8u64)
+    (acc ^ std.u64.reverse_bits(last1), std.u64.reverse_bits(last0))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_blocks_direct32(y0: u64, d: [u8], at: u64, m: u64) -> (u64, u64)
+    requires m >= 1u64 && m <= 32u64 && at <= d.len() && m * 16u64 <= d.len() - at {
+    let acc: u64 = std.u64.clmul(y0 & 0xffff_ffffu64, FOLD_POW[m][0].to_u64())
+    let j: u64 = 0u64
+    while j + 1u64 < m {
+        let p = at + j * 16u64
+        let w0: u64 = std.bytes.load_u64_le(d, p)
+        let w1: u64 = std.bytes.load_u64_le(d, p + 8u64)
+        let dlo: u64 = std.u64.reverse_bits(w1)
+        let dhi: u64 = std.u64.reverse_bits(w0)
+        let dist: u64 = m - 1u64 - j
+        let pw = FOLD_POW[dist]
+        acc = acc
+            ^ std.u64.clmul(dlo & 0xffff_ffffu64, pw[0].to_u64())
+            ^ std.u64.clmul(dlo >> 32, pw[1].to_u64())
+            ^ std.u64.clmul(dhi & 0xffff_ffffu64, pw[2].to_u64())
+            ^ std.u64.clmul(dhi >> 32, pw[3].to_u64())
+        j += 1u64
+    }
+    let plast = at + (m - 1u64) * 16u64
+    let last0: u64 = std.bytes.load_u64_le(d, plast)
+    let last1: u64 = std.bytes.load_u64_le(d, plast + 8u64)
+    (acc ^ std.u64.reverse_bits(last1), std.u64.reverse_bits(last0))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_blocks_upto(ylo_in: u64, yhi_in: u64, d: [u8], i_in: u64, blocks_in: u64) -> (u64, u64) {
+    let ylo: u64 = ylo_in
+    let yhi: u64 = yhi_in
+    let i: u64 = i_in
+    let blocks: u64 = blocks_in
+    while blocks > 0u64 {
+        let m = std.num.min(blocks, 32u64)
+        let (nl, nh) = fold_blocks_direct(ylo, yhi, d, i, m)
+        ylo = nl
+        yhi = nh
+        i += m * 16u64
+        blocks -= m
+    }
+    (ylo, yhi)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn crc_state_y(crc: u32) -> u64 {
+    if crc == 0u32 {
+        Y_INIT_ZERO.to_u64()
+    } else {
+        let c0: u64 = std.u32.reverse_bits(crc ^ 0xffff_ffffu32).to_u64()
+        reduce64(std.u64.clmul(c0, INV32)).to_u64()
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn crc_fold_finish(ylo: u64, yhi: u64, d: [u8], i: u64, n: u64) -> u32 {
+    let raw: u32 = fold_final_raw(ylo, yhi)
+    if i == n {
+        raw ^ 0xffff_ffffu32
+    } else {
+        wal_crc_tail(raw, d, i)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn crc32c_small_from(crc: u32, d: [u8]) -> u32 {
+    let n: u64 = d.len()
+    if n < 16u64 {
+        return wal_crc_tail(crc ^ 0xffff_ffffu32, d, 0u64)
+    }
+    let y0: u64 = crc_state_y(crc)
+    let blocks: u64 = n / 16u64
+    let first = std.num.min(blocks, 32u64)
+    let p0 = fold_blocks_direct32(y0, d, 0u64, first)
+    let (nl, nh) = fold_blocks_upto(p0.0, p0.1, d, first * 16u64, blocks - first)
+    crc_fold_finish(nl, nh, d, blocks * 16u64, n)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn crc32c_large_from(crc: u32, d: [u8]) -> u32 {
+    let n: u64 = d.len()
+    let y0: u64 = crc_state_y(crc)
+    let i0: u64 = 0u64
+    let (s0l, s0h) = fold_chunk4096(y0, 0u64, d, i0)
+    let ylo: u64 = s0l
+    let yhi: u64 = s0h
+    let i: u64 = 4096u64
+    while n - i >= 4096u64 {
+        let (nl, nh) = fold_chunk4096(ylo, yhi, d, i)
+        ylo = nl
+        yhi = nh
+        i += 4096u64
+    }
+    let blocks: u64 = (n - i) / 16u64
+    let (nl, nh) = fold_blocks_upto(ylo, yhi, d, i, blocks)
+    crc_fold_finish(nl, nh, d, i + blocks * 16u64, n)
+}
+
+priv fn crc32c_from(crc: u32, d: [u8]) -> u32 {
+    if d.len() >= 4096u64 {
+        crc32c_large_from(crc, d)
+    } else {
+        crc32c_small_from(crc, d)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn crc32c(d: [u8]) -> u32 {
+    if d.len() >= 4096u64 {
+        crc32c_large_from(0u32, d)
+    } else {
+        crc32c_small_from(0u32, d)
+    }
+}
+
+@derive(Eq, Show)
+pub struct WalFrame {
+    pub group: u32
+    pub term: u64
+    pub index: u64
+    pub lsn: u64
+    pub flushed: u64
+    pub payload: Vec<u8>
+}
+
+@inline
+@overflow(wrap)
+pub fn header_crc(h: [u8]) -> u32 {
+    let w0: u64 = std.bytes.load_u64_le(h, 8)
+    let w1: u64 = std.bytes.load_u64_le(h, 16)
+    let u0: u64 = std.bytes.load_u64_le(h, 24)
+    let u1: u64 = std.bytes.load_u64_le(h, 32)
+    let v0: u64 = std.bytes.load_u64_le(h, 40)
+    let v1: u64 = std.bytes.load_u32_le(h, 0).to_u64()
+    let d0lo: u64 = std.u64.reverse_bits(w1)
+    let d0hi: u64 = std.u64.reverse_bits(w0)
+    let d1lo: u64 = std.u64.reverse_bits(u1)
+    let d1hi: u64 = std.u64.reverse_bits(u0)
+    let d2lo: u64 = std.u64.reverse_bits(v1)
+    let d2hi: u64 = std.u64.reverse_bits(v0)
+    let t: u64 = std.u64.clmul(Y_INIT_ZERO.to_u64(), FOLD_POW[3][0].to_u64())
+        ^ std.u64.clmul(d0lo & 0xffff_ffffu64, FOLD_POW[2][0].to_u64())
+        ^ std.u64.clmul(d0lo >> 32, FOLD_POW[2][1].to_u64())
+        ^ std.u64.clmul(d0hi & 0xffff_ffffu64, FOLD_POW[2][2].to_u64())
+        ^ std.u64.clmul(d0hi >> 32, FOLD_POW[2][3].to_u64())
+        ^ std.u64.clmul(d1lo & 0xffff_ffffu64, FOLD_POW[1][0].to_u64())
+        ^ std.u64.clmul(d1lo >> 32, FOLD_POW[1][1].to_u64())
+        ^ std.u64.clmul(d1hi & 0xffff_ffffu64, FOLD_POW[1][2].to_u64())
+        ^ std.u64.clmul(d1hi >> 32, FOLD_POW[1][3].to_u64())
+    let ylo: u64 = t ^ d2lo
+    let yhi: u64 = d2hi
+    let z: u64 = (ylo & 0xffff_ffffu64)
+        ^ std.u64.clmul(ylo >> 32, 0x1edc6f41u64)
+        ^ std.u64.clmul(yhi & 0xffff_ffffu64, 0x3aab4576u64)
+        ^ std.u64.clmul(yhi >> 32, 0xd7a01665u64)
+    std.u32.reverse_bits(reduce64(z)) ^ 0xffff_ffffu32
+}
+
+@inline(always)
+priv fn store_header(mut dst: [u8], len: u64, pcrc: u32, group: u32, term: u64, index: u64, lsn: u64, flushed: u64) requires dst.len() >= HDR_LEN {
+    assert len <= std.u32.MAX_U64
+    std.bytes.store_u32_le_slice(mut dst, 0, len.to_u32())
+    std.bytes.store_u32_le_slice(mut dst, 8, pcrc)
+    std.bytes.store_u32_le_slice(mut dst, 12, group)
+    std.bytes.store_u64_le_slice(mut dst, 16, term)
+    std.bytes.store_u64_le_slice(mut dst, 24, index)
+    std.bytes.store_u64_le_slice(mut dst, 32, lsn)
+    std.bytes.store_u64_le_slice(mut dst, 40, flushed)
+    let c = header_crc(dst)
+    std.bytes.store_u32_le_slice(mut dst, 4, c)
+}
+
+pub fn put_header(mut b: std.bytes.Bytes, len: u64, pcrc: u32, group: u32, term: u64, index: u64, lsn: u64, flushed: u64) {
+    let at = b.len()
+    b.resize(at + HDR_LEN, 0)
+    let dst = b.slice_mut(at, at + HDR_LEN)
+    store_header(mut dst, len, pcrc, group, term, index, lsn, flushed)
+}
+
+pub fn encode_frame(f: WalFrame) -> Vec<u8> {
+    assert f.payload.len() <= MAX_PAYLOAD_LEN
+    let b = std.bytes.Bytes.with_capacity(HDR_LEN + f.payload.len())
+    put_header(mut b, f.payload.len(), crc32c(f.payload), f.group, f.term, f.index, f.lsn, f.flushed)
+    b.push_bytes(f.payload)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_frame(bytes: [u8]) -> Option<WalFrame> {
+    if bytes.len() < HDR_LEN { return .None }
+    let h = bytes[0..HDR_LEN]
+    let len = std.bytes.load_u32_le(h, 0).to_u64()
+    if len > MAX_PAYLOAD_LEN || bytes.len() < HDR_LEN + len { return .None }
+    if header_crc(h) != std.bytes.load_u32_le(h, 4) { return .None }
+    let payload_view = bytes[HDR_LEN..HDR_LEN + len]
+    if crc32c(payload_view) != std.bytes.load_u32_le(h, 8) { return .None }
+    .Some(WalFrame {
+        group: std.bytes.load_u32_le(h, 12),
+        term: std.bytes.load_u64_le(h, 16),
+        index: std.bytes.load_u64_le(h, 24),
+        lsn: std.bytes.load_u64_le(h, 32),
+        flushed: std.bytes.load_u64_le(h, 40),
+        payload: std.slice.to_vec(payload_view),
+    })
+}
+
+pub struct WalBatch {
+    pub base_lsn: u64
+    pub data: std.bytes.Bytes
+    pub frame_count: u64
+}
+
+pub struct WalPending {
+    pub buf: std.bytes.Bytes
+    pub base: u64
+    pub extent_size: u64
+    pub cap: u64
+    pub flushed: u64
+    pub head: u64
+    pub frame_count: u64
+}
+
+pub fn WalPending.new(base: u64, extent_size: u64, cap: u64) -> WalPending {
+    assert extent_size > 0
+    WalPending {
+        buf: std.bytes.Bytes.with_capacity(cap),
+        base,
+        extent_size,
+        cap,
+        flushed: base,
+        head: 0,
+        frame_count: 0,
+    }
+}
+
+priv fn write_pad_frame(mut p: WalPending, at: u64, chunk: u64, lsn: u64) {
+    p.buf.resize(at + chunk, 0)
+    if chunk < HDR_LEN { return }
+    let pad_len = chunk - HDR_LEN
+    let body = at + HDR_LEN
+    let end = at + chunk
+    let pcrc = crc32c(p.buf.view_range(body, end))
+    p.buf.put_u32_le(at, pad_len.to_u32())
+    p.buf.put_u32_le(at + 8, pcrc)
+    p.buf.put_u32_le(at + 12, PAD_GROUP)
+    p.buf.put_u64_le(at + 32, lsn)
+    p.buf.put_u64_le(at + 40, p.flushed)
+    let hcrc = header_crc(p.buf.view_range(at, body))
+    p.buf.put_u32_le(at + 4, hcrc)
+}
+
+priv fn push_pad(mut p: WalPending, rem: u64) {
+    let left = rem
+    let max_frame = MAX_PAYLOAD_LEN + HDR_LEN
+    while left > 0 {
+        let pos = p.base + p.buf.len()
+        let extent_left = p.extent_size - pos % p.extent_size
+        let room = std.num.min(left, extent_left)
+        let chunk = std.num.min(room, max_frame)
+        if chunk < HDR_LEN {
+            assert chunk == extent_left
+            let at = p.buf.len()
+            p.buf.resize(at + chunk, 0)
+        } else {
+            write_pad_frame(mut p, p.buf.len(), chunk, pos)
+        }
+        left -= chunk
+    }
+}
+
+priv fn open_group(mut p: WalPending) {
+    let rem = p.extent_size - p.base % p.extent_size
+    if rem < HDR_LEN {
+        push_pad(mut p, rem)
+    }
+    p.head = p.buf.len()
+    put_header(mut p.buf, 0, 0, PAD_GROUP, 0, 0, p.base + p.head, p.flushed)
+}
+
+priv fn append_hashed(mut p: WalPending, group: u32, term: u64, index: u64, payload: [u8], pcrc: u32) -> u64 {
+    assert payload.len() <= MAX_PAYLOAD_LEN
+    let need = HDR_LEN + payload.len()
+    assert need <= p.extent_size
+    if p.buf.len() == 0 {
+        open_group(mut p)
+    }
+    let pos = p.base + p.buf.len()
+    let rem = p.extent_size - pos % p.extent_size
+    if rem < need {
+        push_pad(mut p, rem)
+    }
+    let lsn = p.base + p.buf.len()
+    p.buf.reserve(need)
+    put_header(mut p.buf, payload.len(), pcrc, group, term, index, lsn, p.flushed)
+    p.buf.push_bytes(payload)
+    p.frame_count += 1
+    lsn
+}
+
+pub fn WalPending.append(mut p: WalPending, group: u32, term: u64, index: u64, payload: [u8]) -> u64 {
+    assert payload.len() <= MAX_PAYLOAD_LEN
+    append_hashed(mut p, group, term, index, payload, crc32c(payload))
+}
+
+pub fn WalPending.align_4k(mut p: WalPending) {
+    if p.buf.len() == 0 {
+        if p.base % ALIGN_4K == 0 { return }
+        open_group(mut p)
+    }
+    let pos = p.base + p.buf.len()
+    let over = pos % ALIGN_4K
+    if over == 0 { return }
+    let target = pos + (ALIGN_4K - over)
+    loop {
+        let cur = p.base + p.buf.len()
+        if cur >= target { break }
+        let extent_left = p.extent_size - cur % p.extent_size
+        let gap = target - cur
+        if gap < HDR_LEN && gap < extent_left {
+            target += ALIGN_4K
+            continue
+        }
+        let chunk = std.num.min(gap, extent_left)
+        push_pad(mut p, chunk)
+    }
+}
+
+pub fn WalPending.take_batch(mut p: WalPending, flushed: u64) -> WalBatch {
+    let base_lsn = p.base
+    p.flushed = flushed
+    if p.buf.len() == 0 {
+        return WalBatch { base_lsn, data: std.bytes.Bytes.new(), frame_count: 0 }
+    }
+    let hdr = p.buf.slice_mut(p.head, p.head + HDR_LEN)
+    std.bytes.store_u64_le_slice(mut hdr, 40, flushed)
+    let c = header_crc(hdr)
+    std.bytes.store_u32_le_slice(mut hdr, 4, c)
+    let fresh = std.bytes.Bytes.with_capacity(std.num.min(p.cap, std.num.max(4096, p.buf.len() * 2)))
+    let data = std.mem.replace(mut p.buf, move fresh)
+    let frame_count = p.frame_count
+    p.base += data.len()
+    p.frame_count = 0
+    p.head = 0
+    WalBatch { base_lsn, data, frame_count }
+}
+
+pub fn append(mut p: WalPending, group: u32, term: u64, index: u64, payload: [u8]) -> u64 {
+    WalPending.append(mut p, group, term, index, payload)
+}
+
+pub fn take_batch(mut p: WalPending, flushed: u64) -> WalBatch {
+    WalPending.take_batch(mut p, flushed)
+}

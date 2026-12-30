@@ -1,0 +1,226 @@
+namespace tailbird_proto
+
+@derive(Copy, Eq, Show)
+pub struct ApiVersionEntry {
+    pub api_key: i16
+    pub min_version: i16
+    pub max_version: i16
+}
+
+pub fn supported_api_versions() -> Vec<ApiVersionEntry> {
+    let v: Vec<ApiVersionEntry> = Vec.with_capacity(66)
+    v.push(ApiVersionEntry { api_key: API_PRODUCE, min_version: 3, max_version: 11 })
+    v.push(ApiVersionEntry { api_key: API_FETCH, min_version: 4, max_version: 16 })
+    v.push(ApiVersionEntry { api_key: API_LIST_OFFSETS, min_version: 1, max_version: 9 })
+    v.push(ApiVersionEntry { api_key: API_METADATA, min_version: 0, max_version: 12 })
+    v.push(ApiVersionEntry { api_key: API_OFFSET_COMMIT, min_version: 2, max_version: 9 })
+    v.push(ApiVersionEntry { api_key: API_OFFSET_FETCH, min_version: 1, max_version: 9 })
+    v.push(ApiVersionEntry { api_key: API_FIND_COORDINATOR, min_version: 0, max_version: 6 })
+    v.push(ApiVersionEntry { api_key: API_JOIN_GROUP, min_version: 2, max_version: 9 })
+    v.push(ApiVersionEntry { api_key: API_HEARTBEAT, min_version: 1, max_version: 4 })
+    v.push(ApiVersionEntry { api_key: API_LEAVE_GROUP, min_version: 1, max_version: 5 })
+    v.push(ApiVersionEntry { api_key: API_SYNC_GROUP, min_version: 1, max_version: 5 })
+    v.push(ApiVersionEntry { api_key: API_DESCRIBE_GROUPS, min_version: 0, max_version: 5 })
+    v.push(ApiVersionEntry { api_key: API_LIST_GROUPS, min_version: 0, max_version: 5 })
+    v.push(ApiVersionEntry { api_key: API_SASL_HANDSHAKE, min_version: 0, max_version: 1 })
+    v.push(ApiVersionEntry { api_key: API_API_VERSIONS, min_version: 0, max_version: 4 })
+    v.push(ApiVersionEntry { api_key: API_CREATE_TOPICS, min_version: 0, max_version: 7 })
+    v.push(ApiVersionEntry { api_key: API_DELETE_TOPICS, min_version: 0, max_version: 6 })
+    v.push(ApiVersionEntry { api_key: API_DELETE_RECORDS, min_version: 0, max_version: 2 })
+    v.push(ApiVersionEntry { api_key: API_INIT_PRODUCER_ID, min_version: 0, max_version: 5 })
+    v.push(ApiVersionEntry { api_key: API_OFFSET_FOR_LEADER_EPOCH, min_version: 0, max_version: 4 })
+    v.push(ApiVersionEntry { api_key: API_ADD_PARTITIONS_TO_TXN, min_version: 0, max_version: 5 })
+    v.push(ApiVersionEntry { api_key: API_ADD_OFFSETS_TO_TXN, min_version: 0, max_version: 4 })
+    v.push(ApiVersionEntry { api_key: API_END_TXN, min_version: 0, max_version: 4 })
+    v.push(ApiVersionEntry { api_key: API_TXN_OFFSET_COMMIT, min_version: 0, max_version: 4 })
+    v.push(ApiVersionEntry { api_key: API_DESCRIBE_ACLS, min_version: 0, max_version: 3 })
+    v.push(ApiVersionEntry { api_key: API_CREATE_ACLS, min_version: 0, max_version: 3 })
+    v.push(ApiVersionEntry { api_key: API_DELETE_ACLS, min_version: 0, max_version: 3 })
+    v.push(ApiVersionEntry { api_key: API_DESCRIBE_CONFIGS, min_version: 0, max_version: 4 })
+    v.push(ApiVersionEntry { api_key: API_ALTER_CONFIGS, min_version: 0, max_version: 2 })
+    v.push(ApiVersionEntry { api_key: API_DESCRIBE_LOG_DIRS, min_version: 0, max_version: 4 })
+    v.push(ApiVersionEntry { api_key: API_SASL_AUTHENTICATE, min_version: 0, max_version: 2 })
+    v.push(ApiVersionEntry { api_key: API_CREATE_PARTITIONS, min_version: 0, max_version: 3 })
+    v.push(ApiVersionEntry { api_key: API_DELETE_GROUPS, min_version: 0, max_version: 2 })
+    v.push(ApiVersionEntry { api_key: API_ELECT_LEADERS, min_version: 0, max_version: 2 })
+    v.push(ApiVersionEntry { api_key: API_INCREMENTAL_ALTER_CONFIGS, min_version: 0, max_version: 1 })
+    v.push(ApiVersionEntry { api_key: API_ALTER_PARTITION_REASSIGNMENTS, min_version: 0, max_version: 0 })
+    v.push(ApiVersionEntry { api_key: API_LIST_PARTITION_REASSIGNMENTS, min_version: 0, max_version: 0 })
+    v.push(ApiVersionEntry { api_key: API_OFFSET_DELETE, min_version: 0, max_version: 0 })
+    v.push(ApiVersionEntry { api_key: API_DESCRIBE_CLIENT_QUOTAS, min_version: 0, max_version: 1 })
+    v.push(ApiVersionEntry { api_key: API_ALTER_CLIENT_QUOTAS, min_version: 0, max_version: 1 })
+    v.push(ApiVersionEntry { api_key: API_DESCRIBE_USER_SCRAM_CREDENTIALS, min_version: 0, max_version: 0 })
+    v.push(ApiVersionEntry { api_key: API_ALTER_USER_SCRAM_CREDENTIALS, min_version: 0, max_version: 0 })
+    v.push(ApiVersionEntry { api_key: API_DESCRIBE_CLUSTER, min_version: 0, max_version: 1 })
+    v.push(ApiVersionEntry { api_key: API_DESCRIBE_PRODUCERS, min_version: 0, max_version: 0 })
+    v.push(ApiVersionEntry { api_key: API_DESCRIBE_TRANSACTIONS, min_version: 0, max_version: 0 })
+    v.push(ApiVersionEntry { api_key: API_LIST_TRANSACTIONS, min_version: 0, max_version: 0 })
+    v.push(ApiVersionEntry { api_key: API_CONSUMER_GROUP_HEARTBEAT, min_version: 0, max_version: 1 })
+    v.push(ApiVersionEntry { api_key: API_DESCRIBE_TOPIC_PARTITIONS, min_version: 0, max_version: 0 })
+    v.push(ApiVersionEntry { api_key: API_SHARE_GROUP_HEARTBEAT, min_version: 0, max_version: 0 })
+    v.push(ApiVersionEntry { api_key: API_SHARE_FETCH, min_version: 0, max_version: 0 })
+    v.push(ApiVersionEntry { api_key: API_SHARE_ACKNOWLEDGE, min_version: 0, max_version: 0 })
+    v.push(ApiVersionEntry { api_key: API_DESCRIBE_QUORUM, min_version: 0, max_version: 2 })
+    v.push(ApiVersionEntry { api_key: API_CONSUMER_GROUP_DESCRIBE, min_version: 0, max_version: 1 })
+    v.push(ApiVersionEntry { api_key: API_GET_TELEMETRY_SUBSCRIPTIONS, min_version: 0, max_version: 0 })
+    v.push(ApiVersionEntry { api_key: API_PUSH_TELEMETRY, min_version: 0, max_version: 0 })
+    v.push(ApiVersionEntry { api_key: API_SHARE_GROUP_DESCRIBE, min_version: 0, max_version: 0 })
+    v.push(ApiVersionEntry { api_key: API_CREATE_DELEGATION_TOKEN, min_version: 0, max_version: 3 })
+    v.push(ApiVersionEntry { api_key: API_RENEW_DELEGATION_TOKEN, min_version: 0, max_version: 2 })
+    v.push(ApiVersionEntry { api_key: API_EXPIRE_DELEGATION_TOKEN, min_version: 0, max_version: 2 })
+    v.push(ApiVersionEntry { api_key: API_DESCRIBE_DELEGATION_TOKEN, min_version: 0, max_version: 3 })
+    v.push(ApiVersionEntry { api_key: API_LIST_CLIENT_METRICS_RESOURCES, min_version: 0, max_version: 0 })
+    v.push(ApiVersionEntry { api_key: API_DESCRIBE_SHARE_GROUP_OFFSETS, min_version: 0, max_version: 0 })
+    v.push(ApiVersionEntry { api_key: API_ADD_RAFT_VOTER, min_version: 0, max_version: 0 })
+    v.push(ApiVersionEntry { api_key: API_REMOVE_RAFT_VOTER, min_version: 0, max_version: 0 })
+    v.push(ApiVersionEntry { api_key: API_ALTER_SHARE_GROUP_OFFSETS, min_version: 0, max_version: 0 })
+    v.push(ApiVersionEntry { api_key: API_DELETE_SHARE_GROUP_OFFSETS, min_version: 0, max_version: 0 })
+    v
+}
+
+pub fn find_api_version(api_key: i16) -> Option<ApiVersionEntry> {
+    match api_key {
+        API_PRODUCE => .Some(ApiVersionEntry { api_key, min_version: 3, max_version: 11 })
+        API_FETCH => .Some(ApiVersionEntry { api_key, min_version: 4, max_version: 16 })
+        API_LIST_OFFSETS => .Some(ApiVersionEntry { api_key, min_version: 1, max_version: 9 })
+        API_METADATA => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 12 })
+        API_OFFSET_COMMIT => .Some(ApiVersionEntry { api_key, min_version: 2, max_version: 9 })
+        API_OFFSET_FETCH => .Some(ApiVersionEntry { api_key, min_version: 1, max_version: 9 })
+        API_FIND_COORDINATOR => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 6 })
+        API_JOIN_GROUP => .Some(ApiVersionEntry { api_key, min_version: 2, max_version: 9 })
+        API_HEARTBEAT => .Some(ApiVersionEntry { api_key, min_version: 1, max_version: 4 })
+        API_LEAVE_GROUP => .Some(ApiVersionEntry { api_key, min_version: 1, max_version: 5 })
+        API_SYNC_GROUP => .Some(ApiVersionEntry { api_key, min_version: 1, max_version: 5 })
+        API_DESCRIBE_GROUPS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 5 })
+        API_LIST_GROUPS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 5 })
+        API_SASL_HANDSHAKE => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 1 })
+        API_API_VERSIONS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 4 })
+        API_CREATE_TOPICS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 7 })
+        API_DELETE_TOPICS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 6 })
+        API_DELETE_RECORDS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 2 })
+        API_INIT_PRODUCER_ID => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 5 })
+        API_OFFSET_FOR_LEADER_EPOCH => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 4 })
+        API_ADD_PARTITIONS_TO_TXN => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 5 })
+        API_ADD_OFFSETS_TO_TXN => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 4 })
+        API_END_TXN => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 4 })
+        API_TXN_OFFSET_COMMIT => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 4 })
+        API_DESCRIBE_ACLS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 3 })
+        API_CREATE_ACLS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 3 })
+        API_DELETE_ACLS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 3 })
+        API_DESCRIBE_CONFIGS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 4 })
+        API_ALTER_CONFIGS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 2 })
+        API_DESCRIBE_LOG_DIRS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 4 })
+        API_SASL_AUTHENTICATE => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 2 })
+        API_CREATE_PARTITIONS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 3 })
+        API_DELETE_GROUPS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 2 })
+        API_ELECT_LEADERS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 2 })
+        API_INCREMENTAL_ALTER_CONFIGS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 1 })
+        API_ALTER_PARTITION_REASSIGNMENTS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 0 })
+        API_LIST_PARTITION_REASSIGNMENTS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 0 })
+        API_OFFSET_DELETE => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 0 })
+        API_DESCRIBE_CLIENT_QUOTAS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 1 })
+        API_ALTER_CLIENT_QUOTAS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 1 })
+        API_DESCRIBE_USER_SCRAM_CREDENTIALS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 0 })
+        API_ALTER_USER_SCRAM_CREDENTIALS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 0 })
+        API_DESCRIBE_CLUSTER => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 1 })
+        API_DESCRIBE_PRODUCERS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 0 })
+        API_DESCRIBE_TRANSACTIONS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 0 })
+        API_LIST_TRANSACTIONS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 0 })
+        API_CONSUMER_GROUP_HEARTBEAT => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 1 })
+        API_DESCRIBE_TOPIC_PARTITIONS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 0 })
+        API_SHARE_GROUP_HEARTBEAT => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 0 })
+        API_SHARE_FETCH => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 0 })
+        API_SHARE_ACKNOWLEDGE => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 0 })
+        API_DESCRIBE_QUORUM => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 2 })
+        API_CONSUMER_GROUP_DESCRIBE => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 1 })
+        API_GET_TELEMETRY_SUBSCRIPTIONS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 0 })
+        API_PUSH_TELEMETRY => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 0 })
+        API_SHARE_GROUP_DESCRIBE => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 0 })
+        API_CREATE_DELEGATION_TOKEN => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 3 })
+        API_RENEW_DELEGATION_TOKEN => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 2 })
+        API_EXPIRE_DELEGATION_TOKEN => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 2 })
+        API_DESCRIBE_DELEGATION_TOKEN => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 3 })
+        API_LIST_CLIENT_METRICS_RESOURCES => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 0 })
+        API_DESCRIBE_SHARE_GROUP_OFFSETS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 0 })
+        API_ADD_RAFT_VOTER => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 0 })
+        API_REMOVE_RAFT_VOTER => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 0 })
+        API_ALTER_SHARE_GROUP_OFFSETS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 0 })
+        API_DELETE_SHARE_GROUP_OFFSETS => .Some(ApiVersionEntry { api_key, min_version: 0, max_version: 0 })
+        _ => .None
+    }
+}
+
+pub fn is_supported_version(api_key: i16, api_version: i16) -> bool {
+    let e = find_api_version(api_key)
+    if e is .Some(v) {
+        return api_version >= v.min_version && api_version <= v.max_version
+    }
+    false
+}
+
+@derive(Eq, Show)
+pub struct ApiVersionsRequest {
+    pub client_software_name: str = ""
+    pub client_software_version: str = ""
+}
+
+pub fn ApiVersionsRequest.decode(mut r: WireReader, version: i16) -> ApiVersionsRequest fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_API_VERSIONS, version)
+    let client_software_name: str = ""
+    let client_software_version: str = ""
+    if version >= 3 {
+        client_software_name = codec_read_str(mut r, flex)?
+        client_software_version = codec_read_str(mut r, flex)?
+    }
+    codec_skip_tags(mut r, flex)?
+    ApiVersionsRequest { client_software_name, client_software_version }
+}
+
+pub fn ApiVersionsRequest.encode(req: ApiVersionsRequest, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_API_VERSIONS, version)
+    if version >= 3 {
+        codec_write_str(mut w, req.client_software_name, flex)
+        codec_write_str(mut w, req.client_software_version, flex)
+    }
+    codec_write_tags(mut w, flex)
+}
+
+@derive(Eq, Show)
+pub struct ApiVersionsResponse {
+    pub error_code: i16 = 0
+    pub api_keys: Vec<ApiVersionEntry> = []
+    pub throttle_time_ms: i32 = 0
+}
+
+pub fn ApiVersionsResponse.decode(mut r: WireReader, version: i16) -> ApiVersionsResponse fails { ProtoError } {
+    let flex: bool = is_flexible_version(API_API_VERSIONS, version)
+    let error_code: i16 = r.read_i16()?
+    let n: u32 = codec_read_array_len(mut r, flex)?
+    let api_keys: Vec<ApiVersionEntry> = Vec.with_capacity(n.to_u64())
+    let i: u32 = 0
+    while i < n {
+        let api_key: i16 = r.read_i16()?
+        let min_version: i16 = r.read_i16()?
+        let max_version: i16 = r.read_i16()?
+        codec_skip_tags(mut r, flex)?
+        api_keys.push(ApiVersionEntry { api_key, min_version, max_version })
+        i += 1
+    }
+    let throttle_time_ms: i32 = if version >= 1 { r.read_i32()? } else { 0 }
+    codec_skip_tags(mut r, flex)?
+    ApiVersionsResponse { error_code, api_keys, throttle_time_ms }
+}
+
+pub fn ApiVersionsResponse.encode(resp: ApiVersionsResponse, mut w: WireWriter, version: i16) {
+    let flex: bool = is_flexible_version(API_API_VERSIONS, version)
+    w.write_i16(resp.error_code)
+    codec_write_array_len(mut w, resp.api_keys.len(), flex)
+    for e in resp.api_keys {
+        w.write_i16(e.api_key)
+        w.write_i16(e.min_version)
+        w.write_i16(e.max_version)
+        codec_write_tags(mut w, flex)
+    }
+    if version >= 1 { w.write_i32(resp.throttle_time_ms) }
+    codec_write_tags(mut w, flex)
+}

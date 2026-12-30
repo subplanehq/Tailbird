@@ -1,0 +1,512 @@
+namespace tailbird_features
+
+@derive(Copy, Eq, Hash, Show)
+pub enum LinkState {
+    Active,
+    Paused,
+    FailedOver,
+}
+
+@inline
+pub fn link_state_name(s: LinkState) -> str {
+    match s {
+        .Active => "Active",
+        .Paused => "Paused",
+        .FailedOver => "FailedOver",
+    }
+}
+
+@derive(Eq, Show)
+pub struct TopicOffset {
+    pub topic: str
+    pub offset: i64
+}
+
+@derive(Eq, Show)
+pub struct ReplicatedRecord {
+    pub topic: str
+    pub offset: i64
+    pub key: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub enum ReplicationOutcome {
+    Replicated { topic: str, offset: i64 }
+    Rejected { reason: str }
+}
+
+@derive(Eq, Show)
+pub struct SingleLinkSpec {
+    pub name: str
+    pub source_cluster: str
+    pub target_cluster: str
+    pub topic: str
+}
+
+@derive(Eq, Show)
+pub struct RegionLink {
+    pub name: str
+    pub source_cluster: str
+    pub target_cluster: str = ""
+    pub topics: Vec<str>
+    pub last_replicated_offset: i64 = -1
+    pub source_high_watermark: i64 = 0
+    pub lag: i64 = 0
+    pub state: LinkState = .Active
+    pub writable: bool = false
+    pub topic_offsets: Vec<TopicOffset>
+    pub replicated: Vec<ReplicatedRecord>
+    pub open_transactions: Vec<i64>
+    pub aborted_transactions: u64 = 0
+    pub client_writes: Vec<ReplicatedRecord>
+}
+
+pub fn RegionLink.new(name: str, source_cluster: str, target_cluster: str, topics: Vec<str>) -> RegionLink {
+    RegionLink {
+        name: name.clone(),
+        source_cluster: source_cluster.clone(),
+        target_cluster: target_cluster.clone(),
+        topics: topics.clone(),
+        topic_offsets: [],
+        replicated: [],
+        open_transactions: [],
+        client_writes: [],
+    }
+}
+
+pub fn RegionLink.single(spec: SingleLinkSpec) -> RegionLink {
+    RegionLink.new(spec.name, spec.source_cluster, spec.target_cluster, [spec.topic.clone()])
+}
+
+priv fn find_topic_offset(offsets: Vec<TopicOffset>, topic: str) -> Option<u64> {
+    let i = 0
+    while i < offsets.len() {
+        if offsets[i].topic == topic { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+@inline
+priv fn compute_link_lag(last_replicated_offset: i64, high_watermark: i64) -> i64 {
+    if high_watermark <= 0 { return 0 }
+    if last_replicated_offset < 0 { return high_watermark }
+    if last_replicated_offset >= high_watermark { return 0 }
+    high_watermark - last_replicated_offset - 1
+}
+
+@derive(Eq, Show)
+pub struct RegionLinkManager {
+    pub links: Map<str, RegionLink>
+}
+
+pub fn RegionLinkManager.new() -> RegionLinkManager {
+    RegionLinkManager { links: Map.new<str, RegionLink>() }
+}
+
+priv fn would_create_cycle(m: RegionLinkManager, source_cluster: str, target_cluster: str) -> bool {
+    let source = source_cluster.trim()
+    let target = target_cluster.trim()
+    if source == target { return true }
+    if source.is_empty() || target.is_empty() { return false }
+    let frontier: Vec<str> = [target.clone()]
+    let visited: Map<str, bool> = Map.new<str, bool>()
+    let qi: u64 = 0
+    while qi < frontier.len() {
+        let current = frontier[qi].clone()
+        qi += 1
+        if visited.contains_str(current) { continue }
+        visited.put(current.clone(), true)
+        if current == source { return true }
+        for existing in m.links.values_view() {
+            if existing.source_cluster.trim() == current {
+                let next = existing.target_cluster.trim().clone()
+                if !visited.contains_str(next) { frontier.push(next) }
+            }
+        }
+    }
+    false
+}
+
+pub fn RegionLinkManager.add_link(mut m: RegionLinkManager, link: RegionLink) -> bool {
+    let name = link.name.trim()
+    if name.is_empty() || link.name.len() != name.len() { return false }
+    if link.source_cluster.trim().is_empty() || link.target_cluster.trim().is_empty() { return false }
+    if link.topics.len() == 0 { return false }
+    let seen_topics: Vec<str> = []
+    let ti: u64 = 0
+    while ti < link.topics.len() {
+        let topic = link.topics[ti].trim()
+        if topic.is_empty() || topic.len() != link.topics[ti].len() { return false }
+        let vi: u64 = 0
+        while vi < seen_topics.len() {
+            if seen_topics[vi] == topic { return false }
+            vi += 1
+        }
+        seen_topics.push(topic.clone())
+        ti += 1
+    }
+    if m.links.contains_str(name) { return false }
+    if would_create_cycle(m, link.source_cluster, link.target_cluster) { return false }
+    m.links.put(name.clone(), link.clone())
+    true
+}
+
+pub fn RegionLinkManager.create_link(
+    mut m: RegionLinkManager,
+    name: str,
+    source_cluster: str,
+    target_cluster: str,
+    topics: Vec<str>,
+) -> bool {
+    m.add_link(RegionLink.new(name, source_cluster, target_cluster, topics))
+}
+
+pub fn RegionLinkManager.delete_link(mut m: RegionLinkManager, name: str) -> bool {
+    m.links.remove(name).is_some()
+}
+
+pub fn RegionLinkManager.link(mgr: RegionLinkManager, name: str) -> Option<RegionLink> {
+    mgr.links.get_cloned_str(name)
+}
+
+pub fn RegionLinkManager.link_names(mgr: RegionLinkManager) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(mgr.links.len())
+    for k in mgr.links.keys_view() { out.push(k.clone()) }
+    out.sort()
+    out
+}
+
+priv fn transition_link_state(mut m: RegionLinkManager, name: str, from: LinkState, to: LinkState) -> bool {
+    let .Some(link) = m.links.remove(name) else { return false }
+    if link.state != from {
+        m.links.insert(name.clone(), link)
+        return false
+    }
+    link.state = to
+    link.writable = false
+    m.links.insert(name.clone(), link)
+    true
+}
+
+pub fn RegionLinkManager.pause(mut m: RegionLinkManager, name: str) -> bool {
+    transition_link_state(mut m, name, .Active, .Paused)
+}
+
+pub fn RegionLinkManager.resume(mut m: RegionLinkManager, name: str) -> bool {
+    transition_link_state(mut m, name, .Paused, .Active)
+}
+
+pub fn RegionLinkManager.failover(mut m: RegionLinkManager, name: str) -> bool {
+    let .Some(link) = m.links.remove(name) else { return false }
+    if link.state is .FailedOver {
+        m.links.insert(name.clone(), link)
+        return false
+    }
+    link.state = .FailedOver
+    link.writable = true
+    let open = std.mem.take(mut link.open_transactions)
+    let aborted = open.len()
+    if link.aborted_transactions > 18446744073709551615u64 - aborted {
+        link.aborted_transactions = 18446744073709551615u64
+    } else {
+        link.aborted_transactions += aborted
+    }
+    m.links.insert(name.clone(), link)
+    true
+}
+
+pub fn RegionLinkManager.begin_transaction(mut m: RegionLinkManager, name: str, txn_id: i64) -> bool {
+    let .Some(link) = m.links.remove(name) else { return false }
+    if txn_id < 0 || !(link.state is .Active) {
+        m.links.insert(name.clone(), link)
+        return false
+    }
+    if !link.open_transactions.contains(txn_id) { link.open_transactions.push(txn_id) }
+    m.links.insert(name.clone(), link)
+    true
+}
+
+pub fn RegionLinkManager.is_writable(m: RegionLinkManager, name: str) -> bool {
+    if m.links.get_view_str(name) is .Some(l) {
+        return (l.state is .FailedOver) && l.writable
+    }
+    false
+}
+
+pub fn RegionLinkManager.update_source_watermark(mut m: RegionLinkManager, name: str, next_offset: i64) -> bool {
+    let .Some(link) = m.links.remove(name) else { return false }
+    if next_offset < 0 || next_offset < link.source_high_watermark {
+        m.links.insert(name.clone(), link)
+        return false
+    }
+    link.source_high_watermark = next_offset
+    link.lag = compute_link_lag(link.last_replicated_offset, link.source_high_watermark)
+    m.links.insert(name.clone(), link)
+    true
+}
+
+pub fn RegionLinkManager.set_source_watermark(mut m: RegionLinkManager, name: str, next_offset: i64) -> bool {
+    m.update_source_watermark(name, next_offset)
+}
+
+pub fn RegionLinkManager.replicate(
+    mut m: RegionLinkManager,
+    name: str,
+    topic: str,
+    source_offset: i64,
+    key: str,
+    value: str,
+) -> ReplicationOutcome {
+    let .Some(link) = m.links.remove(name) else {
+        return .Rejected { reason: "link not found: $name" }
+    }
+    if !(link.state is .Active) {
+        let rb = std.bytes.Bytes.with_capacity(40)
+        rb.push_str("link is not active: ")
+        rb.push_str(link_state_name(link.state))
+        let reason = rb.into_str() ?? ""
+        m.links.insert(name.clone(), link)
+        return .Rejected { reason: reason }
+    }
+    if !link.topics.contains(topic) {
+        m.links.insert(name.clone(), link)
+        return .Rejected { reason: "topic is not mirrored by link: $topic" }
+    }
+    if source_offset < 0 {
+        m.links.insert(name.clone(), link)
+        return .Rejected { reason: "source offset must be non-negative" }
+    }
+    let offset_idx = find_topic_offset(link.topic_offsets, topic)
+    if offset_idx is .Some(idx) {
+        if source_offset <= link.topic_offsets[idx].offset {
+            m.links.insert(name.clone(), link)
+            return .Rejected { reason: "source offset already replicated: $source_offset" }
+        }
+        link.topic_offsets[idx].offset = source_offset
+    } else {
+        link.topic_offsets.push(TopicOffset { topic: topic.clone(), offset: source_offset })
+    }
+    link.replicated.push(ReplicatedRecord {
+        topic: topic.clone(),
+        offset: source_offset,
+        key: key.clone(),
+        value: value.clone(),
+    })
+    if source_offset > link.last_replicated_offset {
+        link.last_replicated_offset = source_offset
+    }
+    link.lag = compute_link_lag(link.last_replicated_offset, link.source_high_watermark)
+    m.links.insert(name.clone(), link)
+    .Replicated { topic: topic.clone(), offset: source_offset }
+}
+
+pub fn RegionLinkManager.client_write(mut m: RegionLinkManager, name: str, key: str, value: str) -> bool {
+    let .Some(link) = m.links.remove(name) else { return false }
+    if !(link.state is .FailedOver) || !link.writable || link.topics.len() == 0 {
+        m.links.insert(name.clone(), link)
+        return false
+    }
+    if link.last_replicated_offset >= 9223372036854775807i64 {
+        m.links.insert(name.clone(), link)
+        return false
+    }
+    let count = link.client_writes.len().to_i64()
+    let base = if link.last_replicated_offset < 0 { 0i64 } else { link.last_replicated_offset + 1i64 }
+    if count > 9223372036854775807i64 - base {
+        m.links.insert(name.clone(), link)
+        return false
+    }
+    let next_offset = base + count
+    let topic = link.topics[0].clone()
+    link.client_writes.push(ReplicatedRecord {
+        topic: topic,
+        offset: next_offset,
+        key: key.clone(),
+        value: value.clone(),
+    })
+    m.links.insert(name.clone(), link)
+    true
+}
+
+test "region link mirrors exact offsets and reports lag" {
+    let mgr = RegionLinkManager.new()
+    assert mgr.create_link("us-to-eu", "us-east-1", "eu-west-1", ["orders"])
+    assert !mgr.create_link("us-to-eu", "us-east-1", "eu-west-1", ["orders"])
+    let extra = RegionLink.single(SingleLinkSpec { name: "us-to-eu", source_cluster: "x", target_cluster: "y", topic: "t" })
+    assert !mgr.add_link(extra)
+
+    let first_link = mgr.link("us-to-eu") ?? RegionLink.single(SingleLinkSpec { name: "none", source_cluster: "", target_cluster: "", topic: "" })
+    assert first_link.state is .Active
+    assert !first_link.writable
+    assert !mgr.is_writable("us-to-eu")
+    assert !mgr.client_write("us-to-eu", "k", "v")
+
+    assert mgr.update_source_watermark("us-to-eu", 3)
+    let r0 = mgr.replicate("us-to-eu", "orders", 0, "tailbird", "v0")
+    assert r0 is .Replicated { .. }
+    let r1 = mgr.replicate("us-to-eu", "orders", 1, "k1", "v1")
+    assert r1 is .Replicated { .. }
+    let r2 = mgr.replicate("us-to-eu", "orders", 2, "k2", "v2")
+    assert r2 is .Replicated { .. }
+
+    let link = mgr.link("us-to-eu") ?? first_link
+    assert link.replicated.len() == 3
+    assert link.replicated[0].offset == 0
+    assert link.replicated[1].offset == 1
+    assert link.replicated[2].offset == 2
+    assert link.replicated[2].key == "k2"
+    assert link.last_replicated_offset == 2
+    assert link.topic_offsets.len() == 1
+    assert link.topic_offsets[0].topic == "orders"
+    assert link.topic_offsets[0].offset == 2
+    assert link.lag == 0
+
+    let dup = mgr.replicate("us-to-eu", "orders", 1, "dup", "v")
+    assert dup is .Rejected { .. }
+    let wrong_topic = mgr.replicate("us-to-eu", "payments", 0, "k", "v")
+    assert wrong_topic is .Rejected { .. }
+    let unknown = mgr.replicate("nope", "orders", 0, "k", "v")
+    assert unknown is .Rejected { .. }
+
+    assert mgr.update_source_watermark("us-to-eu", 5)
+    let l2 = mgr.link("us-to-eu") ?? link
+    assert l2.lag == 2
+    assert mgr.replicate("us-to-eu", "orders", 3, "k3", "v3") is .Replicated { .. }
+    assert (mgr.link("us-to-eu") ?? l2).lag == 1
+    assert mgr.replicate("us-to-eu", "orders", 4, "k4", "v4") is .Replicated { .. }
+    assert (mgr.link("us-to-eu") ?? l2).lag == 0
+    assert mgr.link_names().len() == 1
+    assert !mgr.set_source_watermark("nope", 10)
+}
+
+test "region link pause failover transactions and read-only enforcement" {
+    let mgr = RegionLinkManager.new()
+    assert mgr.add_link(RegionLink.single(SingleLinkSpec { name: "eu-to-us", source_cluster: "eu-west-1", target_cluster: "us-east-1", topic: "orders" }))
+    assert mgr.replicate("eu-to-us", "orders", 0, "tailbird", "v0") is .Replicated { .. }
+    assert mgr.replicate("eu-to-us", "orders", 1, "k1", "v1") is .Replicated { .. }
+
+    assert mgr.pause("eu-to-us")
+    assert !mgr.pause("eu-to-us")
+    let paused = mgr.link("eu-to-us") ?? RegionLink.single(SingleLinkSpec { name: "x", source_cluster: "", target_cluster: "", topic: "" })
+    assert paused.state is .Paused && !paused.writable
+    assert !mgr.is_writable("eu-to-us")
+    assert !mgr.client_write("eu-to-us", "client", "blocked")
+    assert mgr.replicate("eu-to-us", "orders", 2, "k2", "v2") is .Rejected { .. }
+
+    assert mgr.resume("eu-to-us")
+    assert !mgr.resume("eu-to-us")
+    assert (mgr.link("eu-to-us") ?? paused).state is .Active
+    assert mgr.replicate("eu-to-us", "orders", 2, "k2", "v2") is .Replicated { .. }
+
+    assert mgr.begin_transaction("eu-to-us", 101)
+    assert mgr.begin_transaction("eu-to-us", 102)
+    assert mgr.begin_transaction("eu-to-us", 102)
+    assert !mgr.begin_transaction("nope", 1)
+    assert (mgr.link("eu-to-us") ?? paused).open_transactions.len() == 2
+
+    assert mgr.failover("eu-to-us")
+    assert !mgr.failover("nope")
+    let failed = mgr.link("eu-to-us") ?? paused
+    assert failed.state is .FailedOver
+    assert failed.writable
+    assert failed.open_transactions.len() == 0
+    assert failed.aborted_transactions == 2
+    assert mgr.is_writable("eu-to-us")
+
+    assert mgr.replicate("eu-to-us", "orders", 3, "k3", "v3") is .Rejected { .. }
+    assert mgr.client_write("eu-to-us", "local-1", "value-1")
+    assert mgr.client_write("eu-to-us", "local-2", "value-2")
+    let final_link = mgr.link("eu-to-us") ?? failed
+    assert final_link.client_writes.len() == 2
+    assert final_link.client_writes[0].offset == 3
+    assert final_link.client_writes[1].offset == 4
+    assert final_link.last_replicated_offset == 2
+    assert !mgr.pause("eu-to-us")
+    assert !mgr.resume("eu-to-us")
+    assert !mgr.pause("missing")
+    assert !mgr.resume("missing")
+    assert !mgr.update_source_watermark("missing", 9)
+}
+
+test "region link rejects invalid transitions and offsets" {
+    let mgr = RegionLinkManager.new()
+    assert !mgr.create_link("", "a", "b", ["t"])
+    assert !mgr.create_link("x", "", "b", ["t"])
+    assert !mgr.create_link("x", "a", "", ["t"])
+    assert mgr.create_link("link", "a", "b", ["t"])
+    assert mgr.update_source_watermark("link", 5)
+    assert !mgr.update_source_watermark("link", -1)
+    assert (mgr.link("link") ?? RegionLink.single(SingleLinkSpec { name: "bad", source_cluster: "", target_cluster: "", topic: "" })).source_high_watermark == 5
+    assert mgr.pause("link")
+    assert !mgr.begin_transaction("link", 7)
+    assert mgr.resume("link")
+    assert !mgr.begin_transaction("link", -1)
+    assert mgr.begin_transaction("link", 8)
+    assert mgr.failover("link")
+    assert !mgr.failover("link")
+    assert !mgr.begin_transaction("link", 9)
+    assert (mgr.link("link") ?? RegionLink.single(SingleLinkSpec { name: "bad", source_cluster: "", target_cluster: "", topic: "" })).aborted_transactions == 1
+
+    let empty = RegionLinkManager.new()
+    assert !empty.add_link(RegionLink.new("empty", "a", "b", []))
+    empty.links.insert("empty", RegionLink.new("empty", "a", "b", []))
+    assert empty.failover("empty")
+    assert empty.is_writable("empty")
+    assert !empty.client_write("empty", "k", "v")
+}
+
+test "region link prevents self and circular links and supports deletion" {
+    let mgr = RegionLinkManager.new()
+    assert !mgr.create_link("self", "us-east-1", "us-east-1", ["orders"])
+    assert !mgr.create_link("self2", " us-east-1 ", "us-east-1", ["orders"])
+    assert mgr.create_link("us-eu", "us-east-1", "eu-west-1", ["orders"])
+    assert !mgr.create_link("eu-us", "eu-west-1", "us-east-1", ["orders"])
+    assert mgr.create_link("eu-ap", "eu-west-1", "ap-south-1", ["orders"])
+    assert !mgr.create_link("ap-us", "ap-south-1", "us-east-1", ["orders"])
+    assert mgr.create_link("us-ap", "us-east-1", "ap-south-1", ["orders"])
+    assert !mgr.create_link("us-eu", "us-east-1", "eu-west-1", ["orders"])
+    assert !mgr.create_link(" us-eu ", "us-east-1", "eu-west-1", ["orders"])
+    assert mgr.link_names().len() == 3
+    assert mgr.delete_link("eu-ap")
+    assert !mgr.delete_link("eu-ap")
+    assert mgr.link("eu-ap").is_none()
+    assert !mgr.create_link("ap-us", "ap-south-1", "us-east-1", ["orders"])
+    assert mgr.delete_link("us-ap")
+    assert mgr.create_link("ap-us", "ap-south-1", "us-east-1", ["orders"])
+    assert mgr.delete_link("us-eu")
+    assert mgr.create_link("eu-us", "eu-west-1", "us-east-1", ["orders"])
+}
+
+test "region link watermarks are monotonic and client writes guard overflow" {
+    let mgr = RegionLinkManager.new()
+    assert mgr.create_link("link", "us", "eu", ["orders"])
+    assert mgr.update_source_watermark("link", 5)
+    assert !mgr.update_source_watermark("link", 3)
+    assert !mgr.update_source_watermark("link", -1)
+    assert mgr.update_source_watermark("link", 5)
+    let l = mgr.link("link") ?? RegionLink.single(SingleLinkSpec { name: "none", source_cluster: "", target_cluster: "", topic: "" })
+    assert l.source_high_watermark == 5 && l.lag == 5
+    assert mgr.failover("link")
+    let full = mgr.link("link") ?? l
+    full.last_replicated_offset = 9223372036854775806i64
+    mgr.links.insert("link", full.clone())
+    assert mgr.client_write("link", "k1", "v1")
+    assert !mgr.client_write("link", "k2", "v2")
+    let after = mgr.link("link") ?? full
+    assert after.client_writes.len() == 1
+    assert after.client_writes[0].offset == 9223372036854775807i64
+}
+
+test "region link json serialization escapes special characters" {
+    let api = AdminApi.new()
+    assert api.links.create_link("l\"1", "src\n", "dst", ["t\"1", "t2"])
+    let reply = api.handle_http(HttpRequest.new("GET", "/api/v1/links", ""))
+    assert reply.status == 200
+    assert is_valid_json(reply.body)
+    assert reply.body.contains("\"name\":\"l\\\"1\"")
+    assert reply.body.contains("\"source_cluster\":\"src\\n\"")
+    assert reply.body.contains("\"topics\":[\"t\\\"1\",\"t2\"]")
+    assert reply.body.contains("\"state\":\"Active\"")
+}
