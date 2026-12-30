@@ -842,14 +842,19 @@ priv fn acl_rule_matches_filters(
 pub struct SaslAuth {
     credentials: Map<str, SaslCredential>,
     nonce_counter: u64,
+    /// Saved logins that one from the command line stands in for.
+    hidden: Map<str, SaslCredential> = Map.new(),
 }
 
-/// Notes that a login comes from the command line.
-pub fn SaslAuth.mark_given(mut a: SaslAuth, username: str) {
+/// Adds a login from the command line. It counts instead of a saved one, which stays saved.
+pub fn SaslAuth.add_given_user(mut a: SaslAuth, username: str, password: str, salt: [u8], iterations: u32) -> bool {
+    if a.credentials.get_cloned_str(username) is .Some(c) && !c.given { a.hidden.insert(username.clone(), move c) }
+    if !a.add_scram_user(username, password, salt, iterations) { return false }
     if a.credentials.get_cloned_str(username) is .Some(c) {
         c.given = true
         a.credentials.insert(username.clone(), move c)
     }
+    true
 }
 
 pub fn SaslAuth.new() -> SaslAuth {

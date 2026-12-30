@@ -174,6 +174,60 @@ def damage_in_the_bucket_is_refused():
     assert store.objects == before
 
 
+def a_long_log_is_not_read_twice():
+    store = Bucket()
+    s = start(store, "long", flush=0)
+    s.create("t")
+    sent = []
+
+    def fill(count):
+        for _ in range(count):
+            sent.append(b"%d" % len(sent))
+            assert s.send("t", sent[-1]) == len(sent) - 1
+
+    fill(200)
+    s.transaction("t", b"open to the end", "x", True)
+    sent.append(b"open to the end")
+    sent.append(None)  # the end of the transaction takes an offset too
+    s.stop()
+    store.log.clear()
+    s = start(store, "long2", flush=0)
+    assert [v for _, v in s.read("t")[0]] == [v for v in sent if v is not None]
+    assert not store.keys("here/snapshots/")
+    fill(1500)
+    wait_for(lambda: len(store.keys("here/snapshots/")) == 2 and int(store.keys("here/snapshots/")[-1][-20:]) > 1500, "no snapshots came")
+    s.stop()
+    store.log.clear()
+    s = start(store, "long3")
+    asked = len([1 for method, key, _ in store.log if method == "GET" and key.startswith("here/log/")])
+    assert asked < 520, f"the start read {asked} log objects"
+    assert [v for _, v in s.read("t")[0]] == [v for v in sent if v is not None]
+    assert s.send("t", b"after") == len(sent)
+    s.stop()
+    # with a log object missing, or a damaged snapshot, a server must not start
+    whole = dict(store.objects)
+    del store.objects[store.keys("here/log/")[-40]]
+    refused(store, "is damaged")
+    store.objects = dict(whole)
+    key = store.keys("here/snapshots/")[-1]
+    store.objects[key] = store.objects[key][:-9] + b"?" + store.objects[key][-8:]
+    refused(store, "snapshots/")
+
+
+def refused(store, why):
+    before = dict(store.objects)
+    s = Server("refused", "--bucket", "s3://box/here", "--s3-endpoint", store.url)
+    assert s.process.wait(10) == 1 and why in s.log.read_text(), s.log.read_text()
+    assert store.objects == before, "a server that refused to start changed the bucket"
+
+
+def wait_for(done, what, seconds=10):
+    until = time.monotonic() + seconds
+    while not done():
+        assert time.monotonic() < until, what
+        time.sleep(0.05)
+
+
 def free_ports(n):
     socks = [socket.socket() for _ in range(n)]
     for s in socks:
@@ -187,7 +241,8 @@ def free_ports(n):
 if __name__ == "__main__":
     failed = run_tests(a_new_server_finds_everything_in_the_bucket, a_lost_answer_neither_loses_nor_repeats, nothing_is_confirmed_while_the_bucket_is_down,
                        readers_never_wait_and_see_only_what_is_confirmed,
-                       an_old_server_cannot_go_on, a_server_without_its_port_leaves_the_bucket_alone, damage_in_the_bucket_is_refused)
+                       an_old_server_cannot_go_on, a_server_without_its_port_leaves_the_bucket_alone, damage_in_the_bucket_is_refused,
+                       a_long_log_is_not_read_twice)
     for process in started:
         if process.poll() is None:
             process.kill()

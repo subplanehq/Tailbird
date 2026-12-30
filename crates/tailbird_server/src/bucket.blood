@@ -25,11 +25,13 @@ pub struct BucketLog {
     author: LogAuthor
     /// The number of the next log object.
     next: u64
+    pace: SnapshotPace
 }
 
 pub enum OpenError {
     Store { e: tailbird_storage.S3Error }
     Damaged { number: u64 }
+    DamagedSnapshot { number: u64 }
     NoRandom
 }
 
@@ -38,14 +40,15 @@ impl std.Show for OpenError {
         match e {
             .Store { e: s } => out.push("${s}")
             .Damaged { number } => out.push("${log_key(number)} is damaged or from another version, so nothing was changed")
+            .DamagedSnapshot { number } => out.push("${snapshot_key(number)} is damaged or from another version, so nothing was changed")
             .NoRandom => out.push("the system gave no random bytes")
         }
     }
 }
 
-/// Reads the log from the bucket, and takes over from whoever wrote it.
+/// Reads the newest snapshot and the log after it, and takes over from whoever wrote them.
 pub fn open_bucket(config: tailbird_types.ClusterConfig, options: BucketOptions) -> (ServerState, BucketLog)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { OpenError }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { OpenError }
 {
     let c = tailbird_storage.S3Client.new(options.place)
     defer c.close()
@@ -57,6 +60,24 @@ pub fn open_bucket(config: tailbird_types.ClusterConfig, options: BucketOptions)
         host: options.host.clone(), kafka_port: config.kafka_port, cluster_port: 0
     }
     let next: u64 = 1
+    let pace = SnapshotPace {}
+    if try { newest_snapshot(mut c)? } catch { e => { fail .Store { e: e } } } is .Some(s) {
+        let .Some(term) = state.load_snapshot(s.0, s.1) else { fail .DamagedSnapshot { number: s.0 } }
+        author.term = term + 1
+        next = s.0 + 1
+        pace.last = s.1.len()
+    }
+    while true {
+        let after = if next == 1 { "" } else { log_key(next - 1) }
+        let more = try { c.list("log/", after)? } catch { e => { fail .Store { e: e } } }
+        // the few last ones are read below
+        if more.len() < READERS { break }
+        let end = next + more.len()
+        let bytes = state.replay_log(mut author.term, options.place, next, end)?
+        pace.objects += end - next
+        pace.bytes += bytes
+        next = end
+    }
     let body = std.bytes.Bytes.new()
     while true {
         // whatever is there comes first
@@ -64,6 +85,8 @@ pub fn open_bucket(config: tailbird_types.ClusterConfig, options: BucketOptions)
             let .Some(o) = decode_log_object(next, body.view_of()) else { fail .Damaged { number: next } }
             if !state.apply_log_object(o) { fail .Damaged { number: next } }
             author.term = std.num.max(author.term, o.author.term + 1)
+            pace.objects += 1
+            pace.bytes += o.body_at
             next += 1
         }
         // An object of a new term is the claim: from here on, the last leader can't write any more.
@@ -91,7 +114,7 @@ pub fn open_bucket(config: tailbird_types.ClusterConfig, options: BucketOptions)
         nodes: [ClusterNode { id: config.node_id, host: options.host.clone(), kafka_port: config.kafka_port, cluster_port: 0 }]
         leader: .Some(config.node_id), term: author.term, ready: true, wanted: []
     })
-    (state, BucketLog { options: options.clone(), author: author, next: next + 1 })
+    (state, BucketLog { options: options.clone(), author: author, next: next + 1, pace: pace })
 }
 
 fn Flight.object_key(f: Flight) -> str { log_key(f.number) }
@@ -110,12 +133,16 @@ fn run_bucket(
     move shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
     move board: std.sync.Shared<std.sync.Mutex<SaveBoard>>,
     move cache: std.sync.Shared<std.sync.Mutex<SegmentCache>>,
+    move desk: std.sync.Shared<std.sync.Mutex<SnapshotDesk>>,
+    move ready: std.sync.Shared<std.sync.Semaphore>,
     move poller: std.sys.Poller,
     wakers: Vec<std.sys.Waker>,
 ) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     defer std.sync.Shared.release_mutex(move shared)
     defer std.sync.Shared.release_mutex(move board)
     defer std.sync.Shared.release_mutex(move cache)
+    defer std.sync.Shared.release_mutex(move desk)
+    defer std.sync.Shared.release(move ready)
     let c = tailbird_storage.S3Client.new(log.options.place)
     defer c.close()
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
@@ -139,16 +166,26 @@ fn run_bucket(
             }
         })
         let start = std.perf.now_ns()
+        let due = log.pace.due() && !std.sync.Shared.with_mutex(desk, { mut d => d.busy })
         let taken = std.sync.Shared.with_mutex(shared, {
             mut st => {
                 let flight = st.log.take_flight(log.next, log.author)
-                (flight, st.log.queued, st.broker.unconfirmed())
+                // right here the state is what the log says up to this flight
+                let snapshot: Vec<u8> = if due && flight is .Some(_) { st.snapshot(log.next, log.author.term) } else { [] }
+                (flight, st.log.queued, st.broker.unconfirmed(), snapshot)
             }
         })
         if taken.0 is .Some(f) {
             if !log.write(mut c, f) {
                 std.sys.Stdio.eprintln("tailbird stopped: another server took over the bucket")
                 std.sys.Process.exit(1)
+            }
+            log.pace.objects += 1
+            log.pace.bytes += f.body_at
+            if taken.3.len() > 0 {
+                log.pace = SnapshotPace { last: taken.3.len() }
+                std.sync.Shared.with_mutex(desk, { mut d => { d.number = log.next; d.data = taken.3; d.busy = true } })
+                std.sync.Shared.with(ready, { s => s.release(1) })
             }
             log.next += 1
             if f.segment is .Some(id) {

@@ -280,6 +280,7 @@ fn cmd_start(args: Vec<str>) -> u8 needs { Cpu, std.sys.Stdio, std.sys.Env, std.
         std.sys.IoError { kind, path } => { say("tailbird server failed: $path: ${kind}\n"); false }
         OpenError.Store { e } => { say("tailbird server failed: ${e}\n"); false }
         OpenError.Damaged { number } => { say("tailbird server failed: ${log_key(number)} in the bucket is damaged or from another version, so nothing was changed\n"); false }
+        OpenError.DamagedSnapshot { number } => { say("tailbird server failed: ${snapshot_key(number)} in the bucket is damaged or from another version, so nothing was changed\n"); false }
         OpenError.NoRandom => { say("tailbird server failed: the system gave no random bytes\n"); false }
         std.Malformed => { say("tailbird server failed: --host needs an IP address\n"); false }
         std.os.Errno { .. } => { say("tailbird server failed: the system gave no random bytes\n"); false }

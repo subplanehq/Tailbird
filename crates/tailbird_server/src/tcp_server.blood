@@ -372,6 +372,10 @@ pub fn serve_state(config: tailbird_types.ClusterConfig, move state: ServerState
     defer std.sync.Shared.release_mutex(move cache)
     let asked = std.sync.Shared.new(std.sync.Semaphore.new(0))
     defer std.sync.Shared.release(move asked)
+    let desk = std.sync.Shared.new_mutex(SnapshotDesk {})
+    defer std.sync.Shared.release_mutex(move desk)
+    let ready = std.sync.Shared.new(std.sync.Semaphore.new(0))
+    defer std.sync.Shared.release(move ready)
     let term = if in_bucket { state.log.lead } else { 0 }
     let save_poller = std.sys.Poll.open()?
     wakers.push_linear(save_poller.waker(std.sys.Token { raw: WAKE_TOKEN })?)
@@ -400,6 +404,7 @@ pub fn serve_state(config: tailbird_types.ClusterConfig, move state: ServerState
         for n in 0..places.len() {
             tasks.push_linear(fork { run_loader(shared.share(), cache.share(), asked.share(), places[n], wakers) })
         }
+        if in_bucket { tasks.push_linear(fork { run_snapshots(desk.share(), ready.share(), places[0]) }) }
         if craw >= 0 { tasks.push_linear(fork {
             let part = std.sync.Shared.with_mutex(inboxes, { mut b => (std.mem.take(mut b.cluster), std.mem.take(mut b.saver)) })
             if part.0 is .Some(c) && part.1 is .Some(poller) {
@@ -407,7 +412,7 @@ pub fn serve_state(config: tailbird_types.ClusterConfig, move state: ServerState
             }
         }) } else if in_bucket { tasks.push_linear(fork {
             let part = std.sync.Shared.with_mutex(inboxes, { mut b => (std.mem.take(mut b.bucket), std.mem.take(mut b.saver)) })
-            if part.0 is .Some(log) && part.1 is .Some(poller) { run_bucket(move log, shared.share(), board.share(), cache.share(), move poller, wakers) }
+            if part.0 is .Some(log) && part.1 is .Some(poller) { run_bucket(move log, shared.share(), board.share(), cache.share(), desk.share(), ready.share(), move poller, wakers) }
         }) } else if durable { tasks.push_linear(fork {
             if std.sync.Shared.with_mutex(inboxes, { mut b => std.mem.take(mut b.saver) }) is .Some(poller) {
                 run_saver(shared.share(), writer.share(), board.share(), move poller, wakers)

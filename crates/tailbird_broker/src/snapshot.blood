@@ -393,15 +393,16 @@ pub fn BrokerEngine.save_state(e: BrokerEngine, mut out: std.bytes.Bytes) {
         put_bytes(mut out, t.hmac)
     }
     // logins from the command line belong to that server and that start
-    let kept: u64 = 0
-    for c in e.sasl.credentials.values_view() { if !c.given { kept += 1 } }
-    put_u64(mut out, kept)
-    let credentials = e.sasl.credentials.values_view()
-    n = 0
+    let kept: Vec<(str, SaslCredential)> = []
     for user in e.sasl.credentials.keys_view() {
-        let c = credentials[n]
-        n += 1
-        if c.given { continue }
+        if e.sasl.credentials.get_cloned_str(user) is .Some(c) {
+            if !c.given { kept.push((user.clone(), c)) } else if e.sasl.hidden.get_cloned_str(user) is .Some(h) { kept.push((user.clone(), h)) }
+        }
+    }
+    put_u64(mut out, kept.len())
+    for login in kept {
+        let user = login.0
+        let c = login.1
         put_str(mut out, user)
         put_bytes(mut out, c.password_digest)
         put_bytes(mut out, c.salt)
@@ -606,10 +607,20 @@ test "a broker that is saved and loaded is the same" {
 test "logins from the command line are not saved" {
     let e = t_full()
     let before = t_saved(e)
-    let _ = e.sasl.add_scram_user("given", "password", [9, 9, 9, 9, 9, 9, 9, 9], 4096)
+    let salt: Vec<u8> = [9, 9, 9, 9, 9, 9, 9, 9]
+    assert e.sasl.add_given_user("given", "password", salt, 4096) && t_saved(e) == before
+    // one with the name of a saved login leaves that one as it was
+    for password in ["other", "third"] {
+        assert e.sasl.add_given_user("ada", password, salt, 4096) && e.sasl.verify_plain("ada", password)
+        assert t_saved(e) == before
+    }
+    let f = BrokerEngine.new()
+    let r = StateReader.new(before.clone())
+    f.load_state(mut r)?
+    assert f.sasl.verify_plain("ada", "password")
+    // a change by a client is saved again
+    let _ = e.sasl.add_scram_user("ada", "new", salt, 4096)
     assert t_saved(e) != before
-    e.sasl.mark_given("given")
-    assert t_saved(e) == before
 }
 
 test "a saved state that is cut off or damaged never crashes a server" {

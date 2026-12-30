@@ -739,7 +739,7 @@ pub fn register_sasl_user(mut state: ServerState, username: str, password: str) 
     }
     let salt_hash = std.crypto.sha256(std.bytes.of_str(username))
     let salt: Vec<u8> = std.slice.to_vec(salt_hash[0..16])
-    state.broker.sasl.add_scram_user(username, password, salt, 4096)
+    state.broker.sasl.add_given_user(username, password, salt, 4096)
 }
 
 pub fn version() -> str { "0.1.0" }

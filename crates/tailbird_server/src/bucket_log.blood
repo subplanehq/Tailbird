@@ -49,7 +49,7 @@ pub struct LogObject {
 pub fn log_key(number: u64) -> str { "log/${padded(number)}" }
 
 /// Twenty digits, so that a listing is in the order of the numbers.
-priv fn padded(number: u64) -> str {
+fn padded(number: u64) -> str {
     let digits = "$number"
     let out = ""
     for _ in digits.len()..20 { out.push("0") }
@@ -202,13 +202,13 @@ fn ServerState.apply_log_object(mut state: ServerState, o: LogObject) -> bool {
     true
 }
 
-priv fn t_bucket_state() -> ServerState {
+fn t_bucket_state() -> ServerState {
     let st = ServerState.new(tailbird_types.ClusterConfig {})
     st.log = MessageLog.in_bucket()
     st
 }
 
-priv fn t_fill(mut st: ServerState, topic: str, len: u64, count: i32, fill: u8) -> i64 {
+fn t_fill(mut st: ServerState, topic: str, len: u64, count: i32, fill: u8) -> i64 {
     let records: Vec<u8> = Vec.with_capacity(len)
     for _ in 0..len { records.push(fill) }
     let batch = BatchInfo {
@@ -255,7 +255,7 @@ test "a server that replays the log ends up with the partitions of the one that 
     assert follower.log.segment == leader.log.segment && follower.log.segments == leader.log.segments
 }
 
-priv fn t_log_author() -> LogAuthor {
+fn t_log_author() -> LogAuthor {
     LogAuthor { node_id: 3, term: 7, nonce: std.slice.to_vec(b"0123456789abcdef"), host: "a.example", kafka_port: 9092, cluster_port: 9192 }
 }
 
