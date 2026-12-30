@@ -8,6 +8,7 @@
 <p align="center">
   <a href="#how-to-use-it">Quickstart</a> &nbsp;·&nbsp;
   <a href="#capabilities">Capabilities</a> &nbsp;·&nbsp;
+  <a href="#benchmarks">Benchmarks</a> &nbsp;·&nbsp;
   <a href="#status">Status</a> &nbsp;·&nbsp;
   <a href="crates">Source</a> &nbsp;·&nbsp;
   <a href="tests">Tests</a>
@@ -43,6 +44,30 @@ can't afford to lose. [Status](#status) lists the limits.
 | **Schema registry** | Register schemas and check their compatibility over HTTP, on the same port as the console. |
 | **Console and metrics** | A web console at `/` and Prometheus metrics at `/metrics`. |
 | **Fault simulator** | `tailbird sim` runs random faults against a model of the design and looks for lost data. |
+
+## Benchmarks
+
+One server of each, compared with Kafka 4.4.0 and Redpanda 26.2.2:
+
+<p align="center"><img src="bench/chart.svg" alt="tailbird, Kafka and Redpanda compared on speed, waiting time and memory" width="100%"></p>
+
+All of it ran on one laptop, in containers that took turns, each with 2
+processors and 4 GB. Messages have 1 KB, and the numbers are medians of three
+rounds. For the synced part, Kafka was told to sync every message, which it
+normally leaves to copies on other servers, and Redpanda ran without its
+developer mode, which never syncs. Synced writes varied most between rounds, for
+Kafka up to threefold. None of this says anything about clusters, other hardware
+or days of load.
+
+[bench/results.json](bench/results.json) has all numbers. To measure again, with
+Docker, Go and tailbird for Linux:
+
+```sh
+bench/run.py path/to/tailbird
+```
+
+What it does with a bucket instead of a disk is measured
+[further down](#everything-in-a-bucket).
 
 ## Use cases
 
