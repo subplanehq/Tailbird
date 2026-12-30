@@ -1,5 +1,5 @@
 .blood/
-/tailbird
 __pycache__/
 *.o
+/tailbird
 .DS_Store
