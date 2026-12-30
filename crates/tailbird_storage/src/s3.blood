@@ -24,6 +24,8 @@ pub struct BucketPlace {
     /// Certificates to trust in PEM, instead of the system's.
     pub roots: Vec<u8> = []
     pub creds: S3Credentials
+    /// Whether the store has to encrypt what it keeps.
+    pub encrypt: bool = false
 }
 
 pub enum S3Error {
@@ -102,6 +104,8 @@ pub linear struct S3Client {
     sealed: std.bytes.Bytes
     out: std.bytes.Bytes
     rx: std.bytes.Bytes
+    /// Whether the last answer said that the object is encrypted.
+    encrypted: bool = false
 }
 
 priv struct ReplyHead {
@@ -109,6 +113,7 @@ priv struct ReplyHead {
     length: Option<u64>
     chunked: bool
     close: bool
+    encrypted: bool = false
     /// Where the body starts.
     end: u64
 }
@@ -364,6 +369,7 @@ priv fn reply_head(rx: [u8]) -> Option<ReplyHead> fails { std.Malformed } {
         if name == "content-length" { out.length = .Some(std.num.parse_u64(value) ?? fail std.Malformed { at: 0 }) }
         if name == "transfer-encoding" { out.chunked = std.text.ascii_lower_str(value).contains("chunked") }
         if name == "connection" { out.close = out.close || std.text.ascii_lower_str(value).contains("close") }
+        if name == "x-amz-server-side-encryption" { out.encrypted = !value.is_empty() }
     }
     .Some(out)
 }
@@ -516,6 +522,7 @@ priv fn S3Client.ask(mut c: S3Client, method: str, key: str, query: str, move he
     } else {
         c.rx.consume(r.end)
     }
+    c.encrypted = r.encrypted
     if r.close { c.hang_up() }
     r.status
 }
@@ -539,10 +546,12 @@ pub fn S3Client.put(mut c: S3Client, key: str, a: [u8], b: [u8], fresh: bool) ->
     let sum = std.hash.crc32c_from(std.hash.crc32c(a), b)
     let headers: Vec<S3Header> = [S3Header.new("x-amz-checksum-crc32c", base64_u32(sum))]
     if fresh { headers.push(S3Header.new("if-none-match", "*")) }
+    if c.place.encrypt { headers.push(S3Header.new("x-amz-server-side-encryption", "AES256")) }
     let body = std.bytes.Bytes.new()
     let status = c.ask("PUT", key, "", headers, a, b, mut body)?
     if status == 412 && fresh { return .Exists }
     if status != 200 { fail refused(status, body) }
+    if c.place.encrypt && !c.encrypted { fail unsuitable("the store doesn't encrypt what it was asked to encrypt") }
     .Done
 }
 

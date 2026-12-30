@@ -1,0 +1,233 @@
+namespace tailbird_broker
+
+// Compacted topics keep the last message of every key. Whoever cleans up reads what is new in a
+// partition, notes the last offset of each key, and writes the batches again that have older messages of
+// these keys. Offsets never change: a batch covers the same ones as before, though some of its messages
+// are missing, and between batches there may be gaps.
+
+/// Compacting is worth it when this much of a partition is new, one in so many bytes.
+const NEW_SHARE: u64 = 2
+/// About so many passes are remembered. One that is left out only keeps a deleted key around for longer.
+const MAX_PASSES: i64 = 24
+
+/// A batch that may lose messages.
+pub struct CompactionPiece {
+    pub base_offset: i64
+    pub place: tailbird_types.BatchPlace
+    /// Whether nobody needs it: it was cancelled, or only says how a transaction ended.
+    pub useless: bool
+}
+
+/// What to do in one partition.
+pub struct CompactionPlan {
+    pub topic_id: u64
+    pub partition: i32
+    /// All batches before `end`, those from `fresh` on are new.
+    pub pieces: Vec<CompactionPiece>
+    pub fresh: u64
+    pub end: i64
+    /// Before this offset, messages that say a key is deleted can go.
+    pub settled: i64
+}
+
+/// What has become of a batch: its new length, or 0 if it is gone. If it stood for several, the first or
+/// the last of them may be gone, so it covers other offsets.
+@derive(Copy, Eq, Show)
+pub struct CompactedBatch {
+    pub base_offset: i64
+    pub was: tailbird_types.BatchPlace
+    pub len: u64
+    pub first: i64
+    pub count: u32
+}
+
+pub fn BrokerEngine.is_compacted(e: BrokerEngine, topic: str) -> bool {
+    e.topics.get_view_str(topic) is .Some(t) && !(t.config.cleanup_policy is .Delete)
+}
+
+/// The partitions that are worth compacting now.
+pub fn BrokerEngine.worth_compacting(e: BrokerEngine) -> Vec<(u64, i32)> {
+    let out: Vec<(u64, i32)> = []
+    for t in e.topics.values_view() {
+        if t.config.cleanup_policy is .Delete { continue }
+        for i in 0..t.partitions.len() {
+            let p = t.partitions[i]
+            let end = compaction_end(p, e.visible(p).1)
+            let fresh: u64 = 0
+            for b in p.batches[find_first_batch_idx(p.batches, p.compacted)..] {
+                if b.base_offset >= end { break }
+                fresh += b.size()
+            }
+            if fresh > 0 && fresh * NEW_SHARE >= p.total_bytes { out.push((t.id, i.to_i32())) }
+        }
+    }
+    out
+}
+
+/// Up to where a partition can be compacted. The last finished batch stays as it is, so that who reads to
+/// the end gets there.
+priv fn compaction_end(p: PartitionState, finished: i64) -> i64 {
+    let n = p.batches.len()
+    while n > 0 && p.batches[n - 1].base_offset + p.batches[n - 1].record_count.to_i64() > finished { n -= 1 }
+    if n == 0 { 0 } else { p.batches[n - 1].base_offset }
+}
+
+/// Plans to compact a partition, with about `max_fresh` new bytes. Nothing if it is gone.
+pub fn BrokerEngine.plan_compaction(e: BrokerEngine, topic_id: u64, partition: i32, max_fresh: u64, now_ms: i64) -> Option<CompactionPlan> {
+    for t in e.topics.values_view() {
+        if t.id != topic_id || t.config.cleanup_policy is .Delete || partition.to_u64() >= t.partitions.len() { continue }
+        let p = t.partitions[partition.to_u64()]
+        let end = compaction_end(p, e.visible(p).1)
+        let plan = CompactionPlan { topic_id: topic_id, partition: partition, pieces: [], fresh: 0, end: end, settled: 0 }
+        for x in p.passes { if x.1 <= now_ms.saturating_sub(t.config.delete_retention_ms) { plan.settled = std.num.max(plan.settled, x.0) } }
+        let fresh: u64 = 0
+        for b in p.batches {
+            if b.base_offset >= end { break }
+            if b.base_offset < p.compacted { plan.fresh += 1 } else {
+                if fresh >= max_fresh {
+                    plan.end = b.base_offset
+                    break
+                }
+                fresh += b.size()
+            }
+            plan.pieces.push(CompactionPiece { base_offset: b.base_offset, place: b.place, useless: b.is_control || b.is_aborted })
+        }
+        return if plan.pieces.len() > plan.fresh { .Some(plan) } else { .None }
+    }
+    .None
+}
+
+/// Puts batches where they are now: one after the other in segment `file`. If `done` says so, everything
+/// up to an offset is compacted since a certain time.
+pub fn BrokerEngine.compact(mut e: BrokerEngine, topic_id: u64, partition: i32, changes: Vec<CompactedBatch>, file: u32, done: Option<(i64, i64)>) {
+    let topics = e.topics.values_view_mut()
+    for t in 0..topics.len() {
+        if topics[t].id != topic_id || partition < 0 || partition.to_u64() >= topics[t].partitions.len() { continue }
+        let i = partition.to_u64()
+        let at: u64 = 0
+        let gone: Map<i64, bool> = Map.new()
+        for c in changes {
+            let to = at
+            at += c.len
+            let n = find_batch_by_base_offset(topics[t].partitions[i].batches, c.base_offset)
+            if n < 0 { continue }
+            let b = topics[t].partitions[i].batches[n.to_u64()].place
+            if b.file != c.was.file || b.at != c.was.at || b.len != c.was.len { continue }
+            topics[t].partitions[i].total_bytes -= topics[t].partitions[i].batches[n.to_u64()].size()
+            if c.len == 0 { gone.insert(c.base_offset, true) } else {
+                topics[t].partitions[i].total_bytes += c.len
+                topics[t].partitions[i].batches[n.to_u64()].place = tailbird_types.BatchPlace { file: file, at: to, len: c.len, base_offset: c.first }
+                topics[t].partitions[i].batches[n.to_u64()].base_offset = c.first
+                topics[t].partitions[i].batches[n.to_u64()].record_count = c.count
+            }
+        }
+        if gone.len() > 0 {
+            // who reads on after a cancelled transaction must not hear of it any more once its end is gone
+            let ends: Vec<(i64, i64)> = []
+            for k in 0..topics[t].partitions[i].batches.len() {
+                let base = topics[t].partitions[i].batches[k].base_offset
+                if topics[t].partitions[i].batches[k].is_control && gone.contains(base) { ends.push((topics[t].partitions[i].batches[k].producer_id, base)) }
+            }
+            for x in ends { topics[t].partitions[i].aborted_txns.retain(|a| a.producer_id != x.0 || a.last_offset > x.1) }
+            topics[t].partitions[i].batches.retain(|b| !gone.contains(b.base_offset))
+        }
+        if done is .Some(d) {
+            topics[t].partitions[i].compacted = std.num.max(topics[t].partitions[i].compacted, d.0)
+            note_pass(mut topics[t].partitions[i], d, topics[t].config.delete_retention_ms)
+        }
+        return
+    }
+}
+
+priv fn note_pass(mut p: PartitionState, done: (i64, i64), retention: i64) {
+    let n = p.passes.len()
+    // of those that are over, the last one says it all
+    let old: u64 = 0
+    while old + 1 < n && p.passes[old + 1].1 <= done.1.saturating_sub(retention) { old += 1 }
+    p.passes.drop_front(old)
+    n -= old
+    // the newest is always there; it takes the place of the one before if that came soon after another
+    if n > 1 && p.passes[n - 1].1.saturating_sub(p.passes[n - 2].1) < retention / MAX_PASSES { p.passes.truncate(n - 1) }
+    p.passes.push(done)
+}
+
+priv fn t_compacted(retention: i64) -> (BrokerEngine, u64) {
+    let e = BrokerEngine.new()
+    let _ = e.create_topic(tailbird_types.TopicConfig { name: "t", cleanup_policy: .Compact, delete_retention_ms: retention })
+    for n in 0u64..6 {
+        e.next_place = tailbird_types.BatchPlace { file: 1, at: n * 100, len: 100 }
+        let _ = e.produce("t", 0, [], 10, -1, -1, -1, 5, 5, false)
+    }
+    e.next_place = tailbird_types.BatchPlace {}
+    let id = e.worth_compacting()[0].0
+    (move e, id)
+}
+
+test "a compacted partition has gaps, and readers go on behind them" {
+    let (e, id) = t_compacted(1000)
+    let .Some(plan) = e.plan_compaction(id, 0, 10000, 0) else { return assert false }
+    // the last batch stays
+    assert plan.pieces.len() == 5 && plan.fresh == 0 && plan.end == 50 && plan.settled == 0
+    let changes: Vec<CompactedBatch> = []
+    for i in 0u64..4 { changes.push(CompactedBatch { base_offset: plan.pieces[i].base_offset, was: plan.pieces[i].place, len: if i == 1 { 30 } else { 0 }, first: plan.pieces[i].base_offset, count: 10 }) }
+    // what isn't there any more doesn't matter
+    changes.push(CompactedBatch { base_offset: 40, was: tailbird_types.BatchPlace { file: 9, at: 0, len: 100 }, len: 0, first: 40, count: 10 })
+    e.compact(id, 0, changes, 7, .Some((50, 100)))
+    let all = e.fetch("t", 0, 0, 10000, 0)
+    assert all.batches.len() == 3 && all.high_watermark == 60 && all.batches[0].base_offset == 10 && all.batches[0].place.file == 7 && all.batches[0].place.len == 30
+    for from in [20i64, 25, 39, 40] {
+        let r = e.fetch("t", 0, from, 10000, 1)
+        assert r.error_code == tailbird_types.ERR_NONE && r.batches.len() == 2 && r.batches[0].base_offset == 40
+    }
+    assert e.worth_compacting().len() == 0 && e.plan_compaction(id, 0, 10000, 0) is .None
+    assert e.segment_use().get_cloned(1) == .Some(200) && e.segment_use().get_cloned(7) == .Some(30)
+    // saved and loaded it is the same
+    let f = BrokerEngine.new()
+    let out = std.bytes.Bytes.new()
+    e.save_state(mut out)
+    let r = StateReader.new(std.slice.to_vec(out.view_of()))
+    f.load_state(mut r)?
+    let again = std.bytes.Bytes.new()
+    f.save_state(mut again)
+    assert std.bytes.eq(again.view_of(), out.view_of()) && f.fetch("t", 0, 0, 10000, 0) == all && f.worth_compacting().len() == 0
+    // new messages up to the limit, and what was deleted before a pass that is long enough ago can go
+    for n in 0u64..3 {
+        f.next_place = tailbird_types.BatchPlace { file: 2, at: n * 100, len: 100 }
+        let _ = f.produce("t", 0, [], 10, -1, -1, -1, 5, 5, false)
+    }
+    assert f.worth_compacting().len() == 1
+    let .Some(next) = f.plan_compaction(id, 0, 150, 1099) else { return assert false }
+    assert next.pieces.len() == 4 && next.fresh == 2 && next.end == 70 && next.settled == 0
+    assert f.plan_compaction(id, 0, 150, 1100) is .Some(late) && late.settled == 50
+}
+
+test "passes are remembered as long as a deleted key stays" {
+    let p = PartitionState.empty()
+    for n in 1i64..200 { note_pass(mut p, (n, n * 10), 240) }
+    assert p.passes.len() <= 26 && p.passes[0].1 <= 1990 - 240 && p.passes[1].1 > 1990 - 240
+}
+
+test "nothing of an open transaction is compacted, and a cancelled one is forgotten with its end" {
+    let e = BrokerEngine.new()
+    let _ = e.create_topic(tailbird_types.TopicConfig { name: "t", cleanup_policy: .Compact })
+    let p = e.init_producer_id(.Some("x"), 60000, -1, -1)
+    let at: u64 = 0
+    for commit in [false, true, false] {
+        let _ = e.add_partitions_to_txn("x", p.producer_id, p.producer_epoch, [tailbird_types.TopicPartition { topic: "t", partition: 0 }])
+        e.next_place = tailbird_types.BatchPlace { file: 1, at: at * 100, len: 100 }
+        let _ = e.produce("t", 0, [], 1, p.producer_id, p.producer_epoch, at.to_i32(), 1, 1, true)
+        e.next_place = tailbird_types.BatchPlace {}
+        at += 1
+        if at == 3 { break }
+        let _ = e.end_txn("x", p.producer_id, p.producer_epoch, commit)
+    }
+    let id = e.worth_compacting()[0].0
+    let .Some(plan) = e.plan_compaction(id, 0, 10000, 0) else { return assert false }
+    assert plan.end == 3 && plan.pieces.len() == 3 && plan.pieces[0].useless && plan.pieces[1].useless && !plan.pieces[2].useless
+    let changes: Vec<CompactedBatch> = []
+    for i in 0u64..2 { changes.push(CompactedBatch { base_offset: plan.pieces[i].base_offset, was: plan.pieces[i].place, len: 0, first: 0, count: 0 }) }
+    assert e.fetch("t", 0, 0, 10000, 1).aborted_transactions.len() == 1
+    e.compact(id, 0, changes, 7, .Some((3, 1)))
+    let r = e.fetch("t", 0, 0, 10000, 1)
+    assert r.aborted_transactions.len() == 0 && r.batches.len() == 1 && r.batches[0].base_offset == 2 && r.last_stable_offset == 4
+}

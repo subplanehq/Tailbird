@@ -35,10 +35,11 @@ can't afford to lose. [Status](#status) lists the limits.
 | **Consumer groups** | Members share partitions and commit their offsets. Share groups are there too. |
 | **Transactions** | Idempotent producers, commit and abort, and reads that skip what was aborted. |
 | **Compression** | gzip, snappy, lz4 and zstd batches are stored and returned as they were sent. |
-| **Access control** | SASL logins with PLAIN and SCRAM-SHA-256, access rules for each topic, and client quotas. |
+| **Access control** | SASL logins with PLAIN and SCRAM-SHA-256, access rules (ACLs) as in Kafka, administrators, and client quotas. |
 | **Several servers** | Three servers keep the same log with Raft. If one stops, the others go on, and nothing confirmed is lost. |
-| **No disks** | With `--bucket`, everything is in object storage. Clients can use any server, and one that dies takes nothing with it. |
-| **Encryption** | TLS 1.3 for Kafka clients, the console and the APIs. |
+| **No disks** | With `--bucket`, everything is in object storage. Clients can use any server, every server uploads what it gets, and one that dies takes nothing with it. |
+| **Compacted topics** | With `--bucket`, a topic can keep only the last message of every key. |
+| **Encryption** | TLS 1.3 for Kafka clients, the console and the APIs. With `--encrypt`, the store encrypts what is in the bucket. |
 | **Schema registry** | Register schemas and check their compatibility over HTTP, on the same port as the console. |
 | **Console and metrics** | A web console at `/` and Prometheus metrics at `/metrics`. |
 | **Fault simulator** | `tailbird sim` runs random faults against a model of the design and looks for lost data. |
@@ -90,9 +91,23 @@ on the HTTP port except the health checks:
 ./tailbird start --sasl-user USER:PASS --require-auth
 ```
 
+Everyone who logs in may then do everything. To change that, name an
+administrator with `--admin USER`. Others may then only do what a rule allows,
+and rules are made with Kafka's own tools, here with the administrator's login
+in `admin.properties`:
+
+```sh
+bin/kafka-acls.sh --bootstrap-server 127.0.0.1:9092 --command-config admin.properties \
+  --add --allow-principal User:ada --operation Read --topic orders --group billing
+```
+
+The console and the HTTP APIs need the right to alter the cluster, and
+`/metrics` the right to describe it.
+
 Without TLS, others on the network can read what is sent, logins included. Add
 `--tls-cert FILE --tls-key FILE`, both in PEM, and both ports accept only
-TLS 1.3. To try it, make a certificate that signs itself:
+TLS 1.3. To try it, make a certificate that signs itself, with OpenSSL 3 or
+newer, or the `openssl` of macOS:
 
 ```sh
 openssl req -x509 -nodes -newkey rsa:2048 -keyout key.pem -out cert.pem -days 30 \
@@ -112,18 +127,26 @@ MINIO_ROOT_USER=admin MINIO_ROOT_PASSWORD=change-this ./s0 server --data "$PWD/s
 sleep 5
 curl --aws-sigv4 aws:amz:us-east-1:s3 --user admin:change-this -X PUT http://127.0.0.1:9000/messages
 for n in 1 2 3; do
-  ./tailbird start --port 909$n --http-port 808$n --bucket s3://messages/main --s3-endpoint http://127.0.0.1:9000 &
+  ./tailbird start --port 909$n --http-port 808$n --flush-ms 0 \
+    --bucket s3://messages/main --s3-endpoint http://127.0.0.1:9000 &
 done
 ```
 
 The servers find each other through the bucket. Start more or stop some at any
-time. All of them take reads and writes; one, the leader, puts the writes in
-order and saves them, and another takes its place when it dies. A message is
-confirmed once it is in the bucket.
+time. All of them take reads and writes. One, the leader, puts the writes in
+order, and another takes its place when it dies. When there is much to write,
+every server uploads what its own clients send, and the leader only notes where
+it is. A message is confirmed once it is in the bucket.
+
+s0 answers within milliseconds, so there is no reason to gather messages first:
+`--flush-ms 0`. Stores that take longer, or charge for each request, do better
+with the default.
 
 | Flag | What it does |
 |---|---|
 | `--flush-ms 100` | How long to gather messages before saving them. Less is faster to confirm, and costs more requests. |
+| `--own-uploads-kb 4096` | From how much on, in the time of a flush, a server uploads its clients' messages itself. |
+| `--encrypt` | Has the store encrypt every object. s0 needs `--keys` for it; a store that can't is refused. |
 | `--advertise HOST` | The name or address at which clients and the other servers reach this one. Needed if they are on other machines. |
 | `--cluster-port PORT` | The port for the other servers. Without it, the system picks one. |
 | `--zone ZONE` | Where this server is. Clients with `zone=ZONE` in their `client.id` are sent to servers of that zone. |
@@ -136,18 +159,21 @@ connection, or 8 ms and 150 MB/s. Medians of three rounds:
 
 | Store | `--flush-ms` | Load | Confirmed, median / 99% | Read by a consumer, median / 99% |
 |---|--:|--:|--:|--:|
-| Simulated, 60 ms | 100 | 40 MB/s | 341 / 507 ms | 410 / 565 ms |
-| Simulated, 60 ms | 100 | 343 MB/s, the most it took | 523 / 913 ms | 717 / 1244 ms |
-| Simulated, 8 ms | 10 | 40 MB/s | 41 / 61 ms | 62 / 92 ms |
-| Simulated, 8 ms | 10 | 535 MB/s, the most it took | 341 / 583 ms | 393 / 643 ms |
-| s0 on the same laptop | 10 | 40 MB/s | 20 / 29 ms | 33 / 51 ms |
-| s0 on the same laptop | 10 | 484 MB/s, the most it took | 389 / 776 ms | 440 / 833 ms |
+| Simulated, 60 ms | 100 | 40 MB/s | 344 / 522 ms | 404 / 585 ms |
+| Simulated, 60 ms | 100 | 333 MB/s, the most it took | 584 / 973 ms | 606 / 985 ms |
+| Simulated, 8 ms | 10 | 40 MB/s | 42 / 61 ms | 53 / 76 ms |
+| Simulated, 8 ms | 10 | 631 MB/s, the most it took | 304 / 544 ms | 320 / 585 ms |
+| s0 | 0 | 40 MB/s | 10 / 17 ms | 10 / 18 ms |
+| s0 | 0 | 813 MB/s, the most it took | 239 / 469 ms | 249 / 486 ms |
+| s0, three machines | 0 | 40 MB/s | 13 / 23 ms | 14 / 23 ms |
+| s0, three machines | 0 | 559 MB/s, the most it took | 341 / 677 ms | 352 / 696 ms |
+
+s0 ran on the same laptop, so nothing went over a network. Its three machines
+are three processes there that each keep a copy.
 
 WarpStream, which works in a similar way, [publishes](https://www.warpstream.com/pricing)
 250 ms at the median and 500 ms at 99% for a confirmation in its default setting. That was measured
-on AWS and this wasn't, so it shows the range and not who is faster. In
-WarpStream every server writes to the bucket; here only the leader does, so the
-speed of one server is the limit.
+on AWS and this wasn't, so it shows the range and not who is faster.
 
 ### Several servers with disks
 
@@ -176,28 +202,30 @@ new one answers with 200: until then it lacks messages that it once confirmed.
 
 ## What tailbird is not
 
-Not a way to spread writes: one server puts them all in order, in a cluster and
-in a bucket. With a bucket, the others do share the reads and the connections. Not ready for the open internet: see its [limits](#status). No Kafka Connect and no Kafka
-Streams server parts.
+Not without a leader: one server puts all writes in order. With `--bucket`, the
+others share the uploads, the reads and the connections; in a cluster with
+disks, the leader does all of it. Not ready for the open internet: see its
+[limits](#status). No Kafka Connect and no Kafka Streams server parts.
 
 ## Status
 
 v0.1 is a preview. Known limits:
 
 - **By default a restart starts empty.** Messages are kept in files in the data folder, which the system deletes when the server stops.
-- **`--durable` is new.** Servers of a cluster always work this way. It syncs each message to disk before confirming it. A restart brings back topics, messages, offsets, transactions, logins and access rules, but not schemas or the progress of share groups. If a write to disk fails, the server stops.
+- **`--durable` is new.** Servers of a cluster always work this way. It syncs each message to disk before confirming it. If a write to disk fails, the server stops.
 - **`--durable` uses more CPU.** While a sync runs, the server's threads check for its end instead of sleeping, for up to 3 ms at a time.
 - **With `--durable`, `journal.log` only grows.** Deleting messages doesn't make it smaller, and a start reads all of it.
 - **The TLS code has had no security audit.** It is [Blood's own](https://github.com/anomalyco/blood/tree/dev/pkg/tls), and its authors call it early. For the open internet, put a proxy you trust in front. It has no client certificates, and a new certificate needs a restart.
-- **A login gives full control.** Access rules limit topics for Kafka clients, but not the HTTP side or admin requests such as changing the rules.
-- **Clusters are new.** The list of servers is fixed when they start. Schemas and the progress of share groups stay on one server and are lost when another one takes over. The encryption between the servers has had no security audit.
-- **`--bucket` is new.** It was tested with s0 and a simulated store, not with S3 on AWS. Schemas and the progress of share groups aren't saved in the bucket.
-- **Whoever can read the bucket can read everything in it**, including the secret with which the servers know each other. Messages aren't encrypted there by tailbird.
-- **With `--bucket`, every server keeps an index of all batches in memory.** Many small batches need more of it than a few large ones.
-- **With `--bucket`, compacted topics keep all their messages**, not only the last one for each key.
+- **Without `--admin` and without rules, a login gives full control.** Rules for one address don't open the HTTP side, only rules for all addresses do.
+- **Clusters are new.** The list of servers is fixed when they start. The encryption between the servers has had no security audit.
+- **`--bucket` is new.** It was tested with s0 and a simulated store, not with S3 on AWS. s0 ran as three processes on one computer while they, and the servers of tailbird, were killed at random.
+- **Whoever may read objects in the bucket can read everything in it**, including the secret with which the servers know each other, also with `--encrypt`: that protects the disks of the store.
+- **With `--bucket`, every server keeps an index of all batches in memory.** Small ones that follow each other are joined during clean-ups, in topics that aren't compacted, so the index shrinks for messages that are older.
+- **Deleted messages can stay in the bucket for a while.** Up to 16 MB of them are only removed once more messages arrive.
+- **Only `--bucket` compacts topics.** Otherwise they keep all messages.
 
-The full tests run on macOS with Apple silicon. Linux builds start and work with
-Kafka's tools, but the full tests haven't run there.
+Every push runs the full tests on Linux, on x86-64 and arm64, and on macOS with
+Apple silicon.
 
 ## Documentation
 

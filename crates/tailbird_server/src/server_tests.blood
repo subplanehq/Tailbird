@@ -1469,7 +1469,7 @@ test "SASL SCRAM accepts y GS2 header and unescapes username" {
     }
 }
 
-test "fetch long poll sets bounded retry wait only for empty enabled fetch" {
+test "an empty fetch waits as long as its client lets it, and others not at all" {
     provide { std.sys.Host } {
     let state = ServerState.new(tailbird_types.ClusterConfig {})
     t_create_topic(mut state, "poll-topic", 1)?
@@ -1493,7 +1493,7 @@ test "fetch long poll sets bounded retry wait only for empty enabled fetch" {
     }
     let prepared = prepare_kafka_frame(tailbird_proto.encode_request_payload(poll_req))
     let resp = execute_prepared_kafka_frame(mut state, move prepared)
-    assert resp.fetch_retry_wait_ms == 25
+    assert resp.fetch_retry_wait_ms == 100
     let short_req = tailbird_proto.KafkaRequest {
         header: t_header(tailbird_proto.API_FETCH, 4)
         body: .Fetch(tailbird_proto.FetchRequest {
@@ -5865,7 +5865,7 @@ test "CLI help flags return zero and usage documents require-auth" {
     let s4: Vec<str> = ["storage", "check", "-h"]
     let s5: Vec<str> = ["sim", "--help"]
     let s6: Vec<str> = ["sim", "-h"]
-    provide { Cpu } {
+    provide { Kernel } {
         assert cmd_start(s1) == 0
         assert cmd_start(s2) == 0
     }
@@ -5957,7 +5957,7 @@ test "pipelined kafka frames execute in one batch and preserve response order" {
     std.sys.Net.send(client, write_buf.view_of())?
     std.sys.Net.shutdown_write(client)?
     let server_fd = std.sys.Net.accept(listener)?
-    provide { Cpu } { handle_kafka_connection(shared, std.os.into_raw(move server_fd))? }
+    provide { Kernel } { handle_kafka_connection(shared, std.os.into_raw(move server_fd))? }
     let out = std.bytes.Bytes.with_capacity(65536)
     loop {
         let got = try {

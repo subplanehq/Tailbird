@@ -25,6 +25,8 @@ pub struct SaveBoard {
     /// to know when that changes.
     number: u64 = 0
     watching: Vec<bool> = []
+    /// For each worker, partitions with new messages that its fetches may wait for.
+    news: Vec<Vec<u64>> = []
 }
 
 /// Notes that log object `number` is in the state, and returns the workers to wake.
@@ -42,8 +44,12 @@ pub enum SaveTurn { Saved, Wait { wake: bool }, Lost }
 
 pub fn SaveBoard.new(workers: u64) -> SaveBoard {
     let parked: Vec<u64> = Vec.with_capacity(workers)
-    for _ in 0..workers { parked.push(0) }
-    SaveBoard { saved: 0, waiting: 0, crowd: 0, sync_ns: 0, busy: false, parked: parked }
+    let news: Vec<Vec<u64>> = Vec.with_capacity(workers)
+    for _ in 0..workers {
+        parked.push(0)
+        news.push([])
+    }
+    SaveBoard { saved: 0, waiting: 0, crowd: 0, sync_ns: 0, busy: false, parked: parked, news: news }
 }
 
 /// What a worker does with `count` answers that need the first `target` entries of `term` saved.

@@ -43,6 +43,8 @@ pub struct AclAuthQuery {
     pub resource_type: str,
     pub resource_name: str,
     pub operation: str,
+    /// The address of the client, or empty if it isn't known.
+    pub host: str = "",
 }
 
 @derive(Eq, Show)
@@ -103,6 +105,9 @@ pub struct ListOffsetResult {
     pub timestamp: i64,
     pub offset: i64,
     pub log_start_offset: i64,
+    /// Set if the message is somewhere in these batches, the first of which starts at `first`.
+    pub within: tailbird_types.BatchPlace = tailbird_types.BatchPlace {},
+    pub first: i64 = 0,
 }
 
 @derive(Copy, Eq, Show)
@@ -374,6 +379,10 @@ priv struct PartitionState {
     /// transactions. Only kept if the broker holds back the rest.
     confirmed_end: i64 = 0,
     confirmed_lso: i64 = 0,
+    /// Before this offset, a key is there only once.
+    compacted: i64 = 0,
+    /// Up to where that was the case when, for finding out how long a deleted key has been gone.
+    passes: Vec<(i64, i64)> = [],
 }
 
 /// How far a partition is once everything that has happened to it is saved.
@@ -458,20 +467,15 @@ priv struct ShareRecordState {
     state: i32,
     delivery_count: i32,
     owner: str,
-    payload_idx: u64,
 }
 
-priv struct SharePayload {
-    raw: Vec<u8>,
-    place: tailbird_types.BatchPlace,
-    base_offset: i64,
-}
-
+/// Where a share group is in a partition. `records` has the messages from `start` on that somebody is
+/// busy with or that are done out of order; everything before `start` is done.
 priv struct SharePartitionState {
+    start: i64 = 0,
     next_discover_offset: i64,
     scan_idx: u64 = 0,
     records: Vec<ShareRecordState>,
-    payloads: Vec<SharePayload>,
 }
 
 priv struct SharePartitionEntry {
@@ -758,10 +762,11 @@ pub fn AclStore.authorize(
         } else {
             acl_match(rule.resource_name, query.resource_name)
         }
-        if acl_match(rule.principal, query.principal)
+        if is_principal(rule.principal, query.principal)
             && acl_match(rule.resource_type, query.resource_type)
             && name_ok
-            && acl_match(rule.operation, query.operation)
+            && (acl_match(rule.operation, query.operation) || rule.operation == "ALL" || (rule.allow && implies(rule.operation, query.operation)))
+            && rule.is_for(query.host)
         {
             if !rule.allow {
                 return false
@@ -770,6 +775,32 @@ pub fn AclStore.authorize(
         }
     }
     allowed
+}
+
+/// Whether some rule allows this for at least one resource of a type, and none forbids it for all.
+pub fn AclStore.may_some(a: AclStore, principal: str, host: str, resource_type: str, operation: str) -> bool {
+    let allowed = false
+    for r in a.rules {
+        if !is_principal(r.principal, principal) || !acl_match(r.resource_type, resource_type) || !(acl_match(r.operation, operation) || r.operation == "ALL") || !r.is_for(host) { continue }
+        if r.allow { allowed = true } else if r.resource_name == "*" { return false }
+    }
+    allowed
+}
+
+/// Whether a rule is for clients at this address. If it isn't known, what is forbidden for one is
+/// forbidden, and what is allowed for one isn't allowed.
+priv fn AclRule.is_for(r: AclRule, host: str) -> bool {
+    if r.host == "*" || r.host == host { return true }
+    if host.is_empty() { return !r.allow }
+    let same: str = try { std.sys.IpAddr.parse(r.host)?.text() } catch { std.Malformed { .. } => "" }
+    same == host
+}
+
+priv fn is_principal(rule: str, who: str) -> bool { rule == "User:*" || acl_match(rule, who) }
+
+/// Whoever may do something to a resource may also know about it, as in Kafka.
+priv fn implies(has: str, wants: str) -> bool {
+    (wants == "DESCRIBE" && (has == "READ" || has == "WRITE" || has == "DELETE" || has == "ALTER")) || (wants == "DESCRIBE_CONFIGS" && has == "ALTER_CONFIGS")
 }
 
 @inline
@@ -1530,13 +1561,6 @@ pub fn BrokerEngine.mark_files(e: BrokerEngine, mut used: Vec<bool>) {
     for ts in e.topics.values_view() {
         for p in ts.partitions {
             for b in p.batches {
-                if b.place.len > 0 { used[b.place.file.to_u64()] = true }
-            }
-        }
-    }
-    for sg in e.share_groups.values_view() {
-        for entry in sg.partitions {
-            for b in entry.state.payloads {
                 if b.place.len > 0 { used[b.place.file.to_u64()] = true }
             }
         }
@@ -2366,7 +2390,7 @@ priv fn produce_plain_in_topic(
         return produce_error(tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION)
     }
     let max_msg = tstate.config.max_message_bytes
-    if max_msg > 0 && batch_bytes.len() > max_msg.to_u64() {
+    if max_msg > 0 && std.num.max(batch_bytes.len(), place.len) > max_msg.to_u64() {
         return produce_error(tailbird_types.ERR_MESSAGE_TOO_LARGE)
     }
     let pidx = partition.to_u64()
@@ -2432,7 +2456,7 @@ priv fn produce_in_topic(
         return produce_error(tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION)
     }
     let max_msg = tstate.config.max_message_bytes
-    if max_msg > 0 && batch_bytes.len() > max_msg.to_u64() {
+    if max_msg > 0 && std.num.max(batch_bytes.len(), place.len) > max_msg.to_u64() {
         return produce_error(tailbird_types.ERR_MESSAGE_TOO_LARGE)
     }
     let pidx = partition.to_u64()
@@ -2764,6 +2788,7 @@ priv fn clone_stored_batch(b: tailbird_types.StoredBatch) -> tailbird_types.Stor
         is_aborted: b.is_aborted,
         raw_bytes: rb,
         place: b.place,
+        joined: b.joined,
     }
 }
 
@@ -2952,6 +2977,8 @@ pub fn BrokerEngine.list_offsets(
         }
         let found: i64 = -1
         let found_ts: i64 = -1
+        let within = tailbird_types.BatchPlace {}
+        let first: i64 = 0
         let start_idx = find_first_batch_idx(p.batches, p.log_start_offset)
         if timestamp == -3 {
             for i in start_idx..p.batches.len() {
@@ -2962,6 +2989,8 @@ pub fn BrokerEngine.list_offsets(
                 }
                 if !b.is_control && b.max_timestamp > found_ts {
                     found_ts = b.max_timestamp
+                    within = if b.joined { b.place } else { tailbird_types.BatchPlace {} }
+                    first = b.base_offset
                     found = if b.base_offset < p.log_start_offset {
                         p.log_start_offset
                     } else {
@@ -2974,6 +3003,8 @@ pub fn BrokerEngine.list_offsets(
                 timestamp: found_ts,
                 offset: found,
                 log_start_offset: p.log_start_offset,
+                within,
+                first,
             }
         }
         for i in start_idx..p.batches.len() {
@@ -2989,6 +3020,8 @@ pub fn BrokerEngine.list_offsets(
                     b.base_offset
                 }
                 found_ts = b.max_timestamp
+                within = if b.joined { b.place } else { tailbird_types.BatchPlace {} }
+                first = b.base_offset
                 break
             }
         }
@@ -2997,6 +3030,8 @@ pub fn BrokerEngine.list_offsets(
             timestamp: found_ts,
             offset: found,
             log_start_offset: p.log_start_offset,
+            within,
+            first,
         }
     }
     list_offset_error(tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION)
@@ -4635,7 +4670,6 @@ priv fn share_partition_empty() -> SharePartitionState {
         next_discover_offset: 0,
         scan_idx: 0,
         records: [],
-        payloads: [],
     }
 }
 
@@ -4659,8 +4693,6 @@ priv fn find_share_record_idx(records: Vec<ShareRecordState>, offset: i64) -> i6
 
 priv struct ShareAckOutcome {
     result: ShareAckResult,
-    payload: Vec<u8>,
-    place: tailbird_types.BatchPlace = tailbird_types.BatchPlace {},
 }
 
 priv fn share_ack_error(code: i16, offset: i64) -> ShareAckOutcome {
@@ -4673,7 +4705,6 @@ priv fn share_ack_error(code: i16, offset: i64) -> ShareAckOutcome {
             dlq_topic: "",
             dlq_offset: -1,
         },
-        payload: [],
     }
 }
 
@@ -4722,42 +4753,39 @@ priv fn share_group_slot_index(
     .Some(share_group_add_slot(mut sg, topic_id, partition))
 }
 
+/// Adds messages that the group hasn't seen, until there are `want` more or none are left. Goes on in any
+/// case until it is past `until`.
 @inline(never)
-priv fn share_fetch_discover(mut sp: SharePartitionState, pstate: PartitionState) {
+priv fn share_discover(mut sp: SharePartitionState, pstate: PartitionState, want: u64, until: i64) {
     let lso = partition_lso(pstate)
-    let start_idx = find_first_batch_idx(pstate.batches, sp.next_discover_offset)
-    for i in start_idx..pstate.batches.len() {
+    let found: u64 = 0
+    for i in find_first_batch_idx(pstate.batches, sp.next_discover_offset)..pstate.batches.len() {
+        if found >= want && sp.next_discover_offset > until { break }
         let b = pstate.batches[i]
         let batch_end = b.base_offset + b.record_count.to_i64()
-        if b.base_offset >= lso || batch_end > lso {
-            break
-        }
+        if b.base_offset >= lso || batch_end > lso { break }
         if !b.is_control && !b.is_aborted {
-            let inner_start = if b.base_offset > sp.next_discover_offset {
-                b.base_offset
-            } else {
-                sp.next_discover_offset
-            }
-            if inner_start < batch_end {
-                sp.payloads.push(SharePayload { raw: b.raw_bytes.clone(), place: b.place, base_offset: b.base_offset })
-                let pl_idx = sp.payloads.len() - 1
-                let off = inner_start
-                while off < batch_end {
-                    sp.records.push(ShareRecordState {
-                        offset: off,
-                        state: 0,
-                        delivery_count: 0,
-                        owner: "",
-                        payload_idx: pl_idx,
-                    })
-                    off += 1
-                }
+            for off in std.num.max(b.base_offset, sp.next_discover_offset)..batch_end {
+                sp.records.push(ShareRecordState { offset: off, state: 0, delivery_count: 0, owner: "" })
+                found += 1
             }
         }
-        if batch_end > sp.next_discover_offset {
-            sp.next_discover_offset = batch_end
-        }
+        sp.next_discover_offset = std.num.max(sp.next_discover_offset, batch_end)
     }
+}
+
+/// Forgets the messages at the beginning that are done.
+priv fn share_trim(mut sp: SharePartitionState) {
+    let done: u64 = 0
+    while done < sp.records.len() && sp.records[done].state >= 2 { done += 1 }
+    if done > 0 { sp.start = sp.records[done - 1].offset + 1 }
+    share_drop_front(mut sp, done)
+}
+
+priv fn share_drop_front(mut sp: SharePartitionState, count: u64) {
+    if count == 0 { return }
+    sp.records.drop_front(count)
+    sp.scan_idx = sp.scan_idx.saturating_sub(count)
 }
 
 @inline(never)
@@ -4770,64 +4798,47 @@ priv fn share_fetch_apply(
     max_records: i32,
 ) -> ShareFetchResult {
     let log_start = pstate.log_start_offset
-    if sp.next_discover_offset < log_start {
-        sp.next_discover_offset = log_start
-    }
-    if sp.records.len() > 0 && sp.records[0].offset < log_start {
-        let drop_records: u64 = 0
-        while drop_records < sp.records.len()
-            && sp.records[drop_records].offset < log_start
-        {
-            drop_records += 1
+    sp.next_discover_offset = std.num.max(sp.next_discover_offset, log_start)
+    let gone: u64 = 0
+    while gone < sp.records.len() && sp.records[gone].offset < log_start { gone += 1 }
+    share_drop_front(mut sp, gone)
+    let limit = max_records.to_u64()
+    let out: Vec<ShareRecord> = []
+    let batch: u64 = 0
+    let looked = false
+    while out.len() < limit {
+        if sp.scan_idx >= sp.records.len() {
+            if looked || sp.next_discover_offset >= pstate.next_offset { break }
+            looked = true
+            share_discover(mut sp, pstate, limit - out.len(), -1)
+            continue
         }
-        if drop_records > 0 {
-            sp.records.drop_front(drop_records)
-            if sp.scan_idx >= drop_records {
-                sp.scan_idx -= drop_records
-            } else {
-                sp.scan_idx = 0
+        let idx = sp.scan_idx
+        sp.scan_idx += 1
+        if sp.records[idx].state != 0 { continue }
+        let off = sp.records[idx].offset
+        if batch >= pstate.batches.len() || off < pstate.batches[batch].base_offset || off >= pstate.batches[batch].base_offset + pstate.batches[batch].record_count.to_i64() {
+            batch = find_first_batch_idx(pstate.batches, off)
+            // it may be gone since
+            if batch >= pstate.batches.len() || off < pstate.batches[batch].base_offset {
+                sp.records[idx].state = 2
+                continue
             }
         }
+        sp.records[idx].state = 1
+        sp.records[idx].owner = member_id.clone()
+        sp.records[idx].delivery_count += 1
+        out.push(ShareRecord {
+            topic: topic.clone(),
+            partition,
+            offset: off,
+            delivery_count: sp.records[idx].delivery_count,
+            payload: pstate.batches[batch].raw_bytes.clone(),
+            place: pstate.batches[batch].place,
+            batch_offset: pstate.batches[batch].base_offset,
+        })
     }
-    if sp.next_discover_offset < pstate.next_offset {
-        share_fetch_discover(mut sp, pstate)
-    }
-    let limit = max_records.to_u64()
-    let n = sp.records.len()
-    let idx = sp.scan_idx
-    let cap = if limit < 8 { limit } else { 8 }
-    let avail = if n > idx { n - idx } else { 0 }
-    let out: Vec<ShareRecord> = Vec.with_capacity(if cap > avail { avail } else { cap })
-    let emitted: u64 = 0
-    while idx < n && emitted < limit {
-        if sp.records[idx].state == 0 {
-            sp.records[idx].state = 1
-            sp.records[idx].owner = member_id.clone()
-            sp.records[idx].delivery_count += 1
-            let off = sp.records[idx].offset
-            let dcount = sp.records[idx].delivery_count
-            let pl_idx = sp.records[idx].payload_idx
-            let payload = sp.payloads[pl_idx]
-            let copied: Vec<u8> = Vec.with_capacity(payload.raw.len())
-            copied.push_bytes(payload.raw)
-            out.push(ShareRecord {
-                topic: topic.clone(),
-                partition,
-                offset: off,
-                delivery_count: dcount,
-                payload: copied,
-                place: payload.place,
-                batch_offset: payload.base_offset,
-            })
-            emitted += 1
-        }
-        idx += 1
-    }
-    sp.scan_idx = idx
-    ShareFetchResult {
-        error_code: tailbird_types.ERR_NONE,
-        records: out,
-    }
+    ShareFetchResult { error_code: tailbird_types.ERR_NONE, records: out }
 }
 
 priv fn share_fetch_group(
@@ -4923,14 +4934,7 @@ priv fn share_ack_record(
             dead = true
         }
     }
-    let place = tailbird_types.BatchPlace {}
-    let payload: Vec<u8> = if dead {
-        let src = sp.payloads[sp.records[ridx].payload_idx]
-        place = src.place
-        src.raw.clone()
-    } else {
-        []
-    }
+    share_trim(mut sp)
     ShareAckOutcome {
         result: ShareAckResult {
             error_code: tailbird_types.ERR_NONE,
@@ -4940,8 +4944,6 @@ priv fn share_ack_record(
             dlq_topic: "",
             dlq_offset: -1,
         },
-        payload,
-        place,
     }
 }
 
@@ -5001,19 +5003,9 @@ pub fn BrokerEngine.share_acknowledge(
     let groups = e.share_groups.values_view_mut()
     let outcome = share_ack_group(mut groups[gi], topic_id, member_id, partition, offset, ack_type)
     let result = outcome.result
-    let payload = outcome.payload
     if result.error_code == tailbird_types.ERR_NONE && result.dead_lettered {
         let dlq_topic = "$topic.dlq"
-        let dlq_offset: i64 = -1
-        let dlq_err = ensure_dlq_topic(mut e, topic)
-        if dlq_err == tailbird_types.ERR_NONE {
-            e.next_place = outcome.place
-            let pr = e.produce(dlq_topic, 0, payload, 1, -1, -1, -1, 0, 0, false)
-            e.next_place = tailbird_types.BatchPlace {}
-            if pr.error_code == tailbird_types.ERR_NONE {
-                dlq_offset = pr.base_offset
-            }
-        }
+        let dlq_offset = e.bury(topic, partition, offset)
         return ShareAckResult {
             error_code: result.error_code,
             offset: result.offset,
@@ -5024,6 +5016,51 @@ pub fn BrokerEngine.share_acknowledge(
         }
     }
     result
+}
+
+/// Puts a message that nobody can handle into the topic for those. Returns its offset there, or -1.
+priv fn BrokerEngine.bury(mut e: BrokerEngine, topic: str, partition: i32, offset: i64) -> i64 {
+    let raw: Vec<u8> = []
+    let place = tailbird_types.BatchPlace {}
+    if e.topics.get_view_str(topic) is .Some(ts) {
+        let batches = ts.partitions[partition.to_u64()].batches
+        let i = find_first_batch_idx(batches, offset)
+        // a joined batch doesn't say where this message starts
+        if i >= batches.len() || offset < batches[i].base_offset || batches[i].joined { return -1 }
+        raw = batches[i].raw_bytes.clone()
+        place = batches[i].place
+    }
+    if ensure_dlq_topic(mut e, topic) != tailbird_types.ERR_NONE { return -1 }
+    e.next_place = place
+    let r = e.produce("$topic.dlq", 0, raw, 1, -1, -1, -1, 0, 0, false)
+    e.next_place = tailbird_types.BatchPlace {}
+    if r.error_code == tailbird_types.ERR_NONE { r.base_offset } else { -1 }
+}
+
+/// Repeats what a log says about messages of a share group: they are free again (0), done (2) or have
+/// been given up (3), after so many deliveries.
+pub fn BrokerEngine.share_note(mut e: BrokerEngine, group_id: str, topic: str, partition: i32, first: i64, last: i64, state: i32, delivery_count: i32) {
+    if !e.share_groups.contains_str(group_id) { let _ = e.configure_share_group(group_id, 3) }
+    let .Some(gi) = broker_share_group_index(mut e, group_id) else { return }
+    let .Some(ti) = broker_topic_index(mut e, topic) else { return }
+    let topics = e.topics.values_view()
+    if partition < 0 || partition.to_u64() >= topics[ti].partitions.len() { return }
+    let groups = e.share_groups.values_view_mut()
+    let slot = share_group_slot_index(mut groups[gi], topics[ti].id, partition, true) ?? 0
+    share_discover(mut groups[gi].partitions[slot].state, topics[ti].partitions[partition.to_u64()], 0, last)
+    let buried: Vec<i64> = []
+    for offset in first..last + 1 {
+        let at = find_share_record_idx(groups[gi].partitions[slot].state.records, offset)
+        if at < 0 { continue }
+        let i = at.to_u64()
+        groups[gi].partitions[slot].state.records[i].state = state
+        groups[gi].partitions[slot].state.records[i].delivery_count = delivery_count
+        groups[gi].partitions[slot].state.records[i].owner = ""
+        groups[gi].partitions[slot].state.scan_idx = std.num.min(groups[gi].partitions[slot].state.scan_idx, i)
+        if state == 3 { buried.push(offset) }
+    }
+    share_trim(mut groups[gi].partitions[slot].state)
+    for offset in buried { let _ = e.bury(topic, partition, offset) }
 }
 
 pub fn BrokerEngine.create_delegation_token(
@@ -5225,7 +5262,7 @@ pub fn BrokerEngine.alter_share_group_offsets(
     groups[gi].partitions[slot].state.next_discover_offset = start_offset
     groups[gi].partitions[slot].state.scan_idx = 0
     groups[gi].partitions[slot].state.records.clear()
-    groups[gi].partitions[slot].state.payloads.clear()
+    groups[gi].partitions[slot].state.start = start_offset
     tailbird_types.ERR_NONE
 }
 

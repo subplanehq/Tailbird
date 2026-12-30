@@ -26,14 +26,16 @@ pub struct BucketLinks {
     /// Messages on their way to the bucket, many at once, and entries of the log, one after another.
     parts: Uploads
     entries: Uploads
+    ship: std.sync.Shared<std.sync.Mutex<ShipDesk>>
 }
 
 priv fn BucketLinks.share(l: BucketLinks) -> BucketLinks {
-    BucketLinks { shared: l.shared.share(), board: l.board.share(), cache: l.cache.share(), desk: l.desk.share(), ready: l.ready.share(), switch: l.switch.share(), parts: l.parts.share(), entries: l.entries.share() }
+    BucketLinks { shared: l.shared.share(), board: l.board.share(), cache: l.cache.share(), desk: l.desk.share(), ready: l.ready.share(), switch: l.switch.share(), parts: l.parts.share(), entries: l.entries.share(), ship: l.ship.share() }
 }
 
 priv fn bucket_links_release(move links: BucketLinks) {
-    let BucketLinks { shared, board, cache, desk, ready, switch, parts, entries } = move links
+    let BucketLinks { shared, board, cache, desk, ready, switch, parts, entries, ship } = move links
+    std.sync.Shared.release_mutex(move ship)
     uploads_release(move parts)
     uploads_release(move entries)
     std.sync.Shared.release_mutex(move shared)
@@ -191,16 +193,26 @@ priv fn BucketLog.take_object(mut log: BucketLog, links: BucketLinks, number: u6
     if decode_log_object(number, data) is .Some(o) {
         // who reads along gets the messages from memory
         for s in o.segments { if s.key.is_empty() { std.sync.Shared.with_mutex(links.cache, { mut c => c.add_segment(s.id, data[o.body_at..]) }) } }
+        let arrived: Vec<(str, u32)> = []
+        let news = Bulletin { places: [], workers: [] }
         ok = std.sync.Shared.with_mutex(links.shared, {
             mut st => {
                 let known = st.apply_log_object(o)
                 let all = st.broker.unconfirmed()
                 st.broker.confirm(all)
+                for m in all { st.news.tell(m.topic, m.partition.to_i32()) }
+                news = st.news.take()
                 st.log.saved_number = number
                 st.log.saved_segment = st.log.segment
+                st.log.saved_shipments = st.log.shipments
+                arrived = std.mem.take(mut st.log.arrived)
                 known
             }
         })
+        for a in arrived {
+            if std.sync.Shared.with_mutex(links.ship, { mut d => d.take_kept(a.0) }) is .Some(data) { std.sync.Shared.with_mutex(links.cache, { mut c => c.add_segment(a.1, data) }) }
+        }
+        spread(news, links.board, wakers, std.u64.MAX)
         log.passed(o)
     }
     if !ok {
@@ -308,11 +320,13 @@ priv fn BucketLog.start_over(mut log: BucketLog, links: BucketLinks, wakers: Vec
         let ok = try {
             let fresh = log.load()?
             fresh.require_auth = log.require_auth
+            fresh.admins = log.admins.clone()
             for u in log.users { if register_sasl_user(mut fresh, u.0, u.1) { fresh.http_users.push(u.0.clone()) } }
             let epoch = std.sync.Shared.with_mutex(links.shared, {
                 mut st => {
                     fresh.log.epoch = st.log.epoch + 1
                     fresh.log.readers = st.log.readers
+                    fresh.news = std.mem.replace(mut st.news, News {})
                     fresh.admin.metrics = std.mem.replace(mut st.admin.metrics, tailbird_features.MetricsRegistry.new())
                     st = move fresh
                     st.log.epoch
@@ -348,6 +362,7 @@ priv fn BucketLog.follow(mut log: BucketLog, mut c: tailbird_storage.S3Client, l
     let going = try { std.sys.Poll.register(mut poller, seat.fd, std.sys.Token { raw: FOLLOW_TOKEN }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
     if !going { return }
     let last = std.perf.now_ns()
+    let shipping = false
     while going {
         // a server that was asleep first hears what it has missed
         while going {
@@ -382,6 +397,11 @@ priv fn BucketLog.follow(mut log: BucketLog, mut c: tailbird_storage.S3Client, l
                         log.heard_ns = std.perf.now_ns()
                         log.lost_ns = 0
                         log.hold_ns = 0
+                        if !shipping {
+                            links.parts.start(leader.1)
+                            std.sync.Shared.with_mutex(links.ship, { mut d => d.open_for(leader.1) })
+                            shipping = true
+                        }
                         std.sync.Shared.with_mutex(links.shared, {
                             mut st => st.cluster = .Some(ClusterView { nodes: nodes, leader: .Some(leader.0), term: leader.1, ready: true, wanted: [], spread: true })
                         })
@@ -398,7 +418,31 @@ priv fn BucketLog.follow(mut log: BucketLog, mut c: tailbird_storage.S3Client, l
             }
         }
         if !going || std.perf.now_ns() - last >= SILENT_NS { break }
-        let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(BEAT_NS))?; true } catch { std.sys.IoError { .. } => false }
+        let pause = if shipping { links.ship_on(wakers) } else { BEAT_NS }
+        let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(std.num.min(pause, BEAT_NS)))?; true } catch { std.sys.IoError { .. } => false }
     }
     let _ = try { std.sys.Poll.deregister(mut poller, seat.fd)?; true } catch { std.sys.IoError { .. } => false }
+    links.parts.start(0)
+    std.sync.Shared.with_mutex(links.ship, { mut d => d.give_up() })
+    for i in std.sync.Shared.with_mutex(links.ship, { mut d => d.waiters() }) { wakers[i].wake() }
+}
+
+/// Uploads the crates that are due, and tells the workers which ones are in the bucket. Returns how long
+/// there is nothing more to do.
+priv fn BucketLinks.ship_on(links: BucketLinks, wakers: Vec<std.sys.Waker>) -> u64 {
+    let ended = links.parts.ended()
+    let now = std.perf.now_ns()
+    let any = ended.len() > 0
+    for e in move ended {
+        let .Part { flight, part } = move e else { continue }
+        std.sync.Shared.with_mutex(links.ship, { mut d => d.land(flight, move part) })
+    }
+    if std.sync.Shared.with_mutex(links.ship, { mut d => d.is_stuck(now) && { let term = d.term; d.give_up(); d.term = term; d.rest_until_ns = now + SHIP_REST_NS; true } }) { any = true }
+    let due = std.sync.Shared.with_mutex(links.ship, { mut d => d.due(now) })
+    for p in move due.0 {
+        let number = if crate_of(p.key) is .Some(c) { c.1 } else { 0 }
+        links.parts.add(.Part { flight: number, part: move p })
+    }
+    if any { for i in std.sync.Shared.with_mutex(links.ship, { mut d => d.waiters() }) { wakers[i].wake() } }
+    due.1
 }

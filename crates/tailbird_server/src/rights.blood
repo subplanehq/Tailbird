@@ -1,0 +1,166 @@
+namespace tailbird_server
+
+// What a user may do. With `--require-auth`, everyone has to log in. Once there is a rule, or an
+// administrator was named with `--admin`, users may only do what a rule allows, with the same meaning
+// as in Kafka. Administrators may do everything.
+
+const ERR_GROUP_AUTHORIZATION_FAILED: i16 = 30
+const ERR_CLUSTER_AUTHORIZATION_FAILED: i16 = 31
+const ERR_TRANSACTIONAL_ID_AUTHORIZATION_FAILED: i16 = 53
+const THE_CLUSTER: str = "kafka-cluster"
+
+struct AclContext {
+    enabled: bool = false
+    principal: str = ""
+    host: str = ""
+}
+
+@inline
+fn make_acl_context(state: ServerState, authenticated_user: Option<str>, host: str) -> AclContext {
+    if !state.require_auth || (state.broker.acls.rules.len() == 0 && state.admins.len() == 0) { return AclContext {} }
+    if authenticated_user is .Some(user) {
+        for a in state.admins { if a == user { return AclContext {} } }
+        return AclContext { enabled: true, principal: "User:$user", host: host.clone() }
+    }
+    AclContext { enabled: true, principal: "", host: host.clone() }
+}
+
+@inline
+fn topic_authorized(auth: AclContext, state: ServerState, topic: str, operation: str) -> bool {
+    allowed(auth, state, "TOPIC", topic, operation)
+}
+
+fn allowed(auth: AclContext, state: ServerState, kind: str, name: str, operation: str) -> bool {
+    if !auth.enabled { return true }
+    if auth.principal.is_empty() { return false }
+    state.broker.acls.authorize(tailbird_broker.AclAuthQuery {
+        principal: auth.principal.clone()
+        resource_type: kind.clone()
+        resource_name: name.clone()
+        operation: operation.clone()
+        host: auth.host.clone()
+    })
+}
+
+/// Whether whoever sent the current request may do this.
+fn ServerState.may(state: ServerState, kind: str, name: str, operation: str) -> bool {
+    allowed(state.asker, state, kind, name, operation)
+}
+
+/// The error for a topic if they may not, or 0. The others are the same for groups and so on.
+fn ServerState.topic_error(state: ServerState, topic: str, operation: str) -> i16 {
+    if state.may("TOPIC", topic, operation) { 0 } else { ERR_TOPIC_AUTHORIZATION_FAILED }
+}
+
+fn ServerState.group_error(state: ServerState, group: str, operation: str) -> i16 {
+    if state.may("GROUP", group, operation) { 0 } else { ERR_GROUP_AUTHORIZATION_FAILED }
+}
+
+fn ServerState.txn_error(state: ServerState, id: str, operation: str) -> i16 {
+    if state.may("TRANSACTIONAL_ID", id, operation) { 0 } else { ERR_TRANSACTIONAL_ID_AUTHORIZATION_FAILED }
+}
+
+fn ServerState.cluster_error(state: ServerState, operation: str) -> i16 {
+    if state.may("CLUSTER", THE_CLUSTER, operation) { 0 } else { ERR_CLUSTER_AUTHORIZATION_FAILED }
+}
+
+priv fn first_error(a: i16, b: i16) -> i16 { if a != 0 { a } else { b } }
+
+/// Whoever may write to some topic may also have a producer ID.
+priv fn ServerState.producer_error(state: ServerState, r: tailbird_proto.InitProducerIdRequest) -> i16 {
+    if r.transactional_id is .Some(id) && !id.is_empty() { return state.txn_error(id, "WRITE") }
+    if !state.asker.enabled || state.broker.acls.may_some(state.asker.principal, state.asker.host, "TOPIC", "WRITE") { return 0 }
+    state.cluster_error("IDEMPOTENT_WRITE")
+}
+
+/// The answer to a request that is refused as a whole. Others are decided topic by topic or group by
+/// group where they are handled.
+fn ServerState.refusal(state: ServerState, body: tailbird_proto.RequestBody) -> Option<tailbird_proto.KafkaResponse> {
+    if !state.asker.enabled { return .None }
+    let e: i16 = match body {
+        .JoinGroup(r) => state.group_error(r.group_id, "READ")
+        .SyncGroup(r) => state.group_error(r.group_id, "READ")
+        .Heartbeat(r) => state.group_error(r.group_id, "READ")
+        .LeaveGroup(r) => state.group_error(r.group_id, "READ")
+        .ConsumerGroupHeartbeat(r) => first_error(state.group_error(r.group_id, "READ"), state.topics_error(r.subscribed_topic_names))
+        .ShareGroupHeartbeat(r) => first_error(state.group_error(r.group_id, "READ"), state.topics_error(r.subscribed_topic_names))
+        .ShareFetch(r) => state.group_error(r.group_id ?? "", "READ")
+        .ShareAcknowledge(r) => state.group_error(r.group_id ?? "", "READ")
+        .OffsetDelete(r) => state.group_error(r.group_id, "DELETE")
+        .AlterShareGroupOffsets(r) => state.group_error(r.group_id, "READ")
+        .DeleteShareGroupOffsets(r) => state.group_error(r.group_id, "DELETE")
+        .InitProducerId(r) => state.producer_error(r)
+        .AddOffsetsToTxn(r) => first_error(state.txn_error(r.transactional_id, "WRITE"), state.group_error(r.group_id, "READ"))
+        .EndTxn(r) => state.txn_error(r.transactional_id, "WRITE")
+        .DescribeAcls(_) => state.cluster_error("DESCRIBE")
+        .CreateAcls(_) => state.cluster_error("ALTER")
+        .DeleteAcls(_) => state.cluster_error("ALTER")
+        .DescribeUserScramCredentials(_) => state.cluster_error("DESCRIBE")
+        .AlterUserScramCredentials(_) => state.cluster_error("ALTER")
+        .DescribeClientQuotas(_) => state.cluster_error("DESCRIBE_CONFIGS")
+        .AlterClientQuotas(_) => state.cluster_error("ALTER_CONFIGS")
+        .ElectLeaders(_) => state.cluster_error("ALTER")
+        .AlterPartitionReassignments(_) => state.cluster_error("ALTER")
+        .ListPartitionReassignments(_) => state.cluster_error("DESCRIBE")
+        .DescribeLogDirs(_) => state.cluster_error("DESCRIBE")
+        .DescribeQuorum(_) => state.cluster_error("DESCRIBE")
+        .AddRaftVoter(_) => state.cluster_error("ALTER")
+        .RemoveRaftVoter(_) => state.cluster_error("ALTER")
+        _ => 0
+    }
+    if e == 0 { return .None }
+    .Some(match body {
+        .JoinGroup(_) => .JoinGroup(tailbird_proto.JoinGroupResponse { error_code: e })
+        .SyncGroup(_) => .SyncGroup(tailbird_proto.SyncGroupResponse { error_code: e })
+        .Heartbeat(_) => .Heartbeat(tailbird_proto.HeartbeatResponse { error_code: e })
+        .LeaveGroup(_) => .LeaveGroup(tailbird_proto.LeaveGroupResponse { error_code: e })
+        .ConsumerGroupHeartbeat(_) => .ConsumerGroupHeartbeat(tailbird_proto.ConsumerGroupHeartbeatResponse { error_code: e })
+        .ShareGroupHeartbeat(_) => .ShareGroupHeartbeat(tailbird_proto.ShareGroupHeartbeatResponse { error_code: e })
+        .ShareFetch(_) => .ShareFetch(tailbird_proto.ShareFetchResponse { error_code: e, responses: [] })
+        .ShareAcknowledge(_) => .ShareAcknowledge(tailbird_proto.ShareAcknowledgeResponse { error_code: e, responses: [] })
+        .OffsetDelete(_) => .OffsetDelete(tailbird_proto.OffsetDeleteResponse { error_code: e, throttle_time_ms: 0, topics: [] })
+        .AlterShareGroupOffsets(_) => .AlterShareGroupOffsets(tailbird_proto.AlterShareGroupOffsetsResponse { error_code: e })
+        .DeleteShareGroupOffsets(_) => .DeleteShareGroupOffsets(tailbird_proto.DeleteShareGroupOffsetsResponse { error_code: e })
+        .InitProducerId(_) => .InitProducerId(tailbird_proto.InitProducerIdResponse { error_code: e })
+        .AddOffsetsToTxn(_) => .AddOffsetsToTxn(tailbird_proto.AddOffsetsToTxnResponse { error_code: e })
+        .EndTxn(_) => .EndTxn(tailbird_proto.EndTxnResponse { error_code: e })
+        .DescribeAcls(_) => .DescribeAcls(tailbird_proto.DescribeAclsResponse { throttle_time_ms: 0, error_code: e, error_message: .None, resources: [] })
+        .CreateAcls(r) => {
+            let results: Vec<tailbird_proto.AclCreationResult> = []
+            for _ in r.creations { results.push(tailbird_proto.AclCreationResult { error_code: e, error_message: .None }) }
+            .CreateAcls(tailbird_proto.CreateAclsResponse { throttle_time_ms: 0, results: results })
+        }
+        .DeleteAcls(r) => {
+            let results: Vec<tailbird_proto.DeleteAclsFilterResult> = []
+            for _ in r.filters { results.push(tailbird_proto.DeleteAclsFilterResult { error_code: e, error_message: .None, matching_acls: [] }) }
+            .DeleteAcls(tailbird_proto.DeleteAclsResponse { throttle_time_ms: 0, filter_results: results })
+        }
+        .DescribeUserScramCredentials(_) => .DescribeUserScramCredentials(tailbird_proto.DescribeUserScramCredentialsResponse { error_code: e, results: [] })
+        .AlterUserScramCredentials(r) => {
+            let results: Vec<tailbird_proto.AlterUserScramCredentialsResult> = []
+            for d in r.deletions { results.push(tailbird_proto.AlterUserScramCredentialsResult { user: d.name.clone(), error_code: e }) }
+            for u in r.upsertions { results.push(tailbird_proto.AlterUserScramCredentialsResult { user: u.name.clone(), error_code: e }) }
+            .AlterUserScramCredentials(tailbird_proto.AlterUserScramCredentialsResponse { results: results })
+        }
+        .DescribeClientQuotas(_) => .DescribeClientQuotas(tailbird_proto.DescribeClientQuotasResponse { throttle_time_ms: 0, error_code: e, error_message: .None, entries: .None })
+        .AlterClientQuotas(r) => {
+            let entries: Vec<tailbird_proto.AlterClientQuotasEntryResponse> = []
+            for x in r.entries { entries.push(tailbird_proto.AlterClientQuotasEntryResponse { error_code: e, error_message: .None, entity: x.entity.clone() }) }
+            .AlterClientQuotas(tailbird_proto.AlterClientQuotasResponse { throttle_time_ms: 0, entries: entries })
+        }
+        .ElectLeaders(_) => .ElectLeaders(tailbird_proto.ElectLeadersResponse { error_code: e, replica_election_results: [] })
+        .AlterPartitionReassignments(_) => .AlterPartitionReassignments(tailbird_proto.AlterPartitionReassignmentsResponse { error_code: e, responses: [] })
+        .ListPartitionReassignments(_) => .ListPartitionReassignments(tailbird_proto.ListPartitionReassignmentsResponse { error_code: e, topics: [] })
+        .DescribeLogDirs(_) => .DescribeLogDirs(tailbird_proto.DescribeLogDirsResponse { throttle_time_ms: 0, error_code: e, results: [] })
+        .DescribeQuorum(_) => .DescribeQuorum(tailbird_proto.DescribeQuorumResponse { error_code: e })
+        .AddRaftVoter(_) => .AddRaftVoter(tailbird_proto.AddRaftVoterResponse { error_code: e })
+        .RemoveRaftVoter(_) => .RemoveRaftVoter(tailbird_proto.RemoveRaftVoterResponse { error_code: e })
+        _ => { return .None }
+    })
+}
+
+/// The error if they may not even know one of these topics.
+priv fn ServerState.topics_error(state: ServerState, topics: Option<Vec<str>>) -> i16 {
+    if topics is .Some(list) { for t in list { if !state.may("TOPIC", t, "DESCRIBE") { return ERR_TOPIC_AUTHORIZATION_FAILED } } }
+    0
+}

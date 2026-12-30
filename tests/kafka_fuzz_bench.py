@@ -5292,7 +5292,8 @@ def _verify_allocation_bomb_rejection(
     for _ in range(3):
         try:
             response = _read_response_payload(sock)
-        except EOFError:
+        except (EOFError, ConnectionResetError):
+            # the broker closed the connection, before or after the probe reached it
             return None
         except socket.timeout:
             return (

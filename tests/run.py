@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Runs the tests that need a server against ./tailbird, side by side, each on its own server and empty folder."""
 import concurrent.futures, os, pathlib, socket, subprocess, sys, tempfile, time
+import ports
 from bucket import Bucket
 
 here = pathlib.Path(__file__).resolve().parent
@@ -11,7 +12,7 @@ TESTS = {  # name: server flags (None: the script starts its own), script, its f
     "Kafka fuzzing": ([], "kafka_fuzz_bench.py", ["--port", "{kafka}", "--mode", "fuzz"]),
     "compression and admin": ([], "kafka_fuzz_bench.py", ["--port", "{kafka}", "--mode", "interop"]),
     "restarts and full disks": (None, "restart_test.py", ["{kafka}", "{http}", "{folder}"], [
-        "everything_survives", "created_topics_list_their_settings", "large_batches_in_memory", "senders_that_share_a_sync_all_get_answers",
+        "everything_survives", "schemas_and_shares_survive", "waiting_fetches_hear_at_once", "created_topics_list_their_settings", "unreadable_requests_end_the_connection", "large_batches_in_memory", "senders_that_share_a_sync_all_get_answers",
         "full_disk_confirms_nothing", "deleted_messages_free_the_disk", "damage_is_refused"]),
     "restarts under load": (None, "restart_test.py", ["{kafka}", "{http}", "{folder}"], ["many_senders_lose_nothing"]),
     "TLS and logins": (None, "tls_test.py", ["{kafka}", "{http}", "{folder}"]),
@@ -19,28 +20,20 @@ TESTS = {  # name: server flags (None: the script starts its own), script, its f
     "without a disk": (None, "diskless_test.py", ["{kafka}", "{http}", "{folder}"], [
         "a_new_server_finds_everything_in_the_bucket", "a_lost_answer_neither_loses_nor_repeats", "nothing_is_confirmed_while_the_bucket_is_down",
         "readers_never_wait_and_see_only_what_is_confirmed", "a_server_without_its_port_leaves_the_bucket_alone", "damage_in_the_bucket_is_refused",
-        "a_long_log_is_not_read_twice", "old_messages_expire"]),
+        "a_long_log_is_not_read_twice", "the_store_encrypts_or_is_refused", "old_messages_expire"]),
     "without a disk, clean-ups": (None, "diskless_test.py", ["{kafka}", "{http}", "{folder}"], [
-        "the_bucket_stays_small", "an_old_server_cannot_go_on", "a_server_that_slept_through_everything_confirms_nothing"]),
+        "the_bucket_stays_small", "joined_batches_read_like_single_ones", "compacted_topics_keep_the_last_of_every_key", "an_old_server_cannot_go_on", "a_server_that_slept_through_everything_confirms_nothing"]),
     "one bucket, many servers": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], [
-        "every_server_takes_everything", "partitions_are_spread_over_the_servers", "answers_keep_their_order", "the_web_side_is_the_same_everywhere",
-        "many_start_at_once_and_one_leads", "logins_and_rights_hold_on_every_server", "strangers_get_nothing", "two_servers_with_one_number_are_refused",
+        "every_server_takes_everything", "waiting_fetches_hear_at_once_everywhere", "partitions_are_spread_over_the_servers", "answers_keep_their_order", "the_web_side_is_the_same_everywhere", "schemas_and_shares_are_everywhere",
+        "many_start_at_once_and_one_leads", "logins_and_rights_hold_on_every_server", "users_may_only_do_what_rules_allow", "strangers_get_little_memory", "strangers_get_nothing", "two_servers_with_one_number_are_refused",
         "the_client_suite_passes_through_a_follower", "followers_outlive_clean_ups", "large_sends_go_out_in_parts"]),
     "one bucket, takeovers": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], ["the_leader_dies_under_load", "a_silent_leader_is_replaced_and_follows"]),
-    "one bucket, outages": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], ["an_outage_of_the_store_passes", "a_server_waits_for_a_store_that_is_not_ready"]),
+    "one bucket, outages": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], ["an_outage_of_the_store_passes", "a_server_waits_for_a_store_that_is_not_ready", "nobody_waits_for_ever"]),
+    "one bucket, busy servers": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], [
+        "one_request_may_be_as_large_as_in_kafka", "a_busy_server_uploads_for_its_clients", "the_client_suite_passes_through_a_busy_follower"]),
     "one bucket, crashes at random": (None, "chaos.py", ["8", "3", "{folder}", str(here.parent / "tailbird")]),
     "several servers": (None, "cluster_test.py", ["{kafka}", "{http}", "{folder}"]),
 }
-
-
-def free_ports(n):
-    socks = [socket.socket() for _ in range(n)]
-    for s in socks:
-        s.bind(("127.0.0.1", 0))
-    ports = [s.getsockname()[1] for s in socks]
-    for s in socks:
-        s.close()
-    return ports
 
 
 def answers(port):
@@ -56,12 +49,13 @@ def timed(*args):
     return *run(*args), time.monotonic() - began
 
 
-def run(test, kafka, http, folder):
+def run(test, kafka, http, first_port, folder):
+    env = {**os.environ, "TEST_PORTS": str(first_port)}
     flags, script, args, *only = test
     args = [a.format(kafka=kafka, http=http, folder=folder) for a in args]
     command = [sys.executable, "-B", here / script, *args]
     if flags is None:
-        r = subprocess.run(command, capture_output=True, text=True, timeout=300, env={**os.environ, "ONLY": " ".join(only[0] if only else [])})
+        r = subprocess.run(command, capture_output=True, text=True, timeout=300, env={**env, "ONLY": " ".join(only[0] if only else [])})
         return r.returncode == 0, r.stdout + r.stderr
     if "{store}" in flags:
         flags = [f.format(store=Bucket().url) for f in flags]
@@ -84,11 +78,14 @@ def run(test, kafka, http, folder):
 
 
 with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor() as pool:
-    ports, jobs = free_ports(2 * len(TESTS)), {}
+    jobs = {}
     for i, (name, test) in enumerate(TESTS.items()):
         folder = pathlib.Path(tmp, str(i))
         folder.mkdir()
-        jobs[name] = pool.submit(timed, test, *ports[2 * i:2 * i + 2], folder)
+        ports.mine = ports.FIRST + i * ports.EACH
+        kafka, http = ports.free_ports(2)
+        jobs[name] = pool.submit(timed, test, kafka, http, ports.mine + ports.used, folder)
+        ports.used = 0
     failed = False
     for name, job in jobs.items():
         ok, output, seconds = job.result()

@@ -178,6 +178,8 @@ fn MessageLog.take_cargo(mut log: MessageLog, number: u64, author: LogAuthor) ->
     if log.at > 0 { log.segment += 1 }
     log.at = 0
     log.unwritten = 0
+    log.hurry = false
+    log.arrived.clear()
     .Some(move c)
 }
 

@@ -740,6 +740,26 @@ test "ACL allow deny and wildcards" {
     assert !acls.authorize(AclAuthQuery { principal: "carol", resource_type: "Group", resource_name: "anything", operation: "Describe" })
 }
 
+priv fn may(e: BrokerEngine, who: str, topic: str, operation: str, host: str) -> bool {
+    e.acls.authorize(AclAuthQuery { principal: "User:$who", resource_type: "TOPIC", resource_name: topic.clone(), operation: operation.clone(), host: host.clone() })
+}
+
+test "ACL rules imply knowing, and may be for one address" {
+    let e = BrokerEngine.new()
+    for r in [("alice", "orders", "*", "WRITE", true), ("bob", "orders", "10.0.0.7", "ALL", true), ("bob", "orders", "2001:DB8:0:0::1", "READ", true),
+        ("*", "orders", "10.0.0.9", "READ", false), ("*", "public", "*", "READ", true)] {
+        assert e.create_acl("TOPIC", r.1, 3, "User:${r.0}", r.2, r.3, r.4) == 0
+    }
+    assert may(e, "alice", "orders", "WRITE", "10.0.0.1") && may(e, "alice", "orders", "DESCRIBE", "10.0.0.1") && !may(e, "alice", "orders", "READ", "10.0.0.1")
+    assert !may(e, "alice", "orders", "ALTER", "10.0.0.1") && !may(e, "alice", "orders", "DESCRIBE_CONFIGS", "10.0.0.1")
+    assert may(e, "bob", "orders", "DELETE", "10.0.0.7") && !may(e, "bob", "orders", "DELETE", "10.0.0.8") && !may(e, "bob", "orders", "DELETE", "")
+    assert may(e, "bob", "orders", "READ", "2001:db8::1") && !may(e, "bob", "orders", "READ", "10.0.0.9")
+    assert may(e, "carol", "public", "READ", "10.0.0.1") && may(e, "carol", "public", "DESCRIBE", "") && !may(e, "carol", "orders", "READ", "10.0.0.1")
+    // a rule against reading leaves the right to know about it
+    assert may(e, "alice", "orders", "DESCRIBE", "10.0.0.9")
+    assert e.acls.may_some("User:alice", "10.0.0.1", "TOPIC", "WRITE") && !e.acls.may_some("User:carol", "10.0.0.1", "TOPIC", "WRITE")
+}
+
 test "quota manager token bucket throttling" {
     let q = QuotaManager.with_rates(1000, 500)
     assert q.check_produce("c1", 400, 0) == 0

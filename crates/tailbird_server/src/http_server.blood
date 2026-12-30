@@ -487,16 +487,17 @@ priv fn target_matches_path(raw_req: [u8], scan: HttpHeadScan, path: str) -> boo
 }
 
 /// Whether the header names one of the users who may use the HTTP side, with the right password.
-priv fn http_login_ok(state: ServerState, header: [u8]) -> bool {
+/// The user, if the login is right.
+priv fn http_login(state: ServerState, header: [u8]) -> Option<str> {
     let text: str = try { std.text.from_utf8_slice(header)?.trim() } catch { std.Malformed => "" }
-    if text.len() < 6 || std.text.ascii_lower_str(text[0..6].clone()) != "basic " { return false }
+    if text.len() < 6 || std.text.ascii_lower_str(text[0..6].clone()) != "basic " { return .None }
     let pair: str = try {
         std.text.from_utf8_slice(std.enc.base64_decode_vec(text[6..text.len()].trim(), .Standard)?)?
     } catch { _ => "" }
-    let .Some(login) = parse_sasl_user_pair(pair) else { return false }
+    let .Some(login) = parse_sasl_user_pair(pair) else { return .None }
     let known = false
     for u in state.http_users { known = known || u == login.0 }
-    known && state.broker.sasl.verify_plain(login.0, login.1)
+    if known && state.broker.sasl.verify_plain(login.0, login.1) { .Some(login.0.clone()) } else { .None }
 }
 
 pub fn handle_http_bytes_into(
@@ -546,7 +547,8 @@ pub fn handle_http_bytes_into(
         }
     }
     if state.require_auth {
-        if !http_login_ok(state, raw_req[scan.login_start..scan.login_end]) {
+        let user = http_login(state, raw_req[scan.login_start..scan.login_end])
+        if user is .None {
             let body = b"{\"error_code\":401,\"message\":\"Login required\"}"
             tx.push_str("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"tailbird\", charset=\"UTF-8\"\r\nContent-Type: application/json\r\nContent-Length: ")
             tx.push_u64(body.len())
@@ -556,6 +558,14 @@ pub fn handle_http_bytes_into(
         }
         // a browser adds the login by itself, also to what a page of another site makes it send
         if scan.foreign && !is_get && !is_head {
+            write_error_into(mut tx, 403u16, b"{\"error_code\":403,\"message\":\"Forbidden\"}", scan.head_only)
+            return false
+        }
+        // the address isn't known on a server that got the request from another one, so no rule for one address helps here
+        // everything here is for running the server, so it takes the right to change it, or to see its numbers
+        let auth = make_acl_context(state, user, "")
+        let need = if (is_get || is_head) && target_matches_path(raw_req, scan, "/metrics") { "DESCRIBE" } else { "ALTER" }
+        if !allowed(auth, state, "CLUSTER", THE_CLUSTER, need) {
             write_error_into(mut tx, 403u16, b"{\"error_code\":403,\"message\":\"Forbidden\"}", scan.head_only)
             return false
         }
@@ -608,10 +618,11 @@ pub fn handle_http_bytes_into(
         || std.bytes.eq_ignore_ascii_case(raw_req, scan.method_start, scan.method_end, "PATCH")
     let dispatch_method = if is_head { "GET" } else { method }
     let reply = tailbird_features.handle_http(mut state.admin, tailbird_features.HttpRequest {
-        method: dispatch_method
-        path: target
-        body: body
+        method: dispatch_method.clone()
+        path: target.clone()
+        body: body.clone()
     })
+    if mutating && reply.status < 300 && tailbird_features.changes_schemas(target) { journal_persist(mut state, journal_schema_payload(method, target, body)) }
     if mutating {
         reconcile_admin_topics(mut state)
     }

@@ -32,6 +32,16 @@ pub struct MessageLog {
     merged: u32 = 0
     /// The log up to this object is in the bucket, and with it all segments before this one.
     saved_number: u64 = 0
+    /// Segments that other servers uploaded: how many there were, how many of them are in the log, which
+    /// object is which, and which came lately.
+    shipments: u32 = 0
+    saved_shipments: u32 = 0
+    shipped: Map<str, u32> = Map.new()
+    arrived: Vec<(str, u32)> = []
+    /// By server, the last crate that may be deleted.
+    sealed: Map<str, u64> = Map.new()
+    /// Whether something is queued that has waited long enough elsewhere.
+    hurry: bool = false
     saved_segment: u32 = 0
     /// Counts how often the state was read anew, as a segment may have got another meaning then.
     epoch: u64 = 0
@@ -362,6 +372,30 @@ fn set_records(mut resp: PreparedKafkaResponse, topic: u64, partition: u64, move
             f.responses[topic].partitions[partition].records = records
             .ShareFetch(move f)
         }
+        .ListOffsets(f) => {
+            f.topics[topic].partitions[partition] = find_time(f.topics[topic].partitions[partition], records ?? [])
+            .ListOffsets(move f)
+        }
         other => other
     })
+}
+
+/// Goes on from the offset in `p` to the first of these batches with a message from that time or later.
+priv fn find_time(p: tailbird_proto.ListOffsetsPartitionResponse, batches: [u8]) -> tailbird_proto.ListOffsetsPartitionResponse {
+    let out = p.clone()
+    let bounds: Vec<(u64, u64)> = try { tailbird_proto.decode_batch_bounds(batches)? } catch { tailbird_proto.ProtoError { .. } => [] }
+    for b in bounds {
+        let base = std.bytes.load_u64_be(batches, b.0).to_i64()
+        let end = base + std.bytes.load_u32_be(batches, b.0 + 23).to_i64() + 1
+        let latest = std.bytes.load_u64_be(batches, b.0 + 35).to_i64()
+        if end > p.offset && latest >= p.timestamp {
+            out.offset = std.num.max(p.offset, base)
+            out.timestamp = latest
+            return out
+        }
+    }
+    out.error_code = ERR_KAFKA_STORAGE_ERROR
+    out.offset = -1
+    out.timestamp = -1
+    out
 }

@@ -30,7 +30,7 @@ pub struct PreparedKafkaResponse {
     pub reads: Vec<DiskRead> = []
 }
 
-@derive(Copy)
+@derive(Copy, Eq, Show)
 pub struct BatchInfo {
     pub records_count: i32
     pub attributes: i16
@@ -79,6 +79,8 @@ pub struct PreparedKafkaFrame {
     pub produce_slices: Vec<Option<Vec<tailbird_proto.BatchSlice>>>
     pub fallback: Option<Box<PreparedKafkaResponse>>
     pub fast: FastPreparedFrame
+    /// From another server, for its client.
+    pub shipped: Option<ShippedRequest> = .None
 }
 
 const ERR_LEADER_NOT_AVAILABLE: i16 = 5
@@ -110,34 +112,6 @@ fn mirror_answers(state: ServerState, p: PreparedKafkaFrame, wrote: bool) -> boo
 fn wants_no_answer(p: PreparedKafkaFrame) -> bool {
     if p.fast is .Produce(f) { return f.acks == 0 }
     p.request is .Some(req) && req.body is .Produce(r) && r.acks == 0
-}
-
-struct AclContext {
-    enabled: bool
-    principal: str
-    host: str
-}
-
-@inline
-fn make_acl_context(state: ServerState, authenticated_user: Option<str>, host: str) -> AclContext {
-    let enabled: bool = state.require_auth && state.broker.acls.rules.len() > 0
-    if !enabled {
-        return AclContext { enabled: false, principal: "", host: "" }
-    }
-    let principal: str = if authenticated_user is .Some(user) { "User:$user" } else { "" }
-    AclContext { enabled: true, principal: principal, host: host.clone() }
-}
-
-@inline
-fn topic_authorized(auth: AclContext, state: ServerState, topic: str, operation: str) -> bool {
-    if !auth.enabled { return true }
-    if auth.principal.is_empty() { return false }
-    state.broker.acls.authorize(tailbird_broker.AclAuthQuery {
-        principal: auth.principal.clone()
-        resource_type: "TOPIC"
-        resource_name: topic.clone()
-        operation: operation.clone()
-    })
 }
 
 struct TopicPartitionList {
@@ -172,6 +146,8 @@ fn leader_id_and_epoch(config: tailbird_types.ClusterConfig) -> tailbird_proto.L
     }
 }
 
+const ERR_INVALID_RECORD: i16 = 87
+
 fn produce_error_result(code: i16) -> tailbird_broker.ProduceResult {
     tailbird_broker.ProduceResult {
         error_code: code
@@ -195,6 +171,8 @@ fn apply_config_value(mut cfg: tailbird_types.TopicConfig, name: str, value: str
         cfg.cleanup_policy = cleanup_policy_from_str(v)
     } else if key == "retention.ms" {
         cfg.retention_ms = parse_i64_or(v, cfg.retention_ms)
+    } else if key == "delete.retention.ms" {
+        cfg.delete_retention_ms = parse_i64_or(v, cfg.delete_retention_ms)
     } else if key == "retention.bytes" {
         cfg.retention_bytes = parse_i64_or(v, cfg.retention_bytes)
     } else if key == "max.message.bytes" || key == "max_message_bytes" {
@@ -214,6 +192,8 @@ fn reset_config_value(mut cfg: tailbird_types.TopicConfig, name: str, default_ki
         cfg.cleanup_policy = .Delete
     } else if key == "retention.ms" {
         cfg.retention_ms = 604800000
+    } else if key == "delete.retention.ms" {
+        cfg.delete_retention_ms = 86400000
     } else if key == "retention.bytes" {
         cfg.retention_bytes = -1
     } else if key == "max.message.bytes" || key == "max_message_bytes" {
@@ -270,7 +250,7 @@ fn validate_incremental_config(current_parts: i32, cfg: tailbird_types.TopicConf
     if cfg.replication_factor <= 0 {
         return tailbird_types.ERR_INVALID_REPLICATION_FACTOR
     }
-    if cfg.max_message_bytes <= 0 || cfg.retention_ms < -1 || cfg.retention_bytes < -1 {
+    if cfg.max_message_bytes <= 0 || cfg.retention_ms < -1 || cfg.retention_bytes < -1 || cfg.delete_retention_ms < 0 {
         return tailbird_types.ERR_INVALID_CONFIG
     }
     if cfg.partitions < current_parts {
@@ -325,8 +305,9 @@ fn filter_config_entries(
 fn configs_from_topic(cfg: tailbird_types.TopicConfig, keys: Option<Vec<str>>) -> Vec<tailbird_proto.DescribeConfigsConfig> {
     let base = tailbird_types.TopicConfig { name: cfg.name.clone() }
     let all: Vec<tailbird_proto.DescribeConfigsConfig> = [
-        topic_config_entry("cleanup.policy", cleanup_policy_name(cfg.cleanup_policy), cleanup_policy_name(base.cleanup_policy)),
+        topic_config_entry("cleanup.policy", kafka_policy_name(cfg.cleanup_policy), kafka_policy_name(base.cleanup_policy)),
         topic_config_entry("retention.ms", "${cfg.retention_ms}", "${base.retention_ms}"),
+        topic_config_entry("delete.retention.ms", "${cfg.delete_retention_ms}", "${base.delete_retention_ms}"),
         topic_config_entry("retention.bytes", "${cfg.retention_bytes}", "${base.retention_bytes}"),
         topic_config_entry("max.message.bytes", "${cfg.max_message_bytes}", "${base.max_message_bytes}"),
         make_config_entry("partitions", "${cfg.partitions}"),
@@ -489,6 +470,14 @@ fn share_ack_type_of(v: i8) -> tailbird_broker.ShareAckType {
     .Accept
 }
 
+/// What happened to the messages from `first` to `last`.
+struct ShareNote {
+    first: i64
+    last: i64
+    state: i32
+    count: i32
+}
+
 fn apply_share_acks(
     mut state: ServerState,
     gid: str,
@@ -498,6 +487,8 @@ fn apply_share_acks(
     batches: Vec<tailbird_proto.ShareAcknowledgementBatch>,
 ) -> i16 {
     let first_err: i16 = tailbird_types.ERR_NONE
+    let notes: Vec<ShareNote> = []
+    let buried = false
     for b in batches {
         let first = b.first_offset
         let last = b.last_offset
@@ -520,9 +511,26 @@ fn apply_share_acks(
                 if ar.error_code != tailbird_types.ERR_NONE && first_err == tailbird_types.ERR_NONE {
                     first_err = ar.error_code
                 }
+                if ar.error_code == tailbird_types.ERR_NONE {
+                    let to: i32 = if ar.dead_lettered { 3 } else if ack_code == 2 { 0 } else { 2 }
+                    buried = buried || ar.dead_lettered
+                    let n = notes.len()
+                    if n > 0 && notes[n - 1].last + 1 == off && notes[n - 1].state == to && notes[n - 1].count == ar.delivery_count {
+                        notes[n - 1].last = off
+                    } else { notes.push(ShareNote { first: off, last: off, state: to, count: ar.delivery_count }) }
+                }
                 off += 1
             }
         }
+    }
+    if notes.len() > 0 && state.log.durable { journal_persist(mut state, journal_share_payload(gid, topic_name, partition_index, notes)) }
+    if buried {
+        let dlq = "$topic_name.dlq"
+        if state.broker.topics.contains_str(dlq) && !state.admin.topics.contains_str(dlq) {
+            let _ = register_topic_id(mut state, dlq)
+            refresh_admin_topic(mut state, dlq)
+        }
+        if !state.broker.holds_back { state.news.tell(dlq, 0) }
     }
     first_err
 }
@@ -628,7 +636,9 @@ fn add_txn_topics(
             tps.push(tailbird_types.TopicPartition { topic: t.topic.clone(), partition: p })
         }
     }
-    let err_code = state.broker.add_partitions_to_txn(tid, pid, epoch, tps)
+    let refused = state.txn_error(tid, "WRITE")
+    for t in topics { refused = first_error(refused, state.topic_error(t.topic, "WRITE")) }
+    let err_code = if refused != 0 { refused } else { state.broker.add_partitions_to_txn(tid, pid, epoch, tps) }
     if err_code == tailbird_types.ERR_NONE && state.log.durable {
         journal_persist(mut state, journal_add_partitions_to_txn_payload(tid, pid, epoch, tps))
     }
@@ -734,11 +744,26 @@ fn handle_metadata(mut state: ServerState, mreq: tailbird_proto.MetadataRequest,
         }
         match name_opt {
             .Some(name) => {
+                if !state.may("TOPIC", name, "DESCRIBE") {
+                    // without a list, others just aren't there; nobody learns the name of one from its ID
+                    if mreq.topics is .Some(_) {
+                        topics.push(tailbird_proto.MetadataResponseTopic {
+                            error_code: ERR_TOPIC_AUTHORIZATION_FAILED
+                            name: if explicit_name { .Some(name.clone()) } else { .None }
+                            topic_id: if explicit_name { tailbird_proto.Uuid.zero() } else { requested_id }
+                            is_internal: false
+                            partitions: []
+                            topic_authorized_operations: UNKNOWN_AUTHORIZED_OPS
+                        })
+                    }
+                    continue
+                }
                 let desc = state.broker.describe_topic(name)
                 if desc.error_code == tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
                     && allow_auto
                     && state.config.auto_create_topics
                     && !name.trim().is_empty()
+                    && state.may("TOPIC", name, "CREATE")
                 {
                     if state.serves() {
                         desc = metadata_auto_create_topic(mut state, name)
@@ -901,7 +926,12 @@ fn handle_delete_records(mut state: ServerState, dreq: tailbird_proto.DeleteReco
     let topic_results: Vec<tailbird_proto.DeleteRecordsTopicResult> = []
     for t in dreq.topics {
         let part_results: Vec<tailbird_proto.DeleteRecordsPartitionResult> = []
+        let refused = state.topic_error(t.name, "DELETE")
         for p in t.partitions {
+            if refused != 0 {
+                part_results.push(tailbird_proto.DeleteRecordsPartitionResult { partition_index: p.partition_index, low_watermark: -1, error_code: refused })
+                continue
+            }
             let low = state.broker.delete_records(t.name, p.partition_index, p.offset)
             if low >= 0 {
                 queue_journal_delete_records(mut state, t.name, p.partition_index, p.offset)
@@ -928,10 +958,31 @@ fn produce_and_persist_batch(
     batch: BatchInfo,
     has_txn_id: bool,
 ) -> tailbird_broker.ProduceResult {
+    if state.broker.is_compacted(topic) && !all_have_keys(records_data) { return produce_error_result(ERR_INVALID_RECORD) }
+    produce_and_persist_at(mut state, topic, partition, move records_data, tailbird_types.BatchPlace {}, batch, has_txn_id)
+}
+
+/// Kafka refuses messages without a key in a compacted topic, as they could never go away.
+priv fn all_have_keys(batch: [u8]) -> bool {
+    let spans = try { tailbird_proto.unpack_records(batch)?.1 } catch { tailbird_proto.ProtoError { .. } => { return false } }
+    for s in spans { if s.key is .None { return false } }
+    true
+}
+
+/// The same for a batch that may be saved at `there` already. Then `records_data` is empty.
+fn produce_and_persist_at(
+    mut state: ServerState,
+    topic: str,
+    partition: i32,
+    move records_data: Vec<u8>,
+    there: tailbird_types.BatchPlace,
+    batch: BatchInfo,
+    has_txn_id: bool,
+) -> tailbird_broker.ProduceResult {
     let record_count: u32 = if batch.records_count > 0 { batch.records_count.to_u32() } else { 0 }
     let is_txn: bool = has_txn_id || ((batch.attributes & 0x10) != 0)
     let head: Vec<u8> = []
-    let len = records_data.len()
+    let len = if there.len > 0 { there.len } else { records_data.len() }
     if state.log.on {
         if state.log.durable {
             head = journal_produce_head(
@@ -947,7 +998,7 @@ fn produce_and_persist_batch(
                 len,
             )
         }
-        state.broker.next_place = state.log.next_place(head.len(), len)
+        state.broker.next_place = if there.len > 0 { there } else { state.log.next_place(head.len(), len) }
         if state.log.in_bucket { add_place(mut head, state.broker.next_place) }
     }
     let r = state.broker.produce(
@@ -970,11 +1021,12 @@ fn produce_and_persist_batch(
         }
         state.admin.metrics.record_produce(len)
         state.admin.metrics.inc_wal_flush()
+        if !state.broker.holds_back { state.news.tell(topic, partition) }
         let _ = state.raft.commit_single_local(0, [], 1024)
         if state.log.on {
             // clients get these bytes as they are on disk
             let i: u64 = 0
-            while i < 8 && i < len {
+            while i < 8 && i < records_data.len() {
                 records_data[i] = ((r.base_offset.to_u64() >> (56 - 8 * i)) & 255).to_u8()
                 i += 1
             }
@@ -1564,8 +1616,19 @@ fn handle_list_offsets(mut state: ServerState, lreq: tailbird_proto.ListOffsetsR
     let topic_responses: Vec<tailbird_proto.ListOffsetsTopicResponse> = []
     for t in lreq.topics {
         let part_responses: Vec<tailbird_proto.ListOffsetsPartitionResponse> = []
+        let refused = state.topic_error(t.name, "DESCRIBE")
         for p in t.partitions {
+            if refused != 0 {
+                part_responses.push(tailbird_proto.ListOffsetsPartitionResponse { partition_index: p.partition_index, error_code: refused, timestamp: -1, offset: -1, leader_epoch: -1 })
+                continue
+            }
             let res = state.broker.list_offsets(t.name, p.partition_index, p.timestamp)
+            if res.within.len > 0 {
+                // the answer is in one of several batches: `set_records` looks for it
+                if p.timestamp >= 0 { res.timestamp = p.timestamp }
+                let piece = DiskPiece { base_offset: res.first, fd: state.file_fd(res.within.file), at: res.within.at, len: res.within.len, exact: true, raw: [] }
+                state.reads.push(DiskRead { topic: topic_responses.len(), partition: part_responses.len(), pieces: [piece], epoch: state.log.epoch })
+            }
             part_responses.push(tailbird_proto.ListOffsetsPartitionResponse {
                 partition_index: p.partition_index
                 error_code: res.error_code
@@ -1587,15 +1650,12 @@ fn handle_offset_commit(mut state: ServerState, creq: tailbird_proto.OffsetCommi
     let any_committed: bool = false
     for t in creq.topics {
         let part_responses: Vec<tailbird_proto.OffsetCommitResponsePartition> = []
+        let refused = first_error(state.group_error(creq.group_id, "READ"), state.topic_error(t.name, "READ"))
         for p in t.partitions {
             let metadata: str = p.committed_metadata ?? ""
-            let err_code = state.broker.offset_commit(
-                creq.group_id,
-                t.name,
-                p.partition_index,
-                p.committed_offset,
-                metadata,
-            )
+            let err_code = if refused != 0 { refused } else {
+                state.broker.offset_commit(creq.group_id, t.name, p.partition_index, p.committed_offset, metadata)
+            }
             if err_code == tailbird_types.ERR_NONE {
                 any_committed = true
                 if state.log.durable {
@@ -1625,21 +1685,34 @@ fn handle_offset_commit(mut state: ServerState, creq: tailbird_proto.OffsetCommi
     tailbird_proto.OffsetCommitResponse { throttle_time_ms: 0, topics: topic_responses }
 }
 
+priv fn refused_offsets(partitions: Vec<i32>, error: i16) -> Vec<tailbird_proto.OffsetFetchResponsePartition> {
+    let out: Vec<tailbird_proto.OffsetFetchResponsePartition> = []
+    for p in partitions { out.push(tailbird_proto.OffsetFetchResponsePartition { partition_index: p, committed_offset: -1, error_code: error }) }
+    out
+}
+
 fn handle_offset_fetch(mut state: ServerState, freq: tailbird_proto.OffsetFetchRequest) -> tailbird_proto.OffsetFetchResponse {
     let legacy_topics: Vec<tailbird_proto.OffsetFetchResponseTopic> = []
     let group_responses: Vec<tailbird_proto.OffsetFetchResponseGroup> = []
-    if freq.groups.len() == 0 {
+    let overall: i16 = if freq.groups.len() == 0 { state.group_error(freq.group_id, "DESCRIBE") } else { tailbird_types.ERR_NONE }
+    if overall != 0 {
+        // before version 2, only partitions can have an error
+        for t in freq.topics ?? [] {
+            legacy_topics.push(tailbird_proto.OffsetFetchResponseTopic { name: t.name.clone(), partitions: refused_offsets(t.partition_indexes, overall) })
+        }
+    } else if freq.groups.len() == 0 {
         match freq.topics {
             .Some(topic_list) => {
                 for t in topic_list {
                     legacy_topics.push(tailbird_proto.OffsetFetchResponseTopic {
                         name: t.name.clone()
-                        partitions: offset_fetch_partitions(mut state, freq.group_id, t.name, t.partition_indexes)
+                        partitions: if state.may("TOPIC", t.name, "DESCRIBE") { offset_fetch_partitions(mut state, freq.group_id, t.name, t.partition_indexes) } else { refused_offsets(t.partition_indexes, ERR_TOPIC_AUTHORIZATION_FAILED) }
                     })
                 }
             }
             .None => {
                 for e in offset_fetch_all_topics(mut state, freq.group_id) {
+                    if !state.may("TOPIC", e.name, "DESCRIBE") { continue }
                     legacy_topics.push(tailbird_proto.OffsetFetchResponseTopic {
                         name: e.name.clone()
                         partitions: e.partitions.clone()
@@ -1650,17 +1723,23 @@ fn handle_offset_fetch(mut state: ServerState, freq: tailbird_proto.OffsetFetchR
     } else {
         for g in freq.groups {
             let g_topics: Vec<tailbird_proto.OffsetFetchResponseGroupTopic> = []
+            let refused = state.group_error(g.group_id, "DESCRIBE")
+            if refused != 0 {
+                group_responses.push(tailbird_proto.OffsetFetchResponseGroup { group_id: g.group_id.clone(), topics: g_topics, error_code: refused })
+                continue
+            }
             match g.topics {
                 .Some(topic_list) => {
                     for t in topic_list {
                         g_topics.push(tailbird_proto.OffsetFetchResponseGroupTopic {
                             name: t.name.clone()
-                            partitions: offset_fetch_partitions(mut state, g.group_id, t.name, t.partition_indexes)
+                            partitions: if state.may("TOPIC", t.name, "DESCRIBE") { offset_fetch_partitions(mut state, g.group_id, t.name, t.partition_indexes) } else { refused_offsets(t.partition_indexes, ERR_TOPIC_AUTHORIZATION_FAILED) }
                         })
                     }
                 }
                 .None => {
                     for e in offset_fetch_all_topics(mut state, g.group_id) {
+                        if !state.may("TOPIC", e.name, "DESCRIBE") { continue }
                         g_topics.push(tailbird_proto.OffsetFetchResponseGroupTopic {
                             name: e.name.clone()
                             partitions: e.partitions.clone()
@@ -1678,8 +1757,15 @@ fn handle_offset_fetch(mut state: ServerState, freq: tailbird_proto.OffsetFetchR
     tailbird_proto.OffsetFetchResponse {
         throttle_time_ms: 0
         topics: legacy_topics
-        error_code: tailbird_types.ERR_NONE
+        error_code: overall
         groups: group_responses
+    }
+}
+
+priv fn ServerState.coordinator_error(state: ServerState, key_type: i8, key: str) -> i16 {
+    if key_type == 1 { state.txn_error(key, "DESCRIBE") } else if key_type == 0 { state.group_error(key, "DESCRIBE") } else {
+        // a share group's key is its name, a topic and a partition
+        state.group_error(key.split(":")[0], "DESCRIBE")
     }
 }
 
@@ -1688,7 +1774,16 @@ fn handle_find_coordinator(state: ServerState, freq: tailbird_proto.FindCoordina
     for n in state.servers() { if n.id == state.leader_id() { leader = n.clone() } }
     let error: i16 = if leader.id < 0 { ERR_COORDINATOR_NOT_AVAILABLE } else { tailbird_types.ERR_NONE }
     let coordinators: Vec<tailbird_proto.Coordinator> = []
+    let refused = if freq.coordinator_keys.len() == 0 { state.coordinator_error(freq.key_type, freq.key) } else { tailbird_types.ERR_NONE }
+    if refused != 0 {
+        return tailbird_proto.FindCoordinatorResponse { throttle_time_ms: 0, error_code: refused, error_message: .None, node_id: -1, host: "", port: -1, coordinators: [] }
+    }
     for k in freq.coordinator_keys {
+        let no = state.coordinator_error(freq.key_type, k)
+        if no != 0 {
+            coordinators.push(tailbird_proto.Coordinator { key: k.clone(), node_id: -1, host: "", port: -1, error_code: no, error_message: .None })
+            continue
+        }
         coordinators.push(tailbird_proto.Coordinator {
             key: k.clone()
             node_id: leader.id
@@ -1908,7 +2003,14 @@ fn handle_leave_group(mut state: ServerState, lreq: tailbird_proto.LeaveGroupReq
 
 fn handle_describe_groups(mut state: ServerState, dreq: tailbird_proto.DescribeGroupsRequest) -> tailbird_proto.DescribeGroupsResponse {
     let groups: Vec<tailbird_proto.DescribedGroup> = []
-    for g in state.broker.describe_groups(dreq.groups) {
+    let known: Vec<str> = []
+    for id in dreq.groups {
+        let refused = state.group_error(id, "DESCRIBE")
+        if refused == 0 { known.push(id.clone()) } else {
+            groups.push(tailbird_proto.DescribedGroup { error_code: refused, group_id: id.clone(), group_state: "", protocol_type: "", protocol_data: "", members: [] })
+        }
+    }
+    for g in state.broker.describe_groups(known) {
         let members: Vec<tailbird_proto.DescribedGroupMember> = []
         for m in g.members {
             members.push(tailbird_proto.DescribedGroupMember {
@@ -1947,6 +2049,7 @@ fn list_groups_match_filter(value: str, filter: Vec<str>) -> bool {
 fn handle_list_groups(mut state: ServerState, lreq: tailbird_proto.ListGroupsRequest) -> tailbird_proto.ListGroupsResponse {
     let groups: Vec<tailbird_proto.ListedGroup> = []
     for g in state.broker.list_groups() {
+        if !state.may("GROUP", g.group_id, "DESCRIBE") { continue }
         let group_type: str = "classic"
         let group_state: str = if state.admin.groups.get_cloned_str(g.group_id) is .Some(info) {
             info.state.clone()
@@ -2043,16 +2146,11 @@ fn handle_txn_offset_commit(mut state: ServerState, treq: tailbird_proto.TxnOffs
     let topic_responses: Vec<tailbird_proto.TxnOffsetCommitResponseTopic> = []
     for t in treq.topics {
         let pres: Vec<tailbird_proto.TxnOffsetCommitResponsePartition> = []
+        let refused = first_error(first_error(state.txn_error(treq.transactional_id, "WRITE"), state.group_error(treq.group_id, "READ")), state.topic_error(t.name, "READ"))
         for p in t.partitions {
-            let err_code = state.broker.txn_offset_commit(
-                treq.transactional_id,
-                treq.producer_id,
-                treq.producer_epoch,
-                treq.group_id,
-                t.name,
-                p.partition_index,
-                p.committed_offset,
-            )
+            let err_code = if refused != 0 { refused } else {
+                state.broker.txn_offset_commit(treq.transactional_id, treq.producer_id, treq.producer_epoch, treq.group_id, t.name, p.partition_index, p.committed_offset)
+            }
             if err_code == tailbird_types.ERR_NONE && state.log.durable {
                 journal_persist(mut state, journal_txn_offset_commit_payload(
                     treq.transactional_id,
@@ -2077,12 +2175,19 @@ fn handle_txn_offset_commit(mut state: ServerState, treq: tailbird_proto.TxnOffs
     tailbird_proto.TxnOffsetCommitResponse { throttle_time_ms: 0, topics: topic_responses }
 }
 
+priv fn ServerState.config_error(state: ServerState, resource_type: i8, name: str, operation: str) -> i16 {
+    if resource_type == 2 { state.topic_error(name, operation) } else { state.cluster_error(operation) }
+}
+
 fn handle_describe_configs(mut state: ServerState, dreq: tailbird_proto.DescribeConfigsRequest) -> tailbird_proto.DescribeConfigsResponse {
     let results: Vec<tailbird_proto.DescribeConfigsResult> = []
     for r in dreq.resources {
         let err_code: i16 = tailbird_types.ERR_NONE
         let configs: Vec<tailbird_proto.DescribeConfigsConfig> = []
-        if r.resource_type == 4 {
+        let refused = state.config_error(r.resource_type, r.resource_name, "DESCRIBE_CONFIGS")
+        if refused != 0 {
+            err_code = refused
+        } else if r.resource_type == 4 {
             if r.resource_name.is_empty() || state.is_server(r.resource_name) {
                 configs = configs_from_broker(state.config, r.configuration_keys)
             } else {
@@ -2112,7 +2217,8 @@ fn handle_alter_configs(mut state: ServerState, areq: tailbird_proto.AlterConfig
     let responses: Vec<tailbird_proto.AlterConfigsResourceResponse> = []
     for r in areq.resources {
         let desc = state.broker.describe_configs(r.resource_name)
-        let err_code: i16 = desc.error_code
+        let refused = state.config_error(r.resource_type, r.resource_name, "ALTER_CONFIGS")
+        let err_code: i16 = if refused != 0 { refused } else { desc.error_code }
         if err_code == tailbird_types.ERR_NONE {
             let cfg = desc.config.clone()
             for c in r.configs {
@@ -2148,7 +2254,8 @@ fn handle_create_partitions(
 ) -> tailbird_proto.CreatePartitionsResponse {
     let results: Vec<tailbird_proto.CreatePartitionsTopicResult> = []
     for t in creq.topics {
-        let err_code = state.broker.create_partitions(t.name, t.count, creq.validate_only)
+        let refused = state.topic_error(t.name, "ALTER")
+        let err_code = if refused != 0 { refused } else { state.broker.create_partitions(t.name, t.count, creq.validate_only) }
         if !creq.validate_only && err_code == tailbird_types.ERR_NONE {
             refresh_admin_topic(mut state, t.name)
             if state.log.durable {
@@ -2171,7 +2278,8 @@ fn handle_delete_groups(
 ) -> tailbird_proto.DeleteGroupsResponse {
     let results: Vec<tailbird_proto.DeletableGroupResult> = []
     for gid in dreq.groups_names {
-        let err_code = state.broker.delete_group(gid)
+        let refused = state.group_error(gid, "DELETE")
+        let err_code = if refused != 0 { refused } else { state.broker.delete_group(gid) }
         if err_code == tailbird_types.ERR_NONE {
             cleanup_deleted_group(mut state, gid)
             cleanup_share_member_metadata(mut state, gid)
@@ -2195,7 +2303,8 @@ fn handle_incremental_alter_configs(
     let responses: Vec<tailbird_proto.AlterConfigsResourceResult> = []
     for r in areq.resources {
         let desc = state.broker.describe_configs(r.resource_name)
-        let err_code: i16 = desc.error_code
+        let refused = state.config_error(r.resource_type, r.resource_name, "ALTER_CONFIGS")
+        let err_code: i16 = if refused != 0 { refused } else { desc.error_code }
         let cfg = desc.config.clone()
         if err_code == tailbird_types.ERR_NONE {
             for c in r.configs {
@@ -2261,8 +2370,9 @@ fn handle_offset_delete(
     let topic_responses: Vec<tailbird_proto.OffsetDeleteResponseTopic> = []
     for t in oreq.topics {
         let part_responses: Vec<tailbird_proto.OffsetDeleteResponsePartition> = []
+        let refused = state.topic_error(t.name, "READ")
         for p in t.partitions {
-            let err_code = state.broker.delete_offset(oreq.group_id, t.name, p.partition_index)
+            let err_code = if refused != 0 { refused } else { state.broker.delete_offset(oreq.group_id, t.name, p.partition_index) }
             if err_code == tailbird_types.ERR_NONE {
                 if state.log.durable {
                     let payload = journal_offset_delete_payload(oreq.group_id, t.name, p.partition_index)
@@ -2295,7 +2405,9 @@ fn handle_offset_for_leader_epoch(
         let partition_results: Vec<tailbird_proto.EpochEndOffset> = Vec.with_capacity(t.partitions.len())
         for p in t.partitions {
             let res = state.broker.list_offsets(t.topic, p.partition, -1)
-            let err_code: i16 = if res.error_code == tailbird_types.ERR_NONE {
+            let err_code: i16 = if !state.may("TOPIC", t.topic, "DESCRIBE") {
+                ERR_TOPIC_AUTHORIZATION_FAILED
+            } else if res.error_code == tailbird_types.ERR_NONE {
                 tailbird_types.ERR_NONE
             } else {
                 tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
@@ -3004,7 +3116,13 @@ fn handle_describe_transactions(
     let described = state.broker.describe_transactions(dreq.transactional_ids)
     let states: Vec<tailbird_proto.TransactionState> = Vec.with_capacity(described.len())
     for d in described {
-        states.push(describe_transaction_state(d))
+        let refused = state.txn_error(d.transactional_id, "DESCRIBE")
+        states.push(if refused == 0 { describe_transaction_state(d) } else {
+            tailbird_proto.TransactionState {
+                error_code: refused, transactional_id: d.transactional_id.clone(), transaction_state: "", transaction_timeout_ms: 0
+                transaction_start_time_ms: -1, producer_id: -1, producer_epoch: -1, topics: []
+            }
+        })
     }
     tailbird_proto.DescribeTransactionsResponse { throttle_time_ms: 0, transaction_states: states }
 }
@@ -3023,6 +3141,7 @@ fn handle_list_transactions(
     let listed = state.broker.list_transactions(lreq.state_filters, lreq.producer_id_filters)
     let states: Vec<tailbird_proto.ListedTransactionState> = Vec.with_capacity(listed.len())
     for t in listed {
+        if !state.may("TRANSACTIONAL_ID", t.transactional_id, "DESCRIBE") { continue }
         states.push(tailbird_proto.ListedTransactionState {
             transactional_id: t.transactional_id.clone()
             producer_id: t.producer_id
@@ -3309,7 +3428,9 @@ fn describe_producers_topic(
 ) -> tailbird_proto.DescribeProducersTopicResponse {
     let parts: Vec<tailbird_proto.DescribeProducersPartitionResponse> = Vec.with_capacity(t.partition_indexes.len())
     for pidx in t.partition_indexes {
-        parts.push(describe_producers_partition(state, t.name, pidx))
+        parts.push(if state.may("TOPIC", t.name, "READ") { describe_producers_partition(state, t.name, pidx) } else {
+            tailbird_proto.DescribeProducersPartitionResponse { partition_index: pidx, error_code: ERR_TOPIC_AUTHORIZATION_FAILED, error_message: .None, active_producers: [] }
+        })
     }
     tailbird_proto.DescribeProducersTopicResponse {
         name: t.name.clone()
@@ -3344,10 +3465,19 @@ fn describe_topic_partitions_topics(
     state: ServerState,
     zone: str,
     page_topics: Vec<tailbird_broker.TopicDescription>,
+    named: bool,
 ) -> Vec<tailbird_proto.DescribeTopicPartitionsTopicResponse> {
     let topics: Vec<tailbird_proto.DescribeTopicPartitionsTopicResponse> = Vec.with_capacity(page_topics.len())
     for td in page_topics {
         let name = td.config.name.clone()
+        if !state.may("TOPIC", name, "DESCRIBE") {
+            if named {
+                topics.push(tailbird_proto.DescribeTopicPartitionsTopicResponse {
+                    error_code: ERR_TOPIC_AUTHORIZATION_FAILED, name: .Some(name.clone()), topic_id: tailbird_proto.Uuid.zero(), is_internal: false, partitions: []
+                })
+            }
+            continue
+        }
         let parts: Vec<tailbird_proto.DescribeTopicPartitionsPartitionResponse> = Vec.with_capacity(td.partitions.len())
         for p in td.partitions {
             parts.push(tailbird_proto.DescribeTopicPartitionsPartitionResponse {
@@ -3391,7 +3521,7 @@ fn handle_describe_topic_partitions(
         cursor_partition = cursor.partition_index
     }
     let page = describe_topic_partitions_page(state, names, limit, cursor_topic, cursor_partition)
-    let topics = describe_topic_partitions_topics(state, zone, page.topics)
+    let topics = describe_topic_partitions_topics(state, zone, page.topics, dreq.topics.len() > 0)
     let next_cursor: Option<tailbird_proto.TopicPartitionCursor> = .None
     if page.next_cursor_topic is .Some(nt) {
         next_cursor = .Some(tailbird_proto.TopicPartitionCursor {
@@ -3773,7 +3903,10 @@ fn handle_consumer_group_describe(
 ) -> tailbird_proto.ConsumerGroupDescribeResponse {
     let groups: Vec<tailbird_proto.ConsumerGroupDescribeGroup> = Vec.with_capacity(creq.group_ids.len())
     for gid in creq.group_ids {
-        groups.push(consumer_group_describe_one(state, gid))
+        let refused = state.group_error(gid, "DESCRIBE")
+        groups.push(if refused == 0 { consumer_group_describe_one(state, gid) } else {
+            tailbird_proto.ConsumerGroupDescribeGroup { error_code: refused, group_id: gid.clone(), group_state: "", group_epoch: -1, assignment_epoch: -1, assignor_name: "", members: [] }
+        })
     }
     tailbird_proto.ConsumerGroupDescribeResponse { throttle_time_ms: 0, groups: groups }
 }
@@ -3820,9 +3953,10 @@ fn handle_share_group_describe(
 ) -> tailbird_proto.ShareGroupDescribeResponse {
     let groups: Vec<tailbird_proto.ShareGroupDescribeGroup> = Vec.with_capacity(sreq.group_ids.len())
     for gid in sreq.group_ids {
-        if !state.broker.share_groups.contains_str(gid) {
+        let refused = state.group_error(gid, "DESCRIBE")
+        if refused != 0 || !state.broker.share_groups.contains_str(gid) {
             groups.push(tailbird_proto.ShareGroupDescribeGroup {
-                error_code: tailbird_types.ERR_GROUP_ID_NOT_FOUND
+                error_code: if refused != 0 { refused } else { tailbird_types.ERR_GROUP_ID_NOT_FOUND }
                 error_message: .None
                 group_id: gid.clone()
                 group_state: ""
@@ -3996,15 +4130,16 @@ fn share_fetch_records(
 }
 
 @cold
-fn share_fetch_unknown_topic_response(
+fn share_fetch_error_response(
     state: ServerState,
     t: tailbird_proto.ShareFetchTopic,
+    error: i16,
 ) -> tailbird_proto.ShareFetchTopicResponse {
     let part_responses: Vec<tailbird_proto.ShareFetchPartitionResponse> = Vec.with_capacity(t.partitions.len())
     for p in t.partitions {
         part_responses.push(tailbird_proto.ShareFetchPartitionResponse {
             partition_index: p.partition_index
-            error_code: tailbird_types.ERR_UNKNOWN_TOPIC_ID
+            error_code: error
             error_message: .None
             acknowledge_error_code: tailbird_types.ERR_NONE
             acknowledge_error_message: .None
@@ -4060,9 +4195,8 @@ fn share_fetch_topic_response(
     index: u64,
 ) -> tailbird_proto.ShareFetchTopicResponse {
     let topic_name = resolve_topic_name(state, t.topic_id)
-    if topic_name.is_empty() {
-        return share_fetch_unknown_topic_response(state, t)
-    }
+    if topic_name.is_empty() { return share_fetch_error_response(state, t, tailbird_types.ERR_UNKNOWN_TOPIC_ID) }
+    if !state.may("TOPIC", topic_name, "READ") { return share_fetch_error_response(state, t, ERR_TOPIC_AUTHORIZATION_FAILED) }
     let part_responses: Vec<tailbird_proto.ShareFetchPartitionResponse> = Vec.with_capacity(t.partitions.len())
     for p in t.partitions {
         part_responses.push(share_fetch_partition_response(mut state, gid, mid, topic_name, p, index, part_responses.len()))
@@ -4099,11 +4233,12 @@ fn handle_share_acknowledge(
     for t in areq.topics {
         let topic_name = resolve_topic_name(state, t.topic_id)
         let part_responses: Vec<tailbird_proto.ShareAcknowledgePartitionResponse> = []
-        if topic_name.is_empty() {
+        let refused = if topic_name.is_empty() { tailbird_types.ERR_UNKNOWN_TOPIC_ID } else { state.topic_error(topic_name, "READ") }
+        if refused != 0 {
             for p in t.partitions {
                 part_responses.push(tailbird_proto.ShareAcknowledgePartitionResponse {
                     partition_index: p.partition_index
-                    error_code: tailbird_types.ERR_UNKNOWN_TOPIC_ID
+                    error_code: refused
                     error_message: .None
                     current_leader: leader_id_and_epoch(state.config)
                 })
@@ -4174,6 +4309,14 @@ fn handle_create_delegation_token(
     let owner_name: str = match creq.owner_principal_name {
         .Some(n) => if n.is_empty() { requester_name.clone() } else { n.clone() },
         .None => requester_name.clone(),
+    }
+    // whoever has a token is its owner to others
+    if state.require_auth && (owner_type != "User" || owner_name != requester_name) && !state.may("CLUSTER", THE_CLUSTER, "ALTER") {
+        return tailbird_proto.CreateDelegationTokenResponse {
+            error_code: ERR_CLUSTER_AUTHORIZATION_FAILED, principal_type: owner_type, principal_name: owner_name
+            token_requester_principal_type: "User", token_requester_principal_name: requester_name
+            issue_timestamp_ms: -1, expiry_timestamp_ms: -1, max_timestamp_ms: -1, token_id: "", hmac: [], throttle_time_ms: 0
+        }
     }
     let renewers: Vec<(str, str)> = Vec.with_capacity(creq.renewers.len())
     for r in creq.renewers {
@@ -4247,6 +4390,7 @@ fn handle_expire_delegation_token(
 fn handle_describe_delegation_token(
     state: ServerState,
     dreq: tailbird_proto.DescribeDelegationTokenRequest,
+    authenticated_user: Option<str>,
 ) -> tailbird_proto.DescribeDelegationTokenResponse {
     let owners: Option<Vec<(str, str)>> = match dreq.owners {
         .None => .None,
@@ -4262,6 +4406,13 @@ fn handle_describe_delegation_token(
     let tokens: Vec<tailbird_proto.DescribedDelegationToken> = Vec.with_capacity(toks.len())
     for i in 0..toks.len() {
         let t = toks[i]
+        if state.require_auth && !state.may("CLUSTER", THE_CLUSTER, "ALTER") {
+            // the answer has the secrets, so it is only for those they belong to
+            let me = authenticated_user ?? ""
+            let mine = (t.owner_principal_type == "User" && t.owner_principal_name == me) || (t.requester_principal_type == "User" && t.requester_principal_name == me)
+            for x in t.renewers { mine = mine || (x.0 == "User" && x.1 == me) }
+            if !mine { continue }
+        }
         let renewers: Vec<tailbird_proto.DescribedDelegationTokenRenewer> = Vec.with_capacity(t.renewers.len())
         for j in 0..t.renewers.len() {
             renewers.push(tailbird_proto.DescribedDelegationTokenRenewer {
@@ -4315,7 +4466,8 @@ fn handle_describe_share_group_offsets(
             let partitions: Vec<tailbird_proto.DescribeShareGroupOffsetsResponsePartition> = Vec.with_capacity(t.partitions.len())
             for pi in 0..t.partitions.len() {
                 let p = t.partitions[pi]
-                let res = state.broker.describe_share_group_offsets(group_id, topic_name, p)
+                let refused = first_error(state.group_error(group_id, "DESCRIBE"), state.topic_error(topic_name, "DESCRIBE"))
+                let res = if refused != 0 { (refused, -1i64, -1i32) } else { state.broker.describe_share_group_offsets(group_id, topic_name, p) }
                 partitions.push(tailbird_proto.DescribeShareGroupOffsetsResponsePartition {
                     partition_index: p
                     start_offset: res.1
@@ -4464,12 +4616,9 @@ fn handle_alter_share_group_offsets(
         let partitions: Vec<tailbird_proto.AlterShareGroupOffsetsResponsePartition> = Vec.with_capacity(t.partitions.len())
         for pi in 0..t.partitions.len() {
             let p = t.partitions[pi]
-            let err_code = state.broker.alter_share_group_offsets(
-                group_id,
-                topic_name,
-                p.partition_index,
-                p.start_offset,
-            )
+            let refused = state.topic_error(topic_name, "READ")
+            let err_code = if refused != 0 { refused } else { state.broker.alter_share_group_offsets(group_id, topic_name, p.partition_index, p.start_offset) }
+            if err_code == tailbird_types.ERR_NONE { journal_persist(mut state, journal_alter_share_payload(group_id, topic_name, p.partition_index, p.start_offset)) }
             partitions.push(tailbird_proto.AlterShareGroupOffsetsResponsePartition {
                 partition_index: p.partition_index
                 error_code: err_code
@@ -4499,7 +4648,9 @@ fn handle_delete_share_group_offsets(
     for ti in 0..dreq.topics.len() {
         let t = dreq.topics[ti]
         let topic_name = t.topic_name.clone()
-        let err_code = state.broker.delete_share_group_offsets(group_id, topic_name)
+        let refused = state.topic_error(topic_name, "READ")
+        let err_code = if refused != 0 { refused } else { state.broker.delete_share_group_offsets(group_id, topic_name) }
+        if err_code == tailbird_types.ERR_NONE { journal_persist(mut state, journal_delete_share_payload(group_id, topic_name)) }
         responses.push(tailbird_proto.DeleteShareGroupOffsetsResponseTopic {
             topic_name: topic_name.clone()
             topic_id: topic_uuid(topic_name)
@@ -5485,7 +5636,7 @@ fn execute_frame(
                 && fresp.error_code == tailbird_types.ERR_NONE
                 && fetch_response_should_wait(fresp)
             {
-                fetch_retry_wait_ms = std.num.min(max_wait_ms, 25)
+                fetch_retry_wait_ms = max_wait_ms
             }
             return PreparedKafkaResponse {
                 correlation_id: correlation_id
@@ -5522,6 +5673,8 @@ fn execute_prepared_request_frame(
     let fetch_retry_wait_ms: i32 = 0
     let retry_max_attempts: i32 = 1
     let auth = make_acl_context(state, authenticated_user, host)
+    state.asker = auth.clone()
+    if state.refusal(req.body) is .Some(no) { return PreparedKafkaResponse { correlation_id: correlation_id, api_version: api_version, response: .Some(no) } }
     let resp: tailbird_proto.KafkaResponse = match req.body {
         .ApiVersions(_req) => .ApiVersions(tailbird_proto.ApiVersionsResponse {
             error_code: tailbird_types.ERR_NONE
@@ -5553,7 +5706,7 @@ fn execute_prepared_request_frame(
                 && fresp.error_code == tailbird_types.ERR_NONE
                 && fetch_response_should_wait(fresp)
             {
-                fetch_retry_wait_ms = std.num.min(max_wait_ms, 25)
+                fetch_retry_wait_ms = max_wait_ms
             }
             .Fetch(fresp)
         }
@@ -5621,6 +5774,7 @@ fn execute_prepared_request_frame(
             })
         }
         .EndTxn(ereq) => {
+            state.news.tell_all()
             let res = state.broker.end_txn(
                 ereq.transactional_id,
                 ereq.producer_id,
@@ -5684,7 +5838,7 @@ fn execute_prepared_request_frame(
         .CreateDelegationToken(creq) => .CreateDelegationToken(handle_create_delegation_token(mut state, creq, authenticated_user))
         .RenewDelegationToken(rreq) => .RenewDelegationToken(handle_renew_delegation_token(mut state, rreq))
         .ExpireDelegationToken(ereq) => .ExpireDelegationToken(handle_expire_delegation_token(mut state, ereq))
-        .DescribeDelegationToken(dreq) => .DescribeDelegationToken(handle_describe_delegation_token(state, dreq))
+        .DescribeDelegationToken(dreq) => .DescribeDelegationToken(handle_describe_delegation_token(state, dreq, authenticated_user))
         .ListClientMetricsResources(lreq) => .ListClientMetricsResources(handle_list_client_metrics_resources(lreq))
         .DescribeShareGroupOffsets(sreq) => .DescribeShareGroupOffsets(handle_describe_share_group_offsets(state, sreq))
         .AddRaftVoter(rreq) => .AddRaftVoter(handle_add_raft_voter(mut state, rreq))

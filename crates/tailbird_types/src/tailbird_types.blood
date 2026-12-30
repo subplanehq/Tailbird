@@ -67,6 +67,8 @@ pub struct TopicConfig {
     pub retention_ms: i64 = 604800000
     pub retention_bytes: i64 = -1
     pub max_message_bytes: i32 = 1048588
+    /// How long a compacted topic still says that a key is deleted.
+    pub delete_retention_ms: i64 = 86400000
 }
 
 @derive(Eq, Hash, Show)
@@ -105,6 +107,9 @@ pub struct StoredBatch {
     /// The batch itself, unless `place` says where it is on disk.
     pub raw_bytes: Vec<u8>
     pub place: BatchPlace = BatchPlace {}
+    /// Whether this stands for several batches that follow each other, also in the bucket, so that the
+    /// index stays small. Only plain ones: nothing here says who sent them.
+    pub joined: bool = false
 }
 
 /// Where a batch is on disk: `len` bytes of file `file`. A `len` of 0 means that it isn't there.

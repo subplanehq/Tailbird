@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """many_servers_test.py KAFKA_PORT HTTP_PORT FOLDER [SERVER]: several servers on one bucket, each of which takes everything."""
-import http.client, json, os, signal, sys
+import base64, http.client, json, os, signal, sys
 from bucket import Bucket
 from restart_test import *
 from diskless_test import free_ports, no_files, wait_for
@@ -11,11 +11,11 @@ os.environ.update(AWS_ACCESS_KEY_ID="test", AWS_SECRET_ACCESS_KEY="a test key")
 class Node(Server):
     """One of several servers. `wait=False` leaves it to the caller to wait until it answers."""
 
-    def __init__(self, store, name, *flags, flush=5, wait=True):
+    def __init__(self, store, name, *flags, flush=5, uploads=512, wait=True):
         self.name, self.port, self.web = name, *free_ports(2)
         self.log = folder / f"{name}.log"
         self.process = subprocess.Popen([binary, "start", "--port", str(self.port), "--http-port", str(self.web), "--data-dir", folder / name,
-                                         "--bucket", "s3://box/here", "--s3-endpoint", store.url, "--flush-ms", str(flush), *flags],
+                                         "--bucket", "s3://box/here", "--s3-endpoint", store.url, "--flush-ms", str(flush), "--own-uploads-kb", str(uploads), *flags],
                                         stdout=self.log.open("w"), stderr=subprocess.STDOUT)
         started.append(self.process)
         self.client = KafkaClient("127.0.0.1", self.port, 20)
@@ -123,6 +123,18 @@ def partitions_are_spread_over_the_servers():
         wait_for(lambda: set(homes(n)) == {nodes[0].port, nodes[2].port}, "a server that is gone is still named")
     nodes[0].stop()
     nodes[2].stop()
+
+
+def waiting_fetches_hear_at_once_everywhere():
+    nodes = group(Bucket(), "h1", "h2", flush=0)
+    nodes[0].create("t")
+    nodes[0].send("t", b"first")
+    wait_for(lambda: values(nodes[1]) == [b"first"], "the other server doesn't have the message")
+    for sender in nodes:
+        for reader in nodes:
+            hears_at_once(sender, reader)
+            wait_for(lambda: values(nodes[0]) == values(nodes[1]), "the servers don't agree")
+    stop(nodes)
 
 
 def answers_keep_their_order():
@@ -268,6 +280,189 @@ def logins_and_rights_hold_on_every_server():
     stop(nodes)
 
 
+class Asker:
+    """A client that logs in, sends requests in their old and simple form, and looks at the error in the answer."""
+
+    def __init__(self, node, user, password="right"):
+        self.client = KafkaClient("127.0.0.1", node.port, 20)
+        self.client.connect()
+        login = f"\0{user}\0{password}".encode()
+        self.client.request(17, 1, b"\0\5PLAIN")
+        assert self.client.request(36, 0, len(login).to_bytes(4, "big") + login).read_i16() == 0
+
+    def error(self, key, version, body, at):
+        r = self.client.request(key, version, body)
+        r._take(at)
+        return r.read_i16()
+
+
+def short(*values):
+    """Strings and lists as they are in old versions; (size, number) is a number."""
+    out = b""
+    for v in values:
+        if isinstance(v, tuple):
+            out += v[1].to_bytes(v[0], "big", signed=True)
+        elif isinstance(v, list):
+            out += len(v).to_bytes(4, "big") + b"".join(short(*x) for x in v)
+        else:
+            out += b"\xff\xff" if v is None else len(v).to_bytes(2, "big") + v.encode()
+    return out
+
+
+def requests(topic, group, txn):
+    """One of every request that needs a right: its name, key, version, body, where the error is, and the error without the right."""
+    n, rule = len(topic), ((1, 2), topic + "3", (1, 3), "User:bob", "*", (1, 2), (1, 3))
+    part = [((4, 0),)]
+    commit = [((4, 0), (8, 1), "")]
+    who = (txn, (8, 1), (2, 0))
+    return [
+        ("read offsets", 2, 1, short((4, -1), [(topic, [((4, 0), (8, -1))])]), 14 + n, 29),
+        ("find a group", 10, 0, short(group), 0, 30),
+        ("join", 11, 2, short(group, (4, 9000), (4, 9000), "", "consumer", [("range", (4, 0))]), 4, 30),
+        ("heartbeat", 12, 1, short(group, (4, 1), "m"), 4, 30),
+        ("leave", 13, 1, short(group, "m"), 4, 30),
+        ("sync", 14, 1, short(group, (4, 1), "m", []), 4, 30),
+        ("commit", 8, 2, short(group, (4, -1), "", (8, -1), [(topic, commit)]), 14 + n, None),
+        ("read commits", 9, 1, short(group, [(topic, part)]), 24 + n, None),
+        ("describe a group", 15, 0, short([(group,)]), 4, 30),
+        ("delete a group", 42, 0, short([(group,)]), 10 + len(group), 30),
+        ("forget commits", 47, 0, short(group, [(topic, part)]), 0, 30),
+        ("create a topic", 19, 0, short([(topic + "2", (4, 1), (2, 1), [], [])], (4, 9000)), 7 + n, 29),
+        ("delete a topic", 20, 0, short([(topic + "2",)], (4, 9000)), 7 + n, 29),
+        ("delete messages", 21, 0, short([(topic, [((4, 0), (8, 0))])], (4, 9000)), 26 + n, 29),
+        ("add partitions", 37, 0, short([(topic, (4, 1), (4, -1))], (4, 9000), (1, 1)), 10 + n, 29),
+        ("read settings", 32, 0, short([((1, 2), topic, (4, -1))]), 8, 29),
+        ("change settings", 44, 0, short([((1, 2), topic, [("retention.ms", (1, 0), "100000000")])], (1, 1)), 8, 29),
+        ("replace settings", 33, 0, short([((1, 2), topic, [("retention.ms", "100000000")])], (1, 1)), 8, 29),
+        ("epochs", 23, 0, short([(topic, [((4, 0), (4, 0))])]), 10 + n, 29),
+        ("transaction", 22, 0, short(txn, (4, 9000)), 4, 53),
+        ("add to a transaction", 24, 0, short(*who, [(topic, part)]), 18 + n, None),
+        ("add commits to it", 25, 0, short(*who, group), 4, None),
+        ("commit in it", 28, 0, short(txn, group, (8, 1), (2, 0), [(topic, commit)]), 18 + n, None),
+        ("end it", 26, 0, short(*who, (1, 1)), 4, 53),
+        ("list rules", 29, 1, short((1, 1), None, (1, 1), None, None, (1, 1), (1, 1)), 4, 31),
+        ("make a rule", 30, 1, short([rule]), 8, 31),
+        ("delete rules", 31, 1, short([((1, 2), topic + "3", (1, 3), "User:bob", None, (1, 1), (1, 1))]), 8, 31),
+        ("elect", 43, 1, short((1, 0), [(topic, part)], (4, 9000)), 4, 31),
+        ("quotas", 48, 0, short([], (1, 0)), 4, 31),
+        ("change quotas", 49, 0, short([([("client-id", "c")], [("producer_byte_rate", (8, 0), (1, 1))])], (1, 1)), 8, 31),
+        ("disks", 35, 1, short([(topic, part)]), 8, None),
+    ]
+
+
+def rule(kind, name, operation, who="User:bob", host="*", allow=True, pattern=3):
+    return short([((1, kind), name, (1, pattern), who, host, (1, operation), (1, 3 if allow else 2))])
+
+
+def passwords(user):
+    return encode_alter_user_scram_credentials_v0_request([], [(user, 1, 4096, b"salt", b"p" * 32)])
+
+
+READ, WRITE, TOPIC, GROUP = 3, 4, 2, 3
+
+
+def users_may_only_do_what_rules_allow():
+    store = Bucket()
+    login = ["--sasl-user", "root:right", "--sasl-user", "bob:right", "--sasl-user", "eve:right", "--require-auth", "--admin", "root"]
+    nodes = [Node(store, "u1", *login, wait=False), Node(store, "u2", *login, wait=False)]
+    def together(n):
+        try:
+            return len(parse_metadata_response(Asker(n, "root").client.request(API_METADATA, 9, encode_metadata_request([])))["brokers"]) == 2
+        except (KafkaTransportError, OSError):
+            return False
+    wait_for(lambda: all(map(together, nodes)), "the servers don't find each other")
+    log_in = lambda n, *user: Asker(n, *user)
+    for turn, n in enumerate(sorted(nodes, key=lambda n: not n.leads())):  # the leader, then one that passes requests on
+        root, bob, eve = (log_in(n, u) for u in ("root", "bob", "eve"))
+        topic, group, txn = f"secret{turn}", f"theirs{turn}", f"sale{turn}"
+        got = root.error(19, 0, short([(topic, (4, 1), (2, 1), [], [])], (4, 9000)), 6 + len(topic))
+        assert got == 0, got
+        wrong = []
+        for who in (bob, eve):
+            for name, key, version, body, at, error in requests(topic, group, txn):
+                if name != "disks":
+                    got = who.error(key, version, body, at)
+                    wrong += [(name, got)] if (got != error if error else got not in (29, 30, 53)) else []
+        assert not wrong, f"allowed without a right, or refused in another way: {wrong}"
+        ask = lambda who, key, version, body, parse: parse(who.client.request(key, version, body))
+        for who, error in ((bob, 31), (root, 0)):
+            got = ask(who, 51, 0, passwords("eve2"), parse_alter_user_scram_credentials_v0_response)
+            assert got["results"][0]["error_code"] == error, "anybody can change passwords" if error else got
+            got = ask(who, API_PRODUCE, 9, encode_produce_request(topic, 0, build_record_batch([(None, b"x")])), parse_produce_response)[0][0]
+            assert got["error_code"] == (29 if error else 0), got
+        for name, key, version, body, at, _ in requests(topic, group, txn):
+            got = root.error(key, version, body, at)
+            assert got not in (29, 30, 31, 53), f"an administrator may not {name}"
+        topics = lambda who, *names: {t["name"]: t["error_code"] for t in ask(who, API_METADATA, 9, encode_metadata_request(names) if names else b"\0" * 5, parse_metadata_response)["topics"]}
+        assert topics(bob, topic) == {topic: 29} and topic in topics(root), (topics(bob, topic), topics(root))
+
+        # rules take effect, everywhere, and only for what they are about
+        for body in (rule(TOPIC, f"open{turn}", READ), rule(TOPIC, f"open{turn}", WRITE), rule(GROUP, "bobs", READ, pattern=4), rule(TOPIC, "far", READ, host="10.1.2.3"), rule(TOPIC, "near", READ, host="127.0.0.1")):
+            assert root.error(30, 1, body, 8) == 0
+        for name in (f"open{turn}", "far", "near"):
+            root.error(19, 0, short([(name, (4, 1), (2, 1), [], [])], (4, 9000)), 6 + len(name))
+        for m in nodes:
+            b = log_in(m, "bob")
+            wait_for(lambda: topics(b, f"open{turn}") == {f"open{turn}": 0}, "the rule isn't everywhere")
+            assert topics(b, "near", "far", topic) == {"near": 0, "far": 29, topic: 29}
+            assert set(topics(b)) == {f"open{k}" for k in range(turn + 1)} | {"near"}, "the list shows what bob may not see"
+            assert set(topics(log_in(m, "eve"))) == set()
+            assert ask(b, API_PRODUCE, 9, encode_produce_request(f"open{turn}", 0, build_record_batch([(None, b"x")])), parse_produce_response)[0][0]["error_code"] == 0
+            assert ask(b, API_PRODUCE, 9, encode_produce_request("near", 0, build_record_batch([(None, b"x")])), parse_produce_response)[0][0]["error_code"] == 29
+            assert b.error(8, 2, short("bobs-app", (4, -1), "", (8, -1), [(f"open{turn}", [((4, 0), (8, 1), "")])]), 14 + len(f"open{turn}")) == 0
+            assert b.error(8, 2, short("bobs-app", (4, -1), "", (8, -1), [("far", [((4, 0), (8, 1), "")])]), 17) == 29
+            assert b.error(8, 2, short("theirs", (4, -1), "", (8, -1), [(f"open{turn}", [((4, 0), (8, 1), "")])]), 14 + len(f"open{turn}")) == 30
+            groups = lambda who: {g["group_id"] for g in ask(who, API_LIST_GROUPS, 4, encode_list_groups_v4_request([]), parse_list_groups_v4_response)["groups"]}
+            assert groups(b) == {"bobs-app"} and groups(log_in(m, "eve")) == set() and "bobs-app" in groups(log_in(m, "root"))
+            assert b.error(22, 0, short(None, (4, 9000)), 4) == 0 and log_in(m, "eve").error(22, 0, short(None, (4, 9000)), 4) == 31
+
+            # the web side is for those who run the server
+            def web_status(user, path, method="GET"):
+                c = http.client.HTTPConnection("127.0.0.1", m.web, timeout=10)
+                c.request(method, path, headers={"Authorization": "Basic " + base64.b64encode(f"{user}:right".encode()).decode()})
+                status = c.getresponse().status
+                c.close()
+                return status
+            for path, method in (("/", "GET"), ("/subjects", "GET"), ("/metrics", "GET"), ("/subjects/s", "DELETE")):
+                assert web_status("bob", path, method) == 403 and web_status("root", path, method) not in (401, 403), (path, method)
+    stop(nodes)
+
+
+def strangers_get_little_memory():
+    """Without a login, a client can't make a server wait for a large request, and it has to connect again to guess again."""
+    store = Bucket()
+    node = Node(store, "m1", "--sasl-user", "bob:right", "--require-auth", wait=False)
+    wait_for(lambda: node.leads(), "it doesn't lead")
+
+    def ends(size, login=b""):
+        with socket.create_connection(("127.0.0.1", node.port), 10) as s:
+            s.sendall(size.to_bytes(4, "big") + b"\0\x12\0\0")
+            s.settimeout(1)
+            try:
+                return s.recv(1) == b""
+            except TimeoutError:
+                return False
+            except ConnectionResetError:
+                return True
+
+    assert ends(1_000_000) and not ends(500_000)
+    bob = Asker(node, "bob")
+    body = encode_create_topics_request([("t", 1, 1)])
+    assert parse_create_topics_response(bob.client.request(API_CREATE_TOPICS, 5, body))[1][0]["error_code"] == 0
+    big = parse_produce_response(bob.client.request(API_PRODUCE, 9, encode_produce_request("t", 0, build_record_batch([(None, b"x" * 900_000)]))))[0][0]
+    assert big["error_code"] == 0, big
+    guess = KafkaClient("127.0.0.1", node.port, 10)
+    guess.connect()
+    login = b"\0bob\0wrong"
+    assert guess.request(36, 0, len(login).to_bytes(4, "big") + login).read_i16() == 58
+    try:
+        guess.request(36, 0, len(login).to_bytes(4, "big") + login)
+        raise AssertionError("one connection may guess many passwords")
+    except (KafkaTransportError, OSError):
+        pass
+    node.stop()
+
+
 def strangers_get_nothing():
     store = Bucket()
     (node,) = group(store, "x1")
@@ -301,14 +496,7 @@ def the_web_side_is_the_same_everywhere():
     store = Bucket()
     nodes = group(store, "w1", "w2")
 
-    def web(n, method, path, body=None):
-        c = http.client.HTTPConnection("127.0.0.1", n.web, timeout=10)
-        c.request(method, path, body and json.dumps(body), {"Content-Type": "application/json"})
-        r = c.getresponse()
-        data = r.read()
-        c.close()
-        return r.status, data
-
+    web = lambda n, *args: globals()["web"](n.web, *args)
     status, data = web(nodes[1], "POST", "/subjects/s/versions", {"schema": '{"type": "string"}'})
     assert status == 200, data
     for n in nodes:
@@ -321,6 +509,20 @@ def the_web_side_is_the_same_everywhere():
     wait_for(nodes[1].leads, "nobody took over")
     assert web(nodes[1], "GET", "/subjects")[0] == 200
     nodes[1].stop()
+
+
+def schemas_and_shares_are_everywhere():
+    store = Bucket()
+    nodes = group(store, "k1", "k2")
+    leave_schemas_and_shares(nodes[1], nodes[1].web)
+    nodes[0].process.kill()
+    wait_for(nodes[1].leads, "nobody took over")
+    nodes[1].wait()
+    find_schemas_and_shares(nodes[1], nodes[1].web)
+    stop(nodes[1:])
+    late = Node(store, "k3")
+    find_schemas_and_shares(late, late.web)
+    late.stop()
 
 
 def two_servers_with_one_number_are_refused():
@@ -424,6 +626,85 @@ def large_sends_go_out_in_parts():
     stop(nodes[1:])
 
 
+def nobody_waits_for_ever():
+    """A server that follows starts to upload messages itself just when the leader, which can't write, falls silent. Its clients get an answer or lose their connection."""
+    store = Bucket()
+    nodes = group(store, "e1", "e2")
+    nodes[0].create("t")
+    batch, stuck, answered = build_record_batch([(None, b"m" * 300_000)]), [], []
+    clients = [KafkaClient("127.0.0.1", nodes[1].port, 9) for _ in range(16)]
+    ready = threading.Barrier(len(clients) + 1)
+
+    def send(c):
+        c.connect()
+        try:
+            for i in range(5):
+                if i < 2:
+                    ready.wait()
+                answered.append(parse_produce_response(c.request(API_PRODUCE, 9, encode_produce_request("t", 0, batch)))[0][0]["error_code"])
+        except (KafkaTransportError, OSError) as e:
+            if "timed out" in str(e):
+                stuck.append(str(e))
+        finally:
+            c.close()
+
+    threads = [threading.Thread(target=send, args=(c,)) for c in clients]
+    for t in threads:
+        t.start()
+    ready.wait()
+    wait_for(lambda: len(answered) == len(clients), "the first messages aren't stored")
+    time.sleep(0.04)
+    store.down = True
+    ready.wait()
+    time.sleep(5.5)  # after 5 the leader sends everyone away
+    store.down = False
+    for t in threads:
+        t.join()
+    assert not stuck, f"{len(stuck)} of {len(threads)} clients never heard anything: {stuck[0]}"
+    assert not any(answered)
+    s = nodes[1]
+    s.wait()
+    s.send("t", b"goes on")
+    stop(nodes)
+
+
+class pressed:
+    """Keeps a server so busy that it uploads what its clients send itself."""
+
+    def __init__(self, store, node):
+        self.store, self.node, self.end = store, node, threading.Event()
+        self.before = set(self.crates())
+        self.threads = [threading.Thread(target=self.send) for _ in range(3)]
+
+    def crates(self):
+        return [k for _, k, _ in list(self.store.log) if re.match("here/data/[0-9a-f]+-s", k)]
+
+    def send(self):
+        batch = build_record_batch([(None, b"p" * 900_000)])
+        while not self.end.is_set():
+            c = KafkaClient("127.0.0.1", self.node.port, 10)
+            try:
+                c.connect()
+                while not self.end.is_set():
+                    c.request(API_PRODUCE, 9, encode_produce_request("pressure", 0, batch))
+                    time.sleep(0.005)
+            except (KafkaTransportError, OSError):
+                time.sleep(0.02)
+            finally:
+                c.close()
+
+    def __enter__(self):
+        for t in self.threads:
+            t.start()
+        wait_for(lambda: len(set(self.crates()) - self.before) > 3, "the server doesn't upload anything itself")
+        return self
+
+    def __exit__(self, *_):
+        self.end.set()
+        for t in self.threads:
+            t.join()
+
+
 def followers_outlive_clean_ups():
     """Objects are put together and deleted while others read, and one of them misses all of it."""
     store = Bucket()
@@ -448,9 +729,107 @@ def followers_outlive_clean_ups():
     stop(nodes)
 
 
+def one_request_may_be_as_large_as_in_kafka():
+    store = Bucket()
+    nodes = group(store, "f1", "f2")
+    nodes[0].ask(API_CREATE_TOPICS, 5, encode_create_topics_request([("t", 30, 1)]), parse_create_topics_response)
+    batch = build_record_batch([(None, b"x" * 1_000_000)])
+    w = Writer().compact_nullable_string(None).i16(-1).i32(5000).compact_array_len(1).compact_string("t").compact_array_len(30)
+    for p in range(30):
+        w.i32(p).compact_nullable_bytes(batch).tags()
+    body = w.tags().tags().to_bytes()
+    for turn, n in enumerate((nodes[0], nodes[1], nodes[1])):  # the last one finds the server busy, which then uploads it itself
+        parts = parse_produce_response(n.client.request(API_PRODUCE, 9, body))[0]
+        assert [(p["partition"], p["error_code"], p["base_offset"]) for p in parts] == [(p, 0, turn) for p in range(30)], parts
+        time.sleep(0.1)
+    stop(nodes)
+
+
+def a_busy_server_uploads_for_its_clients():
+    """What its clients send arrives once and in order, also while leaders die and objects are deleted."""
+    store = Bucket()
+    store.delay = 0.003
+    nodes = [Node(store, name, "--cleanup-ms", "50") for name in ("u1", "u2", "u3")]
+    nodes[0].create("t")
+    nodes[0].create("pressure")
+    want, kept, busy = [], {}, nodes[2]
+    ids = lambda: busy.ask(API_INIT_PRODUCER_ID, 4, encode_init_producer_id_request(None), parse_init_producer_id_response)
+
+    def fill(count):
+        """Small and large ones, one after the other without waiting, so they only stay in order if the server keeps it."""
+        c = KafkaClient("127.0.0.1", busy.port, 20)
+        c.connect()
+        asked, unsure = [], []
+        for i in range(count):
+            value = b"%d " % len(want + unsure) * (20_000 if i % 7 == 0 else 5)
+            c.send(API_PRODUCE, 9, encode_produce_request("t", 0, build_record_batch([(None, value)]), acks=0 if i % 5 == 1 else -1))
+            unsure.append(value)
+            if i % 5 != 1:
+                asked.append(c._correlation_id)
+        for id in asked:
+            answer = c._recv_exact(int.from_bytes(c._recv_exact(4), "big"))
+            assert int.from_bytes(answer[:4], "big") == id, "answers came in another order"
+        want.extend(unsure)
+        c.close()
+
+    with pressed(store, busy) as p:
+        for _ in range(8):
+            fill(40)
+        for n in nodes:
+            wait_for(lambda: values(n) == want, f"{n.name} has something else")
+        # sent twice with one number, it is there once
+        numbers = ids()
+        for error in (0, 46):  # clients take the second one for a success
+            batch = build_record_batch([(None, b"once")], producer_id=numbers["producer_id"], producer_epoch=numbers["producer_epoch"], base_sequence=0)
+            (part,) = parse_produce_response(busy.client.request(API_PRODUCE, 9, encode_produce_request("t", 0, batch)))[0]
+            assert (part["error_code"], part["base_offset"]) == (error, len(want)), part
+        want.append(b"once")
+        # what is damaged is refused, and what follows is not
+        damaged = bytearray(build_record_batch([(None, b"damaged")]))
+        damaged[-3] ^= 1
+        (part,) = parse_produce_response(busy.client.request(API_PRODUCE, 9, encode_produce_request("t", 0, bytes(damaged))))[0]
+        assert part["error_code"] == 2, part
+        fill(20)
+        for victim in (nodes[0], None):
+            victim = victim or next(n for n in nodes[1:] if n.leads())
+            if victim is busy:
+                break
+            confirmed = list(want)
+            victim.process.kill()
+            victim.process.wait()
+            alive = [n for n in nodes if n.process.poll() is None]
+            wait_for(lambda: any(n.leads() for n in alive), "nobody took over")
+            wait_for(lambda: values(busy) == confirmed, "a confirmed message is lost or changed")
+            wait_for(busy.answers, "the server doesn't answer any more")
+            fill(20)
+            if len(alive) == 1:
+                break
+    alive = [n for n in nodes if n.process.poll() is None]
+    for n in alive:
+        wait_for(lambda: values(n) == want, f"{n.name} has something else")
+    # crates that never got into the log are deleted in the end
+    wait_for(lambda: len(set(p.crates()) & set(store.keys("here/data/"))) < len(set(p.crates())), "no crate was ever deleted")
+    stop(alive)
+
+
+def the_client_suite_passes_through_a_busy_follower():
+    store = Bucket()
+    nodes = [Node(store, "b1", "--node-id", "1"), Node(store, "b2")]
+    nodes[0].create("pressure")
+    with pressed(store, nodes[1]) as p:
+        client_suite(nodes)
+        assert len(set(p.crates()) - p.before) > 10, "the server wasn't busy"
+    stop(nodes)
+
+
 def the_client_suite_passes_through_a_follower():
     store = Bucket()
     nodes = [Node(store, "e1", "--node-id", "1"), Node(store, "e2")]  # the suite asks about server 1
+    client_suite(nodes)
+    stop(nodes)
+
+
+def client_suite(nodes):
     assert nodes[0].leads() and not nodes[1].leads()
     here = os.path.dirname(os.path.abspath(__file__))
     r = subprocess.run([sys.executable, "-B", f"{here}/e2e_kafka_test.py", "--kafka-port", str(nodes[1].port), "--http-port", str(nodes[1].web), "--fixed-voters"],
@@ -458,13 +837,13 @@ def the_client_suite_passes_through_a_follower():
     # the suite takes the server it talks to for server 1, which is the leader here, so one address differs
     failed = [l for l in r.stdout.splitlines() if re.match(r" *\d+  FAIL ", l) and "DescribeQuorum node 1 listeners" not in l]
     assert " checks, " in r.stdout and not failed, "\n".join(failed) or r.stdout[-1000:] + r.stderr[-1000:]
-    stop(nodes)
 
 
 if __name__ == "__main__":
-    failed = run_tests(every_server_takes_everything, partitions_are_spread_over_the_servers, answers_keep_their_order, the_leader_dies_under_load,
+    failed = run_tests(every_server_takes_everything, waiting_fetches_hear_at_once_everywhere, partitions_are_spread_over_the_servers, answers_keep_their_order, the_leader_dies_under_load,
                        a_silent_leader_is_replaced_and_follows, many_start_at_once_and_one_leads, logins_and_rights_hold_on_every_server,
-                       strangers_get_nothing, the_web_side_is_the_same_everywhere, two_servers_with_one_number_are_refused, an_outage_of_the_store_passes, a_server_waits_for_a_store_that_is_not_ready, large_sends_go_out_in_parts, followers_outlive_clean_ups,
+                       users_may_only_do_what_rules_allow, strangers_get_little_memory, strangers_get_nothing, the_web_side_is_the_same_everywhere, schemas_and_shares_are_everywhere, two_servers_with_one_number_are_refused, an_outage_of_the_store_passes, a_server_waits_for_a_store_that_is_not_ready, large_sends_go_out_in_parts, nobody_waits_for_ever, followers_outlive_clean_ups,
+                       one_request_may_be_as_large_as_in_kafka, a_busy_server_uploads_for_its_clients, the_client_suite_passes_through_a_busy_follower,
                        the_client_suite_passes_through_a_follower)
     for process in started:
         if process.poll() is None:

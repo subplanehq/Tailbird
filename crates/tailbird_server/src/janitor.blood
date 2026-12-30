@@ -2,7 +2,8 @@ namespace tailbird_server
 
 // Keeps the bucket small. In every round this thread
 //
-//   1. forgets messages that are older than their topic keeps them,
+//   1. forgets messages that are older than their topic keeps them, and in compacted topics those that
+//      have a newer one with the same key,
 //   2. copies what is left in many small or mostly forgotten segments into one large segment,
 //   3. drops segments that nobody needs any more, and
 //   4. deletes objects that the state doesn't mention.
@@ -15,6 +16,9 @@ const SMALL_SEGMENT: u64 = 4194304
 /// How much goes into one new segment, and how much is read for it at most.
 const MERGE_BYTES: u64 = 33554432
 const MERGE_READ: u64 = 67108864
+/// With more batches than this, segments are also copied if their batches are smaller than that on average.
+const MANY_BATCHES: u64 = 65536
+const JOIN_BELOW: u64 = 131072
 /// It isn't worth it for fewer segments than this, unless they are large.
 const MERGE_COUNT: u64 = 64
 /// How many rounds an object stays after its last use.
@@ -73,6 +77,7 @@ fn run_janitor(
         })
         if changed { save_soon(board, wakers) }
         try {
+            compact_topics(mut j, mut c, shared, board, wakers, now_ms)?
             while true {
                 let plan = std.sync.Shared.with_mutex(shared, { mut st => if st.log.lead == lead { st.plan_merge() } else { MergePlan { pieces: [], from: Map.new() } } })
                 if plan.pieces.len() == 0 { break }
@@ -105,7 +110,7 @@ priv fn save_soon(board: std.sync.Shared<std.sync.Mutex<SaveBoard>>, wakers: Vec
 }
 
 /// Changes the state as the log will say.
-priv fn ServerState.apply_and_persist(mut state: ServerState, payload: Vec<u8>) {
+fn ServerState.apply_and_persist(mut state: ServerState, payload: Vec<u8>) {
     let _ = try { replay_journal_payload(mut state, payload, 0)? } catch { tailbird_proto.ProtoError { .. } => false }
     journal_persist(mut state, payload)
 }
@@ -115,7 +120,9 @@ fn ServerState.forget_old(mut state: ServerState, now_ms: i64) {
 }
 
 /// Whether what is in this segment is safely in the bucket.
-priv fn MessageLog.is_saved(log: MessageLog, segment: u32) -> bool { segment >= MERGED || segment < log.saved_segment }
+priv fn MessageLog.is_saved(log: MessageLog, segment: u32) -> bool {
+    segment >= MERGED || (if segment >= SHIPPED { segment - SHIPPED < log.saved_shipments } else { segment < log.saved_segment })
+}
 
 /// Drops the segments that were empty in the last round and still are. In between, the answers that were
 /// being read from them have gone out.
@@ -139,7 +146,11 @@ fn ServerState.drop_empty(mut state: ServerState, mut empty: Map<u32, bool>) {
 
 fn MessageLog.drop_segments(mut log: MessageLog, ids: Vec<u8>) fails { std.Malformed } {
     let r = tailbird_broker.StateReader.new(ids.clone())
-    for _ in 0..r.count()? { let _ = log.segments.remove(r.u64()?.to_u32()) }
+    for _ in 0..r.count()? {
+        let id = r.u64()?.to_u32()
+        if id >= SHIPPED && id < MERGED && log.segments.get_cloned(id) is .Some(h) { log.seal(h.key) }
+        let _ = log.segments.remove(id)
+    }
 }
 
 /// What goes into a new segment, in this order, and the homes of the segments it comes from.
@@ -152,6 +163,8 @@ pub struct MergePlan {
 fn ServerState.plan_merge(state: ServerState) -> MergePlan {
     let none = MergePlan { pieces: [], from: Map.new() }
     let used = state.broker.segment_use()
+    // copying joins batches, which pays for itself once there are very many
+    let many = if state.broker.batch_count() > MANY_BATCHES { state.broker.joinable_in() } else { Map.new() }
     let ids: Vec<u32> = []
     let homes = state.log.segments.values_view()
     let n: u64 = 0
@@ -159,7 +172,7 @@ fn ServerState.plan_merge(state: ServerState) -> MergePlan {
         let len = homes[n].len
         n += 1
         let live = used.get_cloned(id) ?? 0
-        if live > 0 && state.log.is_saved(id) && (len < SMALL_SEGMENT || live * 2 < len) { ids.push(id) }
+        if live > 0 && state.log.is_saved(id) && (len < SMALL_SEGMENT || live * 2 < len || (id < MERGED && (many.get_cloned(id) ?? 0) * JOIN_BELOW > live)) { ids.push(id) }
     }
     ids.sort()
     let files: Map<u32, bool> = Map.new()
@@ -203,7 +216,10 @@ priv fn collect(mut c: tailbird_storage.S3Client, plan: MergePlan) -> Vec<u8>
     let out: Vec<u8> = Vec.with_capacity(total)
     for p in plan.pieces {
         let first = (spans.get_cloned(p.file) ?? (0u64, 0u64)).0
+        let start = out.len()
         if bodies.get_view(p.file) is .Some(body) { out.push_bytes(body[p.at - first..p.at - first + p.len]) }
+        // some were saved before their offset was known
+        if p.base_offset >= 0 && p.len >= 8 { std.bytes.store_u64_be_slice(mut out, start, p.base_offset.to_u64()) }
     }
     out
 }
@@ -252,15 +268,27 @@ priv fn Janitor.sweep(mut j: Janitor, mut c: tailbird_storage.S3Client, shared: 
     if look.1 != j.author.term { return true }
     let from = look.0
     if !log_is_ours(mut c, from, j.author)? { return false }
-    let needed: Map<str, bool> = Map.new()
-    std.sync.Shared.with_mutex(shared, { mut st => { for h in st.log.segments.values_view() { needed.insert(h.key.clone(), true) } } })
+    let gone: Vec<str> = []
     let unused: Map<str, u64> = Map.new()
-    for key in found {
-        if needed.contains(key) { continue }
-        let since = j.unused.get_cloned(key) ?? j.round
-        if j.round - since >= GRACE_ROUNDS { c.delete(key)? } else { unused.insert(key.clone(), since) }
-    }
+    std.sync.Shared.with_mutex(shared, {
+        mut st => {
+            let needed: Map<str, bool> = Map.new()
+            for h in st.log.segments.values_view() { needed.insert(h.key.clone(), true) }
+            for key in found {
+                if needed.contains(key) { continue }
+                let since = j.unused.get_cloned(key) ?? j.round
+                if j.round - since >= GRACE_ROUNDS {
+                    // no server may bring it into the log any more
+                    st.log.seal(key)
+                    gone.push(key.clone())
+                } else {
+                    unused.insert(key.clone(), since)
+                }
+            }
+        }
+    })
     j.unused = unused
+    for key in gone { c.delete(key)? }
     true
 }
 
@@ -330,7 +358,8 @@ test "small segments are copied together, and then dropped" {
     a.drop_empty(mut empty)
     assert a.log.segments.len() == 1 && empty.len() == 0
     let .Some(y) = a.broker.topics.get_view_str("y") else { return assert false }
-    assert y.partitions[0].batches[1].place.file == MERGED && y.partitions[0].batches[1].place.at == (MERGE_COUNT + 1) * 100
+    let all = y.partitions[0].batches
+    assert all.len() == 2 && all[0].place.file == MERGED && all[0].place.at == MERGE_COUNT * 100 && all[0].place.len == (MERGE_COUNT - 1) * 100 && all[0].joined
     // whoever reads the log, or a snapshot, sees the same
     let .Some(o) = t_flight(mut a, MERGE_COUNT + 1) else { return assert false }
     assert b.apply_log_object(o)

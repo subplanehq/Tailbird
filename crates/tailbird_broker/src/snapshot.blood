@@ -105,6 +105,7 @@ priv fn put_config(mut out: std.bytes.Bytes, c: tailbird_types.TopicConfig) {
     put_i64(mut out, c.retention_ms)
     put_i64(mut out, c.retention_bytes)
     put_i64(mut out, c.max_message_bytes.to_i64())
+    put_i64(mut out, c.delete_retention_ms)
 }
 
 priv fn StateReader.config(mut r: StateReader) -> tailbird_types.TopicConfig fails { std.Malformed } {
@@ -123,6 +124,7 @@ priv fn StateReader.config(mut r: StateReader) -> tailbird_types.TopicConfig fai
         retention_ms: r.i64()?
         retention_bytes: r.i64()?
         max_message_bytes: r.i32()?
+        delete_retention_ms: r.i64()?
     }
 }
 
@@ -133,7 +135,7 @@ priv fn put_batches(mut out: std.bytes.Bytes, batches: Vec<tailbird_types.Stored
     let time: i64 = 0
     for b in batches {
         out.push_byte((if b.is_transactional { 1u8 } else { 0 }) | (if b.is_control { 2u8 } else { 0 }) | (if b.is_aborted { 4u8 } else { 0 })
-            | (if b.producer_id >= 0 { 8u8 } else { 0 }) | (if b.place.len > 0 { 16u8 } else { 0 }))
+            | (if b.producer_id >= 0 { 8u8 } else { 0 }) | (if b.place.len > 0 { 16u8 } else { 0 }) | (if b.joined { 32u8 } else { 0 }))
         put_i64(mut out, b.base_offset.wrapping_sub(end))
         put_u64(mut out, b.record_count.to_u64())
         put_i64(mut out, b.base_timestamp.wrapping_sub(time))
@@ -179,7 +181,7 @@ priv fn StateReader.batches(mut r: StateReader) -> Vec<tailbird_types.StoredBatc
             base_offset: base, record_count: count, producer_id: producer, producer_epoch: epoch, base_sequence: sequence
             base_timestamp: first_time, max_timestamp: last_time
             is_transactional: flags & 1 != 0, is_control: flags & 2 != 0, is_aborted: flags & 4 != 0
-            raw_bytes: raw, place: place
+            raw_bytes: raw, place: place, joined: flags & 32 != 0
         })
         end = base.wrapping_add(count.to_i64())
         time = first_time
@@ -229,6 +231,12 @@ priv fn put_partition(mut out: std.bytes.Bytes, p: PartitionState) {
         for o in offsets[n] { put_i64(mut out, o) }
         n += 1
     }
+    put_i64(mut out, p.compacted)
+    put_u64(mut out, p.passes.len())
+    for x in p.passes {
+        put_i64(mut out, x.0)
+        put_i64(mut out, x.1)
+    }
 }
 
 priv fn StateReader.partition(mut r: StateReader) -> PartitionState fails { std.Malformed } {
@@ -253,6 +261,8 @@ priv fn StateReader.partition(mut r: StateReader) -> PartitionState fails { std.
         for _ in 0..r.count()? { offsets.push(r.i64()?) }
         p.batch_txn_offsets.insert(id, offsets)
     }
+    p.compacted = r.i64()?
+    for _ in 0..r.count()? { p.passes.push((r.i64()?, r.i64()?)) }
     p
 }
 
@@ -441,6 +451,78 @@ pub fn BrokerEngine.save_state(e: BrokerEngine, mut out: std.bytes.Bytes) {
         put_bool(mut out, c.configured_produce)
         put_bool(mut out, c.configured_fetch)
     }
+    e.save_shares(mut out)
+}
+
+/// How far each share group is. Who is busy with a message isn't saved, so somebody else gets it then.
+priv fn BrokerEngine.save_shares(e: BrokerEngine, mut out: std.bytes.Bytes) {
+    let used: Vec<(str, u64)> = []
+    let groups = e.share_groups.values_view()
+    let n: u64 = 0
+    for name in e.share_groups.keys_view() {
+        let parts: u64 = 0
+        for p in groups[n].partitions { if is_noted(p.state) { parts += 1 } }
+        if parts > 0 { used.push((name.clone(), parts)) }
+        n += 1
+    }
+    put_u64(mut out, used.len())
+    for u in used {
+        let .Some(g) = e.share_groups.get_view_str(u.0) else { continue }
+        put_str(mut out, u.0)
+        put_i64(mut out, g.max_delivery_attempts.to_i64())
+        put_u64(mut out, u.1)
+        for p in g.partitions {
+            if !is_noted(p.state) { continue }
+            put_u64(mut out, p.topic_id)
+            put_i64(mut out, p.partition.to_i64())
+            put_i64(mut out, p.state.start)
+            let count: u64 = 0
+            for m in p.state.records { if told_of(m) != (0, 0) { count += 1 } }
+            put_u64(mut out, count)
+            for m in p.state.records {
+                let told = told_of(m)
+                if told == (0, 0) { continue }
+                put_i64(mut out, m.offset - p.state.start)
+                put_i64(mut out, told.0.to_i64())
+                put_i64(mut out, told.1.to_i64())
+            }
+        }
+    }
+}
+
+/// What the log says about a message: its state, and how often it was delivered. A delivery counts once it ends.
+priv fn told_of(m: ShareRecordState) -> (i32, i32) { if m.state == 1 { (0, m.delivery_count - 1) } else { (m.state, m.delivery_count) } }
+
+priv fn is_noted(p: SharePartitionState) -> bool {
+    if p.start > 0 { return true }
+    for m in p.records { if told_of(m) != (0, 0) { return true } }
+    false
+}
+
+priv fn BrokerEngine.load_shares(mut e: BrokerEngine, mut r: StateReader) fails { std.Malformed } {
+    for _ in 0..r.count()? {
+        let g = ShareGroup { max_delivery_attempts: 0, partitions: [] }
+        let name = r.str()?
+        g.max_delivery_attempts = r.i32()?
+        for _ in 0..r.count()? {
+            let id = r.u64()?
+            let partition = r.i32()?
+            let start = r.i64()?
+            let sp = SharePartitionState { start: start, next_discover_offset: start, records: [] }
+            let marks: Vec<ShareRecordState> = []
+            for _ in 0..r.count()? { marks.push(ShareRecordState { offset: start + r.i64()?, state: r.i32()?, delivery_count: r.i32()?, owner: "" }) }
+            for t in e.topics.values_view() {
+                if t.id != id || partition < 0 || partition.to_u64() >= t.partitions.len() { continue }
+                if marks.len() > 0 { share_discover(mut sp, t.partitions[partition.to_u64()], 0, marks[marks.len() - 1].offset) }
+                for m in marks {
+                    let at = find_share_record_idx(sp.records, m.offset)
+                    if at >= 0 { sp.records[at.to_u64()] = m.clone() }
+                }
+            }
+            g.partitions.push(SharePartitionEntry { topic_id: id, partition: partition, state: sp })
+        }
+        e.share_groups.insert(name, move g)
+    }
 }
 
 /// Fills a new broker with what `save_state` wrote.
@@ -526,6 +608,7 @@ pub fn BrokerEngine.load_state(mut e: BrokerEngine, mut r: StateReader) fails { 
             configured_produce: r.bool()?, configured_fetch: r.bool()?
         })
     }
+    e.load_shares(mut r)?
 }
 
 priv fn t_saved(e: BrokerEngine) -> Vec<u8> {

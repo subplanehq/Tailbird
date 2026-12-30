@@ -6,16 +6,28 @@ from restart_test import *
 USER = ["--sasl-user", "admin:right:one", "--require-auth"]
 
 
+# with -addext, OpenSSL 1.1.1 would add basicConstraints to its own instead of replacing them, and nobody may accept both
+settings = folder / "certificate.cnf"
+settings.write_text("""[req]
+distinguished_name = name
+x509_extensions = extensions
+[name]
+[extensions]
+subjectAltName = DNS:localhost,IP:127.0.0.1
+basicConstraints = critical,CA:FALSE
+""")
+
+
 def certificate(kind):
     """A certificate for localhost that signs itself, and a client that trusts nothing else."""
     cert, key = folder / f"{kind[0]}.crt", folder / f"{kind[0]}.key"
     subprocess.run(["openssl", "req", "-x509", "-nodes", "-newkey", *kind[1:], "-keyout", key, "-out", cert, "-days", "2", "-subj", "/CN=localhost",
-                    "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1", "-addext", "basicConstraints=critical,CA:FALSE"], check=True, capture_output=True)
+                    "-config", settings], check=True, capture_output=True)
     return ["--tls-cert", cert, "--tls-key", key], ssl.create_default_context(cafile=cert)
 
 
 rsa = certificate(["rsa", "rsa:2048"])
-ec = certificate(["ec", "ec", "-pkeyopt", "ec_paramgen_curve:P-256"])
+ec = certificate(["ec", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-pkeyopt", "ec_param_enc:named_curve"])
 
 
 def over_tls(client, context):
@@ -36,6 +48,8 @@ def web(method, path, context=None, login=None, **headers):
 
 def tls_server(name, *flags, context):
     s = Server(name, *flags)
+    openssl = subprocess.run(["openssl", "version"], capture_output=True, text=True).stdout
+    assert s.process.poll() is None, f"the server ended with {s.process.poll()}, with a certificate by {openssl.strip()}: {s.log.read_text()}"
     s.client.close()
     over_tls(s.client, context)
     return s

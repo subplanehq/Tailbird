@@ -18,6 +18,8 @@ pub struct BucketOptions {
     pub place: tailbird_storage.BucketPlace
     /// How long a flush waits for more.
     pub flush_ns: u64
+    /// From how many bytes in that time on a server uploads what its clients send itself.
+    pub own_uploads: u64 = 4194304
     /// How often to clean up. It has to be the same on all servers of a bucket.
     pub cleanup_ns: u64
     /// Where clients reach this server.
@@ -36,6 +38,7 @@ pub struct BucketLog {
     /// The logins from the command line, which every new state gets.
     pub users: Vec<(str, str)> = []
     pub require_auth: bool = false
+    pub admins: Vec<str> = []
     /// Becomes the secret of the bucket if this server is its first.
     secret: Vec<u8>
     author: LogAuthor
@@ -147,6 +150,8 @@ fn BucketLog.load(mut log: BucketLog) -> ServerState
     sync_admin(mut state)
     state.log.saved_number = log.next - 1
     state.log.saved_segment = state.log.segment
+    state.log.saved_shipments = state.log.shipments
+    state.log.arrived.clear()
     state.broker.holds_back = true
     state.broker.follows = true
     let all = state.broker.unconfirmed()
@@ -185,6 +190,7 @@ priv struct Trip {
     snapshot: Vec<u8>
     /// The first segment after it.
     segment: u32
+    shipments: u32
     count: u64
     began_ns: u64
 }
@@ -234,15 +240,15 @@ fn BucketLog.lead(mut log: BucketLog, mut c: tailbird_storage.S3Client, links: B
             links.entries.add(.Entry { flight: trips[0].flight.number, object: std.mem.take(mut trips[0].flight.object), author: log.author.clone() })
         }
         let now = std.perf.now_ns()
-        let queued = std.sync.Shared.with_mutex(links.shared, { mut st => st.log.unwritten })
+        let queued = std.sync.Shared.with_mutex(links.shared, { mut st => (st.log.unwritten, st.log.hurry) })
         let waiting = std.sync.Shared.with_mutex(links.board, { mut b => b.waiting > 0 })
         // small ones wait for each other: they are written with the entry, so nothing would overlap
-        let room = trips.len() == 0 || (trips.len() == 1 && trips[0].writing && queued > INLINE_BYTES)
+        let room = trips.len() == 0 || (trips.len() == 1 && trips[0].writing && queued.0 > INLINE_BYTES)
         let wait = IDLE_LOOK_NS
         if waiting {
             if gather_until == 0 { gather_until = now + log.options.flush_ns }
             if room {
-                if now >= gather_until || queued >= FULL_FLUSH_BYTES {
+                if now >= gather_until || queued.0 >= FULL_FLUSH_BYTES || queued.1 {
                     gather_until = 0
                     if log.take_off(links, log.next + trips.len()) is .Some(t) { trips.push(move t) } else {
                         // nothing is queued, so whoever waits can go on
@@ -275,7 +281,7 @@ priv fn BucketLog.take_off(mut log: BucketLog, links: BucketLinks, number: u64) 
             let cargo = st.log.take_cargo(number, log.author)
             // right here the state is what the log says up to this flight
             let snapshot: Vec<u8> = if due && cargo is .Some(_) { st.snapshot(number, log.author.term) } else { [] }
-            (move cargo, st.broker.unconfirmed(), snapshot, st.log.segment)
+            (move cargo, st.broker.unconfirmed(), snapshot, st.log.segment, st.log.shipments)
         }
     })
     let .Some(cargo) = taken.0 else { return .None }
@@ -286,7 +292,7 @@ priv fn BucketLog.take_off(mut log: BucketLog, links: BucketLinks, number: u64) 
     let parts = std.mem.take(mut flight.parts)
     let left = parts.len()
     for p in move parts { links.parts.add(.Part { flight: number, part: move p }) }
-    .Some(Trip { flight: move flight, left: left, writing: false, marks: taken.1, snapshot: taken.2, segment: taken.3, count: count, began_ns: began_ns })
+    .Some(Trip { flight: move flight, left: left, writing: false, marks: taken.1, snapshot: taken.2, segment: taken.3, shipments: taken.4, count: count, began_ns: began_ns })
 }
 
 /// Confirms a flight that is in the bucket.
@@ -298,13 +304,17 @@ priv fn BucketLog.land(mut log: BucketLog, links: BucketLinks, move t: Trip, mov
         std.sync.Shared.with(links.ready, { s => s.release(1) })
     }
     if t.flight.inline is .Some(id) { std.sync.Shared.with_mutex(links.cache, { mut c => c.add_segment(id, object[t.flight.body_at..]) }) }
-    std.sync.Shared.with_mutex(links.shared, {
+    let news = std.sync.Shared.with_mutex(links.shared, {
         mut st => {
             st.broker.confirm(t.marks)
+            for m in t.marks { st.news.tell(m.topic, m.partition.to_i32()) }
             st.log.saved_number = number
             st.log.saved_segment = t.segment
+            st.log.saved_shipments = t.shipments
+            st.news.take()
         }
     })
+    spread(news, links.board, wakers, std.u64.MAX)
     let fed = std.sync.Shared.with_mutex(links.switch, {
         mut s => {
             s.number = number
