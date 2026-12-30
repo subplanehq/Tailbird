@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """restart_test.py KAFKA_PORT HTTP_PORT FOLDER [SERVER]: kills and restarts servers and checks that nothing confirmed is lost."""
-import pathlib, re, resource, socket, subprocess, sys, threading, time
+import os, pathlib, re, resource, socket, subprocess, sys, threading, time
 from e2e_kafka_test import *
 
 kafka, web_port, folder = int(sys.argv[1]), int(sys.argv[2]), pathlib.Path(sys.argv[3])
@@ -244,11 +244,16 @@ def damage_is_refused():
 
 
 def run_tests(*tests):
-    failed = 0
+    """Runs these, or of them only those that the variable ONLY names."""
+    failed, only = 0, os.environ.get("ONLY", "").split()
+    assert set(only) <= {t.__name__ for t in tests}, f"there are no such tests: {only}"
     for test in tests:
+        if only and test.__name__ not in only:
+            continue
         try:
+            began = time.monotonic()
             test()
-            print("ok:", test.__name__)
+            print(f"ok: {test.__name__} ({time.monotonic() - began:.1f} s)")
         except Exception as e:
             failed += 1
             print("FAILED:", test.__name__, type(e).__name__, str(e)[:300])

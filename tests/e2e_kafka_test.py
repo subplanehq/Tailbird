@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import argparse
 import json
 import math
@@ -481,6 +482,7 @@ def _build_crc32c_table() -> Tuple[int, ...]:
 _CRC32C_TABLE = _build_crc32c_table()
 
 
+@functools.lru_cache(maxsize=32)
 def crc32c(data: bytes) -> int:
     crc = 0xFFFFFFFF
     for byte in data:

@@ -493,6 +493,8 @@ priv struct SaslCredential {
     iterations: u32,
     stored_key: Vec<u8>,
     server_key: Vec<u8>,
+    /// Whether it comes from the command line, and so isn't part of the state that servers share.
+    given: bool = false,
 }
 
 priv const DEFAULT_QUOTA_RATE: i64 = 1048576
@@ -840,6 +842,14 @@ priv fn acl_rule_matches_filters(
 pub struct SaslAuth {
     credentials: Map<str, SaslCredential>,
     nonce_counter: u64,
+}
+
+/// Notes that a login comes from the command line.
+pub fn SaslAuth.mark_given(mut a: SaslAuth, username: str) {
+    if a.credentials.get_cloned_str(username) is .Some(c) {
+        c.given = true
+        a.credentials.insert(username.clone(), move c)
+    }
 }
 
 pub fn SaslAuth.new() -> SaslAuth {
@@ -5403,7 +5413,7 @@ priv fn partition_lso(p: PartitionState) -> i64 {
     min_off
 }
 
-priv fn PartitionState.empty() -> PartitionState {
+fn PartitionState.empty() -> PartitionState {
     PartitionState {
         log_start_offset: 0,
         next_offset: 0,

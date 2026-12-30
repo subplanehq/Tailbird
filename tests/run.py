@@ -10,7 +10,10 @@ TESTS = {  # name: server flags (None: the script starts its own), script, its f
     "HTTP fuzzing": ([], "http_fuzz_bench.py", ["--port", "{http}", "--mode", "fuzz"]),
     "Kafka fuzzing": ([], "kafka_fuzz_bench.py", ["--port", "{kafka}", "--mode", "fuzz"]),
     "compression and admin": ([], "kafka_fuzz_bench.py", ["--port", "{kafka}", "--mode", "interop"]),
-    "restarts and full disks": (None, "restart_test.py", ["{kafka}", "{http}", "{folder}"]),
+    "restarts and full disks": (None, "restart_test.py", ["{kafka}", "{http}", "{folder}"], [
+        "everything_survives", "created_topics_list_their_settings", "large_batches_in_memory", "senders_that_share_a_sync_all_get_answers",
+        "full_disk_confirms_nothing", "deleted_messages_free_the_disk", "damage_is_refused"]),
+    "restarts under load": (None, "restart_test.py", ["{kafka}", "{http}", "{folder}"], ["many_senders_lose_nothing"]),
     "TLS and logins": (None, "tls_test.py", ["{kafka}", "{http}", "{folder}"]),
     "clients, in a bucket": (["--bucket", "s3://box/here", "--s3-endpoint", "{store}", "--flush-ms", "5"], "e2e_kafka_test.py", ["--kafka-port", "{kafka}", "--http-port", "{http}", "--fixed-voters"]),
     "without a disk": (None, "diskless_test.py", ["{kafka}", "{http}", "{folder}"]),
@@ -36,12 +39,17 @@ def answers(port):
         return False
 
 
+def timed(*args):
+    began = time.monotonic()
+    return *run(*args), time.monotonic() - began
+
+
 def run(test, kafka, http, folder):
-    flags, script, args = test
+    flags, script, args, *only = test
     args = [a.format(kafka=kafka, http=http, folder=folder) for a in args]
     command = [sys.executable, "-B", here / script, *args]
     if flags is None:
-        r = subprocess.run(command, capture_output=True, text=True, timeout=300)
+        r = subprocess.run(command, capture_output=True, text=True, timeout=300, env={**os.environ, "ONLY": " ".join(only[0] if only else [])})
         return r.returncode == 0, r.stdout + r.stderr
     if "{store}" in flags:
         flags = [f.format(store=Bucket().url) for f in flags]
@@ -68,10 +76,16 @@ with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor
     for i, (name, test) in enumerate(TESTS.items()):
         folder = pathlib.Path(tmp, str(i))
         folder.mkdir()
-        jobs[name] = pool.submit(run, test, *ports[2 * i:2 * i + 2], folder)
+        jobs[name] = pool.submit(timed, test, *ports[2 * i:2 * i + 2], folder)
     failed = False
     for name, job in jobs.items():
-        ok, output = job.result()
-        print(f"{'ok' if ok else 'FAILED'}: {name}" + ("" if ok else "\n" + output))
+        ok, output, seconds = job.result()
+        print(f"{'ok' if ok else 'FAILED'}: {name} ({seconds:.0f} s)" + ("" if ok else "\n" + output))
         failed |= not ok
+import ast  # a test that nobody runs would go unnoticed
+tests = ast.parse((here / "restart_test.py").read_text()).body[-1].body[0].value.args[0].args
+missed = {t.id for t in tests} - {n for t in TESTS.values() for names in t[3:] for n in names}
+if missed:
+    failed = True
+    print("FAILED: run.py leaves out", *missed)
 sys.exit(failed)
