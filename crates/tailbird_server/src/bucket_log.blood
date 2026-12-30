@@ -1,0 +1,171 @@
+namespace tailbird_server
+
+// The log of a server that keeps everything in a bucket. It is a row of numbered objects, each written
+// only if there is none with its number yet. So of two servers that both think they lead, one fails,
+// and the log is the same for whoever reads it.
+//
+//   "TBL1" | length of the head | head | CRC-32C of the head | messages
+//
+// The head says who wrote the object, what changed, and where the messages of these changes are: behind
+// it, or in an object of their own if there are many.
+
+const LOG_MAGIC: [u8; 4] = b"TBL1"
+const NONCE_LEN: u64 = 16
+/// A segment of at most this size goes into the log object itself.
+const INLINE_BYTES: u64 = 524288
+
+/// Who wrote an object.
+@derive(Eq, Show)
+pub struct LogAuthor {
+    pub node_id: i32
+    pub term: u64
+    /// Differs for every start of a server, so that it knows its own objects.
+    pub nonce: Vec<u8>
+    pub host: str
+    pub kafka_port: i32
+    pub cluster_port: i32
+}
+
+/// The messages that were saved together. A batch's place names the segment and the offset in it.
+@derive(Eq, Show)
+pub struct Segment {
+    pub id: u32
+    /// The object that holds it, or nothing if that is the log object.
+    pub key: str
+    pub len: u64
+    pub crc: u32
+}
+
+pub struct LogObject {
+    pub number: u64
+    pub author: LogAuthor
+    pub segment: Option<Segment>
+    /// The changes in order, as in the journal of a server with a disk.
+    pub entries: Vec<Vec<u8>>
+    /// Where the messages start in the object.
+    pub body_at: u64
+}
+
+pub fn log_key(number: u64) -> str { "log/${padded(number)}" }
+
+/// Twenty digits, so that a listing is in the order of the numbers.
+priv fn padded(number: u64) -> str {
+    let digits = "$number"
+    let out = ""
+    for _ in digits.len()..20 { out.push("0") }
+    out.push(digits)
+    out
+}
+
+pub fn log_number(key: str) -> Option<u64> {
+    if !key.starts_with("log/") || key.len() != 24 { return .None }
+    try { .Some(std.num.parse_u64(key[4..24])?) } catch { _ => .None }
+}
+
+/// Everything of the object but the messages, which follow it if the segment has no key.
+fn encode_log_head(number: u64, author: LogAuthor, segment: Option<Segment>, entries: Vec<Vec<u8>>) -> Vec<u8> {
+    let size: u64 = 128 + author.host.len()
+    for e in entries { size += e.len() + 4 }
+    let w = tailbird_proto.WireWriter.with_capacity(size)
+    w.write_u64(number)
+    w.write_i32(author.node_id)
+    w.write_u64(author.term)
+    w.write_raw(author.nonce)
+    w.write_string(author.host)
+    w.write_i32(author.kafka_port)
+    w.write_i32(author.cluster_port)
+    if segment is .Some(s) {
+        w.write_bool(true)
+        w.write_u32(s.id)
+        w.write_string(s.key)
+        w.write_u64(s.len)
+        w.write_u32(s.crc)
+    } else {
+        w.write_bool(false)
+    }
+    w.write_u32(entries.len().to_u32())
+    for e in entries { w.write_bytes(e) }
+    let head = w.into_vec()
+    let out = std.bytes.Bytes.with_capacity(head.len() + 12)
+    out.push_bytes(LOG_MAGIC)
+    out.push_u32_be(head.len().to_u32())
+    out.push_bytes(head)
+    out.push_u32_be(std.hash.crc32c(head))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Reads log object `number`. Nothing if it is damaged or isn't that one.
+fn decode_log_object(number: u64, data: [u8]) -> Option<LogObject> {
+    if data.len() < 12 || !std.bytes.eq(data[0..4], LOG_MAGIC) { return .None }
+    let len = std.bytes.load_u32_be(data, 4).to_u64()
+    if len > data.len() - 12 { return .None }
+    let head = data[8..8 + len]
+    if std.hash.crc32c(head) != std.bytes.load_u32_be(data, 8 + len) { return .None }
+    let body = data[12 + len..data.len()]
+    try {
+        let r = tailbird_proto.WireReader.new(head)
+        if r.read_u64()? != number { return .None }
+        let author = LogAuthor {
+            node_id: r.read_i32()?
+            term: r.read_u64()?
+            nonce: r.read_raw_vec(NONCE_LEN)?
+            host: r.read_string()?
+            kafka_port: r.read_i32()?
+            cluster_port: r.read_i32()?
+        }
+        let segment: Option<Segment> = .None
+        if r.read_bool()? {
+            let s = Segment { id: r.read_u32()?, key: r.read_string()?, len: r.read_u64()?, crc: r.read_u32()? }
+            if s.key.is_empty() && (s.len != body.len() || std.hash.crc32c(body) != s.crc) { return .None }
+            segment = .Some(s)
+        }
+        let count = r.read_u32()?
+        let entries: Vec<Vec<u8>> = []
+        for _ in 0..count { entries.push(r.read_bytes()?) }
+        .Some(LogObject { number, author, segment, entries, body_at: 12 + len })
+    } catch { tailbird_proto.ProtoError { .. } => .None }
+}
+
+priv fn t_author() -> LogAuthor {
+    LogAuthor { node_id: 3, term: 7, nonce: std.slice.to_vec(b"0123456789abcdef"), host: "a.example", kafka_port: 9092, cluster_port: 9192 }
+}
+
+test "log objects keep their order in a listing" {
+    assert log_key(7) == "log/00000000000000000007"
+    assert log_key(9) < log_key(10) && log_key(99) < log_key(100)
+    assert log_number(log_key(0)) == .Some(0) && log_number(log_key(123456)) == .Some(123456)
+    for other in ["log/7", "data/00000000000000000007", "log/0000000000000000000x", ""] { assert log_number(other) is .None }
+}
+
+test "a log object comes back as it was written, with its messages behind it or elsewhere" {
+    let body = b"some messages"
+    let entries: Vec<Vec<u8>> = [std.slice.to_vec(b"first"), [], std.slice.to_vec(b"third")]
+    let inline = Segment { id: 5, key: "", len: body.len(), crc: std.hash.crc32c(body) }
+    let data = encode_log_head(42, t_author(), .Some(inline.clone()), entries)
+    let head_len = data.len()
+    data.push_bytes(body)
+    let .Some(o) = decode_log_object(42, data) else { return assert false }
+    assert o.number == 42 && o.author == t_author() && o.entries == entries && o.segment == .Some(inline)
+    assert o.body_at == head_len && std.bytes.eq(data[o.body_at..data.len()], body)
+    // another number means that the store gave back the wrong object
+    assert decode_log_object(43, data) is .None
+
+    let apart = Segment { id: 6, key: "data/x", len: 9000000, crc: 1 }
+    let .Some(p) = decode_log_object(1, encode_log_head(1, t_author(), .Some(apart.clone()), entries)) else { return assert false }
+    assert p.segment == .Some(apart)
+    let .Some(q) = decode_log_object(2, encode_log_head(2, t_author(), .None, [])) else { return assert false }
+    assert q.segment is .None && q.entries.len() == 0
+}
+
+test "a log object with any byte changed or missing is refused" {
+    let body = b"messages"
+    let data = encode_log_head(1, t_author(), .Some(Segment { id: 1, key: "", len: body.len(), crc: std.hash.crc32c(body) }), [std.slice.to_vec(b"entry")])
+    data.push_bytes(body)
+    assert decode_log_object(1, data) is .Some(_)
+    for n in 0..data.len() {
+        assert decode_log_object(1, data[0..n]) is .None
+        let bad = data.clone()
+        bad[n] = bad[n] ^ 1
+        assert decode_log_object(1, bad) is .None
+    }
+}
