@@ -140,6 +140,9 @@ pub struct Flight {
     pub object: Vec<u8>
     pub data_key: str
     pub data: Vec<u8>
+    /// The segment with its messages, if there are any, and where they start in the log object.
+    pub segment: Option<u32>
+    pub body_at: u64
     /// How many entries were ever queued up to and with this flight.
     pub queued: u64
 }
@@ -166,7 +169,8 @@ fn MessageLog.take_flight(mut log: MessageLog, number: u64, author: LogAuthor) -
     }
     let object = encode_log_head(number, author, segment, entries)
     log.note_segment(number, segment, object.len())
-    let out = Flight { number: number, object: object, data_key: "", data: [], queued: log.queued }
+    let out = Flight { number: number, object: object, data_key: "", data: [], segment: if segment is .Some(s) { .Some(s.id) } else { .None }, body_at: 0, queued: log.queued }
+    out.body_at = out.object.len()
     if apart {
         if segment is .Some(s) { out.data_key = s.key.clone() }
         out.data = body

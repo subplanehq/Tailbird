@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Runs the tests that need a server against ./tailbird, side by side, each on its own server and empty folder."""
-import concurrent.futures, pathlib, socket, subprocess, sys, tempfile, time
+import concurrent.futures, os, pathlib, socket, subprocess, sys, tempfile, time
+from bucket import Bucket
 
 here = pathlib.Path(__file__).resolve().parent
 TESTS = {  # name: server flags (None: the script starts its own), script, its flags
@@ -11,6 +12,8 @@ TESTS = {  # name: server flags (None: the script starts its own), script, its f
     "compression and admin": ([], "kafka_fuzz_bench.py", ["--port", "{kafka}", "--mode", "interop"]),
     "restarts and full disks": (None, "restart_test.py", ["{kafka}", "{http}", "{folder}"]),
     "TLS and logins": (None, "tls_test.py", ["{kafka}", "{http}", "{folder}"]),
+    "clients, in a bucket": (["--bucket", "s3://box/here", "--s3-endpoint", "{store}", "--flush-ms", "5"], "e2e_kafka_test.py", ["--kafka-port", "{kafka}", "--http-port", "{http}", "--fixed-voters"]),
+    "without a disk": (None, "diskless_test.py", ["{kafka}", "{http}", "{folder}"]),
     "several servers": (None, "cluster_test.py", ["{kafka}", "{http}", "{folder}"]),
 }
 
@@ -40,10 +43,13 @@ def run(test, kafka, http, folder):
     if flags is None:
         r = subprocess.run(command, capture_output=True, text=True, timeout=300)
         return r.returncode == 0, r.stdout + r.stderr
+    if "{store}" in flags:
+        flags = [f.format(store=Bucket().url) for f in flags]
     log = folder / "server.log"
     with log.open("w") as out:
         server = subprocess.Popen([here.parent / "tailbird", "start", "--port", str(kafka), "--http-port", str(http),
-                                   "--data-dir", folder / "data", *flags], stdout=out, stderr=out)
+                                   "--data-dir", folder / "data", *flags], stdout=out, stderr=out,
+                                  env={**os.environ, "AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "a test key"})
     try:
         for _ in range(200):
             if server.poll() is not None or (answers(kafka) and answers(http)):

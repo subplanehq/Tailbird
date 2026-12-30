@@ -59,6 +59,8 @@ priv struct Conn {
     ended: bool
     closing: bool
     secure: Secure
+    /// Answers in order, the first of which waits for messages from the bucket.
+    line: Vec<Filling>
 }
 
 /// `len` bytes of a file that belong before byte `pos` of `tx`.
@@ -108,6 +110,10 @@ pub struct Links {
     pub writer: std.sync.Shared<std.sync.Mutex<LogWriter>>
     pub inboxes: std.sync.Shared<std.sync.Mutex<Inboxes>>
     pub board: std.sync.Shared<std.sync.Mutex<SaveBoard>>
+    /// Only used by a server that keeps its messages in a bucket.
+    pub cache: std.sync.Shared<std.sync.Mutex<SegmentCache>>
+    /// How many blocks the loaders were asked for.
+    pub asked: std.sync.Shared<std.sync.Semaphore>
 }
 
 /// Connections that were accepted and that no worker has taken yet, by worker.
@@ -119,6 +125,7 @@ pub struct Inboxes {
     pub saver: Option<std.sys.Poller>
     /// And this server's part of a cluster.
     pub cluster: Option<Cluster> = .None
+    pub bucket: Option<BucketLog> = .None
 }
 
 /// A new connection, and its TLS handshake or 0.
@@ -145,6 +152,9 @@ pub struct Worker {
     has_saver: bool
     /// In the order of their requests.
     parked: Vec<Parked>
+    in_bucket: bool = false
+    /// Connections with answers that wait for messages from the bucket.
+    lines: Vec<u64> = []
 }
 
 pub fn Worker.new(number: u64, move poller: std.sys.Poller, require_auth: bool, has_saver: bool) -> Worker {
@@ -175,6 +185,7 @@ priv fn conn_new(fd: i32, handshake: u64) -> Conn {
         ended: false
         closing: false
         secure: Secure.new(handshake)
+        line: []
     }
 }
 
@@ -522,7 +533,7 @@ priv fn Worker.settle(mut w: Worker, i: u64, shared: std.sync.Shared<std.sync.Mu
     if !w.conns[i].open { return }
     w.unpin += conn_send(mut w.conns[i])
     w.watch(i)
-    let unsent = w.conns[i].unsent() > 0 || w.conns[i].unsaved > 0
+    let unsent = w.conns[i].unsent() > 0 || w.conns[i].unsaved > 0 || w.conns[i].line.len() > 0
     let idle = w.conns[i].phase is .Ready && !unsent
     let more = w.conns[i].phase is .Ready && w.conns[i].unsent() == 0 && !w.conns[i].closing
         && next_frame(mut w.conns[i]) is .Some(_)
@@ -535,8 +546,14 @@ priv fn Worker.settle(mut w: Worker, i: u64, shared: std.sync.Shared<std.sync.Mu
 }
 
 /// Everything these answers refer to is saved, so they can go out.
-priv fn Worker.answer(mut w: Worker, move answers: Vec<Answer>) needs { std.sys.Fs } {
+priv fn Worker.answer(mut w: Worker, links: Links, move answers: Vec<Answer>) needs { std.sys.Fs } {
     for a in move answers {
+        if w.in_bucket && (a.resp.reads.len() > 0 || w.conns[a.conn].line.len() > 0) {
+            let i = a.conn
+            w.conns[i].line.push(Filling.new(i, move a.resp))
+            if w.conns[i].line.len() == 1 && !w.advance(links, i) { w.lines.push(i) }
+            continue
+        }
         let resp = a.resp
         let has_reads = resp.reads.len() > 0
         // what TLS sends has to be sealed first, so it can't come straight from a file
@@ -562,6 +579,34 @@ priv fn Worker.answer(mut w: Worker, move answers: Vec<Answer>) needs { std.sys.
     }
 }
 
+/// Fills the answers that connection `i` waits for as far as their messages are there. True if none is left.
+priv fn Worker.advance(mut w: Worker, links: Links, i: u64) -> bool {
+    let line = std.mem.take(mut w.conns[i].line)
+    let done: u64 = 0
+    while done < line.len() {
+        let has_reads = line[done].reads.len() > 0
+        let now = std.perf.now_ns()
+        let turn = std.sync.Shared.with_mutex(links.cache, { mut c => c.fill(w.number, mut line[done], now) })
+        if turn.1 > 0 { std.sync.Shared.with(links.asked, { s => s.release(turn.1) }) }
+        if turn.0 is .Missing { break }
+        if has_reads { w.unpin += 1 }
+        encode_prepared_kafka_response_into(line[done].resp, mut w.conns[i].tx)
+        done += 1
+    }
+    for f in move line {
+        if done > 0 { done -= 1 } else { w.conns[i].line.push(move f) }
+    }
+    w.conns[i].line.len() == 0
+}
+
+/// Looks again at the answers that wait for messages from the bucket.
+priv fn Worker.advance_all(mut w: Worker, links: Links) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    for i in std.mem.take(mut w.lines) {
+        if !w.advance(links, i) { w.lines.push(i) }
+        w.settle(i, links.shared)
+    }
+}
+
 /// Answers now if everything up to `target` is saved. If not, the saver is asked to do it.
 priv fn Worker.answer_saved(
     mut w: Worker,
@@ -572,12 +617,12 @@ priv fn Worker.answer_saved(
     move answers: Vec<Answer>,
 ) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     if w.parked.len() == 0 && target <= w.saved {
-        w.answer(move answers)
+        w.answer(links, move answers)
         return
     }
     if !w.has_saver {
         w.saved = save_up_to(links.shared, links.writer, target)
-        w.answer(move answers)
+        w.answer(links, move answers)
         return
     }
     let count = answers.len()
@@ -592,7 +637,7 @@ priv fn Worker.answer_saved(
         w.saved = std.num.max(w.saved, target)
     }
     if w.parked.len() == 0 && target <= w.saved {
-        w.answer(move answers)
+        w.answer(links, move answers)
         return
     }
     for a in answers { w.conns[a.conn].unsaved += 1 }
@@ -625,7 +670,7 @@ priv fn Worker.release_parked(mut w: Worker, links: Links) needs { std.sys.Net, 
             w.conns[a.conn].unsaved -= 1
             touched.push(a.conn)
         }
-        if lost { w.give_up(p.answers) } else { w.answer(move p.answers) }
+        if lost { w.give_up(p.answers) } else { w.answer(links, move p.answers) }
     }
     w.parked = rest
     for i in touched { w.settle(i, links.shared) }
@@ -737,6 +782,7 @@ pub fn Worker.run(
             }
         }
         if w.parked.len() > 0 { w.release_parked(links) }
+        if w.lines.len() > 0 { w.advance_all(links) }
         if w.work.len() > 0 {
             w.round(links, wakers)
             spin_until = std.perf.now_ns() + if w.parked.len() > 0 { SAVE_SPIN_NS } else { SPIN_NS }

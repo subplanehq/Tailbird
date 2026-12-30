@@ -1,0 +1,247 @@
+namespace tailbird_server
+
+// Messages are read from the bucket in blocks, and memory keeps those used last. What the server has just
+// written is there already, so whoever reads along never needs the bucket.
+
+const BLOCK_BYTES: u64 = 262144
+const CACHE_BYTES: u64 = 134217728
+/// Neighboring blocks are loaded together up to this.
+const LOAD_BYTES: u64 = 4194304
+const LOADERS: u64 = 16
+const LOAD_TRIES: u32 = 4
+/// How long a block that couldn't be loaded counts as such, before the next reader tries again.
+const FAILED_NS: u64 = 1000000000
+
+pub struct SegmentCache {
+    blocks: Map<u64, Vec<u8>>
+    /// The blocks from the oldest on, starting at `first`.
+    order: Vec<u64>
+    first: u64
+    bytes: u64
+    budget: u64
+    /// Blocks somebody waits for, until they are there.
+    loading: Map<u64, bool>
+    /// Those of them that no loader has taken yet.
+    wanted: Vec<u64>
+    failed: Map<u64, u64>
+    /// Whether each worker waits for a block.
+    waiting: Vec<bool>
+}
+
+/// An answer that is being filled with messages from the cache.
+pub struct Filling {
+    resp: PreparedKafkaResponse
+    conn: u64
+    reads: Vec<DiskRead>
+    read: u64
+    piece: u64
+    /// How much of this piece is copied.
+    copied: u64
+    out: std.bytes.Bytes
+    failed: bool
+}
+
+pub enum FillTurn { Done, Missing }
+
+pub fn SegmentCache.new(workers: u64, budget: u64) -> SegmentCache {
+    let waiting: Vec<bool> = Vec.with_capacity(workers)
+    for _ in 0..workers { waiting.push(false) }
+    SegmentCache { blocks: Map.new(), order: [], first: 0, bytes: 0, budget: budget, loading: Map.new(), wanted: [], failed: Map.new(), waiting: waiting }
+}
+
+priv fn block_key(segment: u32, block: u64) -> u64 { (segment.to_u64() << 32) | block }
+
+/// Adds a block, and forgets the oldest ones if that is too much.
+fn SegmentCache.add(mut c: SegmentCache, key: u64, move data: Vec<u8>) {
+    let _ = c.loading.remove(key)
+    let _ = c.failed.remove(key)
+    if c.blocks.contains(key) { return }
+    c.bytes += data.len()
+    c.blocks.insert(key, move data)
+    c.order.push(key)
+    while c.bytes > c.budget && c.first + 1 < c.order.len() {
+        if c.blocks.remove(c.order[c.first]) is .Some(old) { c.bytes -= old.len() }
+        c.first += 1
+    }
+    if c.first > 1024 && c.first * 2 > c.order.len() {
+        c.order = std.slice.to_vec(c.order[c.first..c.order.len()])
+        c.first = 0
+    }
+}
+
+/// Adds a whole segment.
+fn SegmentCache.add_segment(mut c: SegmentCache, segment: u32, data: [u8]) {
+    let at: u64 = 0
+    while at < data.len() {
+        c.add(block_key(segment, at / BLOCK_BYTES), std.slice.to_vec(data[at..std.num.min(at + BLOCK_BYTES, data.len())]))
+        at += BLOCK_BYTES
+    }
+}
+
+/// Notes that a block can't be had.
+fn SegmentCache.give_up(mut c: SegmentCache, key: u64, now: u64) {
+    let _ = c.loading.remove(key)
+    c.failed.insert(key, now)
+}
+
+/// Returns the workers to wake, now that something was added or given up.
+fn SegmentCache.release(mut c: SegmentCache) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..c.waiting.len() {
+        if c.waiting[i] {
+            c.waiting[i] = false
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Takes the next blocks to load: neighbors in one segment, as the first key and how many.
+fn SegmentCache.take_wanted(mut c: SegmentCache) -> Option<(u64, u64)> {
+    if c.wanted.len() == 0 { return .None }
+    let count: u64 = 1
+    while count < c.wanted.len() && count * BLOCK_BYTES < LOAD_BYTES && c.wanted[count] == c.wanted[0] + count { count += 1 }
+    let first = c.wanted[0]
+    c.wanted = std.slice.to_vec(c.wanted[count..c.wanted.len()])
+    .Some((first, count))
+}
+
+pub fn Filling.new(conn: u64, move resp: PreparedKafkaResponse) -> Filling {
+    let reads = std.mem.take(mut resp.reads)
+    let out = std.bytes.Bytes.with_capacity(if reads.len() > 0 { pieces_size(reads[0].pieces) } else { 0 })
+    Filling { resp: move resp, conn: conn, reads: reads, read: 0, piece: 0, copied: 0, out: move out, failed: false }
+}
+
+/// Copies what is there. If something is missing, this asks for it, and for everything else that the
+/// answer still needs. The number is how many blocks were asked for.
+fn SegmentCache.fill(mut c: SegmentCache, worker: u64, mut f: Filling, now: u64) -> (FillTurn, u64) {
+    while f.read < f.reads.len() {
+        while f.piece < f.reads[f.read].pieces.len() && !f.failed {
+            let p = f.reads[f.read].pieces[f.piece]
+            if p.len == 0 {
+                f.out.push_bytes(p.raw)
+                f.piece += 1
+                continue
+            }
+            let at = p.at + f.copied
+            let key = block_key(p.fd.to_u32(), at / BLOCK_BYTES)
+            let from = at % BLOCK_BYTES
+            let want = std.num.min(p.len - f.copied, BLOCK_BYTES - from)
+            if c.blocks.get_view(key) is .Some(b) {
+                if from + want > b.len() {
+                    f.failed = true
+                    break
+                }
+                let start = f.out.len() - f.copied
+                f.out.push_bytes(b[from..from + want])
+                f.copied += want
+                if f.copied == p.len {
+                    // they were saved before their offset was known to be final
+                    f.out.put_u64_be(start, p.base_offset.to_u64())
+                    f.copied = 0
+                    f.piece += 1
+                }
+                continue
+            }
+            if c.failed.get_cloned(key) is .Some(when) && now - when < FAILED_NS {
+                f.failed = true
+                break
+            }
+            return (.Missing, c.want_rest(worker, f))
+        }
+        let read = f.read
+        let records = std.bytes.Bytes.into_vec(std.mem.take(mut f.out))
+        let filled: Option<Vec<u8>> = if f.failed { .None } else { .Some(records) }
+        let topic = f.reads[read].topic
+        let partition = f.reads[read].partition
+        set_records(mut f.resp, topic, partition, move filled)
+        f.failed = false
+        f.read += 1
+        f.piece = 0
+        f.copied = 0
+        if f.read < f.reads.len() { f.out = std.bytes.Bytes.with_capacity(pieces_size(f.reads[f.read].pieces)) }
+    }
+    (.Done, 0)
+}
+
+priv fn SegmentCache.want_rest(mut c: SegmentCache, worker: u64, f: Filling) -> u64 {
+    c.waiting[worker] = true
+    let asked: u64 = 0
+    let copied = f.copied
+    let from = f.piece
+    for r in f.read..f.reads.len() {
+        for n in from..f.reads[r].pieces.len() {
+            let p = f.reads[r].pieces[n]
+            if p.len > 0 {
+                for block in (p.at + copied) / BLOCK_BYTES..(p.at + p.len - 1) / BLOCK_BYTES + 1 {
+                    let key = block_key(p.fd.to_u32(), block)
+                    if c.blocks.contains(key) || c.loading.contains(key) { continue }
+                    c.loading.insert(key, true)
+                    c.wanted.push(key)
+                    asked += 1
+                }
+            }
+            copied = 0
+        }
+        from = 0
+    }
+    asked
+}
+
+/// Loads blocks for good. `asked` counts how many were asked for.
+fn run_loader(
+    move shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    move cache: std.sync.Shared<std.sync.Mutex<SegmentCache>>,
+    move asked: std.sync.Shared<std.sync.Semaphore>,
+    place: tailbird_storage.BucketPlace,
+    wakers: Vec<std.sys.Waker>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    defer std.sync.Shared.release_mutex(move shared)
+    defer std.sync.Shared.release_mutex(move cache)
+    defer std.sync.Shared.release(move asked)
+    let client = tailbird_storage.S3Client.new(place)
+    defer client.close()
+    let body = std.bytes.Bytes.new()
+    while true {
+        std.sync.Shared.with(asked, { s => s.acquire(1) })
+        // a neighbor may have been loaded along with an earlier one
+        let .Some(job) = std.sync.Shared.with_mutex(cache, { mut c => c.take_wanted() }) else { continue }
+        let segment = (job.0 >> 32).to_u32()
+        let block = job.0 & 0xffffffff
+        let home = std.sync.Shared.with_mutex(shared, { mut st => st.log.segments.get_cloned(segment) })
+        let ok = false
+        if home is .Some(h) && block * BLOCK_BYTES < h.len {
+            let start = block * BLOCK_BYTES
+            ok = load(mut client, h.key, h.at + start, std.num.min(job.1 * BLOCK_BYTES, h.len - start), mut body)
+        }
+        let now = std.perf.now_ns()
+        let wake = std.sync.Shared.with_mutex(cache, {
+            mut c => {
+                for n in 0..job.1 {
+                    let from = n * BLOCK_BYTES
+                    if ok && from < body.len() {
+                        c.add(job.0 + n, std.slice.to_vec(body.view_range(from, std.num.min(from + BLOCK_BYTES, body.len()))))
+                    } else {
+                        c.give_up(job.0 + n, now)
+                    }
+                }
+                c.release()
+            }
+        })
+        for i in wake { wakers[i].wake() }
+    }
+}
+
+priv fn load(mut c: tailbird_storage.S3Client, key: str, at: u64, len: u64, mut body: std.bytes.Bytes) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+{
+    let pause: i64 = 50
+    for _ in 0..LOAD_TRIES {
+        let got: Option<bool> = try { .Some(c.get(key, at, len, mut body)?) } catch { e => if e.passes() { .None } else { .Some(false) } }
+        if got is .Some(ok) { return ok }
+        let slept = try { std.tasks.sleep(std.time.millis(pause))?; true } catch { std.tasks.Cancelled { .. } => false }
+        if !slept { return false }
+        pause *= 3
+    }
+    false
+}

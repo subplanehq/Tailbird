@@ -246,8 +246,10 @@ fn batch_records(mut state: ServerState, batches: Vec<tailbird_types.StoredBatch
     []
 }
 
+/// The open file with this number. In a bucket it is a segment, and its number is all a reader needs.
 fn ServerState.file_fd(state: ServerState, file: u32) -> i32 {
-    if state.log.on && !state.log.in_bucket { state.log.fds[file.to_u64()] } else { -1 }
+    if state.log.in_bucket { return file.to_i32() }
+    if state.log.on { state.log.fds[file.to_u64()] } else { -1 }
 }
 
 /// Reads batches from disk. They were saved before their offset was known, so it is put in here.
@@ -323,20 +325,25 @@ fn fill_from_disk(mut resp: PreparedKafkaResponse) needs { std.sys.Fs } {
     let reads = std.mem.take(mut resp.reads)
     for r in reads {
         let records: Option<Vec<u8>> = try { .Some(read_pieces(r.pieces)?) } catch { std.sys.IoError { .. } => .None }
-        let failed = records is .None
-        let .Some(body) = std.mem.take(mut resp.response) else { continue }
-        resp.response = .Some(match move body {
-            .Fetch(f) => {
-                if failed { f.responses[r.topic].partitions[r.partition].error_code = ERR_KAFKA_STORAGE_ERROR }
-                f.responses[r.topic].partitions[r.partition].records = records
-                .Fetch(move f)
-            }
-            .ShareFetch(f) => {
-                if failed { f.responses[r.topic].partitions[r.partition].error_code = ERR_KAFKA_STORAGE_ERROR }
-                f.responses[r.topic].partitions[r.partition].records = records
-                .ShareFetch(move f)
-            }
-            other => other
-        })
+        set_records(mut resp, r.topic, r.partition, move records)
     }
+}
+
+/// Puts the messages of one partition into the answer, or an error if they can't be read.
+fn set_records(mut resp: PreparedKafkaResponse, topic: u64, partition: u64, move records: Option<Vec<u8>>) {
+    let failed = records is .None
+    let .Some(body) = std.mem.take(mut resp.response) else { return }
+    resp.response = .Some(match move body {
+        .Fetch(f) => {
+            if failed { f.responses[topic].partitions[partition].error_code = ERR_KAFKA_STORAGE_ERROR }
+            f.responses[topic].partitions[partition].records = records
+            .Fetch(move f)
+        }
+        .ShareFetch(f) => {
+            if failed { f.responses[topic].partitions[partition].error_code = ERR_KAFKA_STORAGE_ERROR }
+            f.responses[topic].partitions[partition].records = records
+            .ShareFetch(move f)
+        }
+        other => other
+    })
 }

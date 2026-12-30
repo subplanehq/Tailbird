@@ -10,7 +10,36 @@ fn say(s: str) -> () needs { std.sys.Stdio } {
 }
 
 pub fn usage_text() -> str {
-    "tailbird - Blood Kafka-compatible broker\n\nusage:\n  tailbird start [--host HOST] [--port 9092] [--http-port 8080] [--data-dir DIR] [--node-id 1] [--durable] [--sasl-user USER:PASS] [--require-auth] [--tls-cert FILE --tls-key FILE] [--cluster NODES --cluster-secret-file FILE]\n  tailbird storage check --bucket s3://NAME/FOLDER [--s3-endpoint URL]\n  tailbird sim [--seeds 100] [--ops 200] [--bug none|ack-before-flush|commit-old-term|drop-idempotence|premature-object-delete|allow-split-brain-commit]\n  tailbird version\n  tailbird help | --help | -h\n\nflags:\n  --sasl-user     a login for Kafka clients, and for the console and its API; repeat it for more\n  --require-auth  refuse Kafka clients and HTTP requests without a login\n  --tls-cert      certificate chain in PEM; with it, both ports accept only TLS 1.3\n  --tls-key       the key of the certificate in PEM, without a password\n  --cluster       every server as ID=HOST:PORT:CLUSTER_PORT, with commas between them: the servers\n                  keep one log together, and clients and servers reach them at these places\n  --cluster-secret-file\n                  a file with the same secret on every server, at least 16 characters\n"
+    "tailbird - Blood Kafka-compatible broker\n\nusage:\n  tailbird start [--host HOST] [--port 9092] [--http-port 8080] [--data-dir DIR] [--node-id 1] [--durable] [--sasl-user USER:PASS] [--require-auth] [--tls-cert FILE --tls-key FILE] [--cluster NODES --cluster-secret-file FILE] [--bucket s3://NAME/FOLDER --s3-endpoint URL --flush-ms 100]\n  tailbird storage check --bucket s3://NAME/FOLDER [--s3-endpoint URL]\n  tailbird sim [--seeds 100] [--ops 200] [--bug none|ack-before-flush|commit-old-term|drop-idempotence|premature-object-delete|allow-split-brain-commit]\n  tailbird version\n  tailbird help | --help | -h\n\nflags:\n  --sasl-user     a login for Kafka clients, and for the console and its API; repeat it for more\n  --require-auth  refuse Kafka clients and HTTP requests without a login\n  --tls-cert      certificate chain in PEM; with it, both ports accept only TLS 1.3\n  --tls-key       the key of the certificate in PEM, without a password\n  --cluster       every server as ID=HOST:PORT:CLUSTER_PORT, with commas between them: the servers\n                  keep one log together, and clients and servers reach them at these places\n  --cluster-secret-file\n                  a file with the same secret on every server, at least 16 characters\n  --bucket        keep everything in this bucket of S3 or a store like it, and nothing on disk. The\n                  keys come from AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, the region from AWS_REGION\n  --s3-endpoint   where the store is, if it isn't Amazon's\n  --flush-ms      how long a write to the bucket waits for more messages\n"
+}
+
+const START_SWITCHES: Vec<str> = ["--durable", "--require-auth"]
+const START_VALUES: Vec<str> = [
+    "--host", "--port", "--kafka-port", "--http-port", "--data-dir", "--node-id", "--sasl-user", "--tls-cert", "--tls-key"
+    "--cluster", "--cluster-secret-file", "--bucket", "--s3-endpoint", "--flush-ms"
+]
+
+/// The first argument of `tailbird start` that means nothing, or lacks its value.
+fn unknown_flag(args: Vec<str>) -> Option<str> {
+    let i: u64 = 1
+    while i < args.len() {
+        if START_VALUES.contains(args[i]) && i + 1 < args.len() {
+            i += 2
+        } else if START_SWITCHES.contains(args[i]) {
+            i += 1
+        } else {
+            return .Some(args[i].clone())
+        }
+    }
+    .None
+}
+
+test "arguments that mean nothing are found" {
+    assert unknown_flag(["start"]) is .None
+    assert unknown_flag(["start", "--durable", "--port", "9092", "--sasl-user", "a:--b"]) is .None
+    assert unknown_flag(["start", "--port", "9092", "--buket", "s3://box"]) == .Some("--buket")
+    assert unknown_flag(["start", "--bucket"]) == .Some("--bucket")
+    assert unknown_flag(["start", "9092"]) == .Some("9092")
 }
 
 fn flag_present(args: Vec<str>, start: u64, flag: str) -> bool {
@@ -124,10 +153,15 @@ test "the list of servers is read, and a wrong one is refused" {
     }
 }
 
-fn cmd_start(args: Vec<str>) -> u8 needs { Cpu, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+fn cmd_start(args: Vec<str>) -> u8 needs { Cpu, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.TlsRoots, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     if flag_present(args, 1, "--help") || flag_present(args, 1, "-h") {
         say(usage_text())
         return 0
+    }
+    if unknown_flag(args) is .Some(flag) {
+        // to go on would mean, for one, that a mistyped --bucket keeps everything in memory
+        say("tailbird server failed: there is no $flag, or it needs a value. See tailbird help\n")
+        return 2
     }
     let host = flag_str(args, 1, "--host", "", "127.0.0.1")
     let http_port = flag_u64(args, 1, "--http-port", "", 8080).to_i32()
@@ -164,6 +198,15 @@ fn cmd_start(args: Vec<str>) -> u8 needs { Cpu, std.sys.Stdio, std.sys.Fs, std.s
         }
     }
     let durable = flag_present(args, 1, "--durable")
+    let options: Option<BucketOptions> = .None
+    if !flag_str(args, 1, "--bucket", "", "").is_empty() {
+        if durable || nodes.len() > 0 {
+            say("tailbird server failed: --bucket keeps everything in the bucket, so it can't go with --durable or --cluster\n")
+            return 2
+        }
+        let .Some(place) = read_bucket(args) else { return 2 }
+        options = .Some(BucketOptions { place: place, flush_ns: flag_u64(args, 1, "--flush-ms", "", 100) * 1000000, host: host.clone() })
+    }
     let require_auth = flag_present(args, 1, "--require-auth")
     let sasl_users = parse_sasl_users(args, 1)
     let config = tailbird_types.ClusterConfig {
@@ -197,12 +240,20 @@ fn cmd_start(args: Vec<str>) -> u8 needs { Cpu, std.sys.Stdio, std.sys.Fs, std.s
     }
     let ok: bool = try {
         let part: Option<Cluster> = .None
+        let bucket: Option<BucketLog> = .None
+        let ports: Option<Ports> = .None
         let state = if nodes.len() > 0 {
             let known = config.clone()
             known.host = advertised
             known.kafka_port = own_port
             let opened = open_cluster(known, ClusterOptions { nodes: nodes, secret: secret })?
             part = .Some(move opened.1)
+            move opened.0
+        } else if options is .Some(o) {
+            // a server that can't get its ports must not push out the one that has them
+            ports = .Some(open_ports(config)?)
+            let opened = open_bucket(config, o)?
+            bucket = .Some(move opened.1)
             move opened.0
         } else if durable {
             ServerState.open_durable(config)?
@@ -220,12 +271,16 @@ fn cmd_start(args: Vec<str>) -> u8 needs { Cpu, std.sys.Stdio, std.sys.Fs, std.s
             c.keep_users(state)
             part = .Some(move c)
         }
-        serve_state(config, move state, move part, server)?
+        let open = if ports is .Some(p) { p } else { open_ports(config)? }
+        serve_state(config, move state, move part, move bucket, open, server)?
         true
     } catch {
         std.sys.IoError { kind: .Invalid, path } => { say("tailbird server failed: $path is damaged or was overwritten, so it was left as it is\n"); false }
         std.sys.IoError { kind: .Exists, path } => { say("tailbird server failed: $path belongs to a cluster, so this server can't use the folder alone, or the other way round\n"); false }
         std.sys.IoError { kind, path } => { say("tailbird server failed: $path: ${kind}\n"); false }
+        OpenError.Store { e } => { say("tailbird server failed: ${e}\n"); false }
+        OpenError.Damaged { number } => { say("tailbird server failed: ${log_key(number)} in the bucket is damaged or from another version, so nothing was changed\n"); false }
+        OpenError.NoRandom => { say("tailbird server failed: the system gave no random bytes\n"); false }
         std.Malformed => { say("tailbird server failed: --host needs an IP address\n"); false }
         std.os.Errno { .. } => { say("tailbird server failed: the system gave no random bytes\n"); false }
     }

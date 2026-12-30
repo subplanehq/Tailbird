@@ -162,6 +162,7 @@ class SuiteConfig:
     kafka_port: int
     http_port: int
     timeout: float
+    fixed_voters: bool = False
 
 
 def encode_uvarint(value: int) -> bytes:
@@ -5267,6 +5268,10 @@ class E2ESuite:
         added = parse_add_raft_voter_v0_response(
             self._kafka_call(API_ADD_RAFT_VOTER, 0, add_request)
         )
+        if self.config.fixed_voters:
+            if added["error_code"] != 42:
+                raise CheckError(f"AddRaftVoter error_code={added['error_code']} (expected 42, as this server has none)")
+            return "refused, as it should be"
         self._expect_ok(added["error_code"], "AddRaftVoter id=2")
         duplicate = parse_add_raft_voter_v0_response(
             self._kafka_call(API_ADD_RAFT_VOTER, 0, add_request)
@@ -5475,6 +5480,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=10.0,
         help="Socket and HTTP timeout in seconds",
     )
+    parser.add_argument("--fixed-voters", action="store_true", help="The server has to refuse new Raft voters")
     args = parser.parse_args(argv)
     if not args.host:
         parser.error("--host must not be empty")
@@ -5493,6 +5499,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         kafka_port=args.kafka_port,
         http_port=args.http_port,
         timeout=args.timeout,
+        fixed_voters=args.fixed_voters,
     )
     print("tailbird end-to-end Kafka & HTTP integration suite")
     print(f"  kafka:   {config.host}:{config.kafka_port}")
