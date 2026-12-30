@@ -848,7 +848,7 @@ priv fn Cluster.accept_callers(mut c: Cluster, listener: i32, mut poller: std.sy
         for i in 0..c.callers.len() { if c.callers[i].fd < 0 { slot = i } }
         if slot >= MAX_CALLERS {
             // whoever has taken longest to prove that it is a server has to go
-            let since = std.u64.MAX
+            let since = std.perf.now_ns() - GRACE_NS
             for i in 0..c.callers.len() {
                 if c.callers[i].id is .None && c.callers[i].since < since {
                     since = c.callers[i].since

@@ -200,14 +200,14 @@ fn run_door(
         loop {
             let raw = try { accept_next(listener, true)? } catch { std.tasks.Cancelled { .. } => -1 }
             if raw < 0 { break }
-            pending = reap_finished_tasks(move pending)
-            if !make_room(guests, pending.len(), MAX_CALLERS) {
-                std.sys.Net.close_quiet(std.os.from_raw(raw))
-                continue
+            let room = false
+            while !room {
+                pending = reap_finished_tasks(move pending)
+                room = make_room(guests, pending.len(), MAX_CALLERS) || !rested()
             }
             let to = next % (wakers.len() - 1)
             next += 1
-            std.sync.Shared.with_mutex(guests, { mut g => g.waiting.push(raw) })
+            std.sync.Shared.with_mutex(guests, { mut g => g.enter(raw) })
             pending.push_linear(fork { let_in(raw, to, shared.share(), switch.share(), inboxes.share(), writer.share(), board.share(), wakers, feed_waker.share(), guests.share()) })
         }
         pending.drain_with({ move t => std.tasks.Task.cancel(move t) })
@@ -276,7 +276,7 @@ fn run_caller(
         let .Some(call) = job else { continue }
         let to = std.sync.Shared.with_mutex(shared, { mut st => (st.leader_node(), st.broker.token_secret.clone()) })
         let seat: Option<LinkSeat> = .None
-        if to.0 is .Some(node) && call_server(node, to.1, .Pipe { user: call.user.clone(), host: call.host.clone() }) is .Open(s) { seat = .Some(move s) }
+        if to.0 is .Some(node) && reach_server(node, to.1, .Pipe { user: call.user.clone(), host: call.host.clone() }) is .Open(s) { seat = .Some(move s) }
         std.sync.Shared.with_mutex(inboxes, { mut b => b.pipes[call.worker].push(PipeReady { conn: call.conn, serial: call.serial, seat: move seat }) })
         wakers[call.worker].wake()
     }

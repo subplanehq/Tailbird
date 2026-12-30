@@ -11,6 +11,8 @@ namespace tailbird_server
 const LINK_FRAME: u64 = 1048576
 const MAX_LINK_FRAME: u64 = 134217728
 const LINK_WAIT_NS: u64 = 1500000000
+/// How long to call again while a server hangs up at once.
+const CROWD_NS: u64 = 500000000
 /// How long the leader may take to answer an HTTP request.
 const WEB_WAIT_NS: u64 = 30000000000
 const HELLO_BYTES: u64 = 4096
@@ -244,10 +246,23 @@ fn call_server(node: ClusterNode, secret: [u8], hello: LinkHello) -> CallTurn ne
     .Silent
 }
 
+/// Calls another server again if it hung up at once: strangers may have crowded its port.
+fn reach_server(node: ClusterNode, secret: [u8], hello: LinkHello) -> CallTurn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random } {
+    let until = std.perf.now_ns() + CROWD_NS
+    for _ in 0..5 {
+        match call_server(node, secret, hello) {
+            .Open(seat) => { return .Open(move seat) }
+            .Refused => { return .Refused }
+            .Silent => { if std.perf.now_ns() >= until { return .Silent } }
+        }
+    }
+    .Silent
+}
+
 /// Has the leader answer an HTTP request. Without a result it couldn't be reached, or nobody knows what
 /// became of it.
 fn ask_web(leader: ClusterNode, secret: [u8], user: Option<str>, request: [u8]) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random } {
-    let .Open(seat) = call_server(leader, secret, .Web { user: user.clone() }) else { return .None }
+    let .Open(seat) = reach_server(leader, secret, .Web { user: user.clone() }) else { return .None }
     let fd = std.os.from_raw(seat.fd)
     defer std.sys.Net.close_quiet(move fd)
     let out = std.bytes.Bytes.with_capacity(request.len() + 64)

@@ -22,22 +22,28 @@ const SINK_NS: u64 = 2000000000
 /// Each HTTP connection has a thread, so there can't be more of them.
 const MAX_WEB_CONNECTIONS: u64 = 128
 
-/// The connections that a server waits for, the longest one first: when there are too many, that one has to go.
-pub struct Guests { waiting: Vec<i32> = [] }
+/// Whoever came may stay this long, however many others there are.
+const GRACE_NS: u64 = 200000000
+
+/// The connections that a server waits for and since when, the longest one first: when there are too many,
+/// that one has to go.
+pub struct Guests { waiting: Vec<(i32, u64)> = [] }
+
+fn Guests.enter(mut g: Guests, fd: i32) { g.waiting.push((fd, std.perf.now_ns())) }
 
 fn Guests.leave(mut g: Guests, fd: i32) {
-    let rest: Vec<i32> = []
-    for other in g.waiting { if other != fd { rest.push(other) } }
+    let rest: Vec<(i32, u64)> = []
+    for other in g.waiting { if other.0 != fd { rest.push(other) } }
     g.waiting = rest
 }
 
-/// Makes room for one more connection if there are `count` already. False means that there is none.
+/// Makes room for one more connection if there are `count` already. False means that there is none yet.
 fn make_room(guests: std.sync.Shared<std.sync.Mutex<Guests>>, count: u64, most: u64) -> bool needs { Kernel } {
     if count < most { return true }
     // whoever closes a socket takes it off the list first, so this can't be another one by now
-    std.sync.Shared.with_mutex(guests, { mut g => if g.waiting.len() > 0 {
-        cut_off(g.waiting[0])
-        g.leave(g.waiting[0])
+    std.sync.Shared.with_mutex(guests, { mut g => if g.waiting.len() > 0 && std.perf.now_ns() - g.waiting[0].1 >= GRACE_NS {
+        cut_off(g.waiting[0].0)
+        g.leave(g.waiting[0].0)
     } })
     // threads that have to go need a moment
     count < most + most / 4
@@ -335,7 +341,7 @@ pub fn handle_http_connection(
             waits = true
             since = std.perf.now_ns()
             part = 0
-            std.sync.Shared.with_mutex(guests, { mut g => g.waiting.push(raw_fd) })
+            std.sync.Shared.with_mutex(guests, { mut g => g.enter(raw_fd) })
         }
         if rx.len() > 0 && part == 0 { part = std.perf.now_ns() }
         if recv_chunk(fd, mut poller, mut secure, mut rx, 8192, since, part) == 0 {
@@ -365,6 +371,11 @@ fn reap_finished_tasks(
         }
     }
     live
+}
+
+/// Waits a little until some connections have ended. False if the server ends.
+fn rested() -> bool needs { std.tasks.Tasks } {
+    try { std.tasks.sleep(std.time.millis(5))?; true } catch { std.tasks.Cancelled { .. } => false }
 }
 
 /// Accepts connections for good. When the system is out of descriptors, it waits for some to close.
@@ -412,10 +423,10 @@ fn http_accept_loop(
         loop {
             let raw = try { accept_next(listener, false)? } catch { std.tasks.Cancelled { .. } => -1 }
             if raw < 0 { break }
-            pending = reap_finished_tasks(move pending)
-            if !make_room(guests, pending.len(), MAX_WEB_CONNECTIONS) {
-                std.sys.Net.close_quiet(std.os.from_raw(raw))
-                continue
+            let room = false
+            while !room {
+                pending = reap_finished_tasks(move pending)
+                room = make_room(guests, pending.len(), MAX_WEB_CONNECTIONS) || !rested()
             }
             let .Some(handshake) = begin_secure(server, raw) else { continue }
             pending.push_linear(fork { handle_http_connection(shared.share(), writer.share(), board.share(), raw, Secure.new(handshake), wakers, guests.share()) })
@@ -476,9 +487,10 @@ pub struct Ports {
 
 pub fn open_ports(config: tailbird_types.ClusterConfig) -> Ports needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
     let options = std.sys.ListenOptions {}
-    let kafka = std.sys.Net.listen(parse_bind_addr(config.host, config.kafka_port)?, options)?
-    errdefer std.sys.Net.close_quiet(move kafka)
+    // whoever reaches the first port of a server that starts expects the other one to be there
     let http = std.sys.Net.listen(parse_bind_addr(config.host, config.http_port)?, options)?
+    errdefer std.sys.Net.close_quiet(move http)
+    let kafka = std.sys.Net.listen(parse_bind_addr(config.host, config.kafka_port)?, options)?
     Ports { kafka: std.os.into_raw(move kafka), http: std.os.into_raw(move http) }
 }
 
