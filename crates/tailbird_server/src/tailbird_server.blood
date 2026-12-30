@@ -473,6 +473,8 @@ fn replay_journal_payload(mut state: ServerState, payload: [u8], at: u64) -> boo
         if tag == 24 {
             let len = r.read_i32()?.to_u64()
             state.broker.next_place = tailbird_types.BatchPlace { file: r.read_u32()?, at: r.read_u64()?, len: len }
+            // in a crate, every batch starts with 0
+            if state.broker.next_place.file >= SHIPPED { state.broker.next_place.base_offset = 0 }
         } else {
             records_data = r.read_bytes()?
             state.broker.next_place = tailbird_types.BatchPlace {
@@ -665,6 +667,10 @@ fn replay_journal_payload(mut state: ServerState, payload: [u8], at: u64) -> boo
         } else {
             let _ = state.broker.end_txn(tid, pid, epoch, r.read_bool()?)
         }
+    } else if tag == 27 {
+        let number = r.read_u32()?
+        let key = r.read_string()?
+        state.log.add_shipped(number, key, r.read_u64()?)
     } else if tag == 25 || tag == 26 {
         try {
             if tag == 25 {

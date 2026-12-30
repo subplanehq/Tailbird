@@ -52,7 +52,7 @@ store = RealBucket() if s0 else Bucket()
 near = store.at if s0 else lambda i: store
 flags = ["--cleanup-ms", "300"]
 nodes = [Node(near(i), f"n{i}-0", *flags) for i in range(int(count))]
-nodes[0].ask(API_CREATE_TOPICS, 5, encode_create_topics_request([("t", 4, 1), ("once", 1, 1)]), parse_create_topics_response)
+nodes[0].ask(API_CREATE_TOPICS, 5, encode_create_topics_request([("t", 4, 1), ("once", 1, 1), ("heavy", 1, 1)]), parse_create_topics_response)
 end, lock = threading.Event(), threading.Lock()
 confirmed, seen, waits, problems = [{} for _ in range(4)], [{} for _ in range(4)], [], []
 
@@ -95,6 +95,28 @@ def sender(n):
     forever(work)
 
 
+heavy, batches = {}, [(v, build_record_batch([(None, v)])) for v in (b"%d" % i * 900_000 for i in range(5))]
+
+
+def heavy_sender(n):
+    """Sends large messages in bursts. While it does, the servers upload what they get themselves."""
+    state = {"i": n}
+
+    def work(c):
+        if time.monotonic() % 4 > 1.5:
+            return time.sleep(0.05)
+        state["i"] += 1
+        value, batch = batches[state["i"] % len(batches)]
+        (part,) = parse_produce_response(c.request(API_PRODUCE, 9, encode_produce_request("heavy", 0, batch)))[0]
+        if part["error_code"]:
+            return time.sleep(0.02)
+        with lock:
+            assert part["base_offset"] not in heavy, f"offset {part['base_offset']} was confirmed twice"
+            heavy[part["base_offset"]] = value
+        time.sleep(0.01)
+    forever(work)
+
+
 def once_sender():
     """Sends numbered messages as an idempotent producer, and repeats each until it is confirmed."""
     state = {"i": 0, "id": None}
@@ -130,7 +152,7 @@ def reader(p):
 
 
 once = []
-threads = [threading.Thread(target=sender, args=(n,)) for n in range(12)] + [threading.Thread(target=reader, args=(n % 4,)) for n in range(8)] + [threading.Thread(target=once_sender)]
+threads = [threading.Thread(target=sender, args=(n,)) for n in range(12)] + [threading.Thread(target=reader, args=(n % 4,)) for n in range(8)] + [threading.Thread(target=once_sender)] + [threading.Thread(target=heavy_sender, args=(n,)) for n in range(8)]
 for t in threads:
     t.start()
 events, until, births = collections.Counter(), time.monotonic() + float(seconds), 0
@@ -205,11 +227,14 @@ for p in range(4):
     lost = [o for o, v in confirmed[p].items() if all_nodes[0].get(o) != v]
     assert not lost, f"{len(lost)} confirmed messages are lost or changed: {lost[:5]}"
     assert seen[p].items() <= all_nodes[0].items(), "somebody read a message that is gone"
+got = everything(random.choice(nodes), "heavy", 0)
+assert all(got.get(o) == v for o, v in heavy.items()), "a large message is lost or changed"
 got = list(everything(nodes[0], "once", 0).values())
 assert got[:once[0]] == [b"%d" % i for i in range(once[0])] and len(got) <= once[0] + 1, "a repeated message is there twice, or one is missing"
 assert not problems, problems
 waits.sort()
-print(f"ok: {sum(map(len, confirmed))} messages confirmed, {sum(map(len, seen))} read, {once[0]} sent exactly once; events: {dict(events)}; "
+print(f"ok: {sum(map(len, confirmed))} messages confirmed, {sum(map(len, seen))} read, {once[0]} sent exactly once, {len(heavy)} large ones; "
+      + ("" if s0 else f"objects uploaded by servers that don't lead: {len({k for _, k, _ in store.log if re.match('here/data/[0-9a-f]+-s', k)})}; ") + f"events: {dict(events)}; "
       f"wait for a confirmation: median {waits[len(waits) // 2] * 1000:.0f} ms, longest {waits[-1]:.1f} s")
 for process in started:
     if process.poll() is None:

@@ -28,6 +28,8 @@ TESTS = {  # name: server flags (None: the script starts its own), script, its f
         "the_client_suite_passes_through_a_follower", "followers_outlive_clean_ups", "large_sends_go_out_in_parts"]),
     "one bucket, takeovers": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], ["the_leader_dies_under_load", "a_silent_leader_is_replaced_and_follows"]),
     "one bucket, outages": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], ["an_outage_of_the_store_passes", "a_server_waits_for_a_store_that_is_not_ready"]),
+    "one bucket, busy servers": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], [
+        "one_request_may_be_as_large_as_in_kafka", "a_busy_server_uploads_for_its_clients", "the_client_suite_passes_through_a_busy_follower"]),
     "one bucket, crashes at random": (None, "chaos.py", ["8", "3", "{folder}", str(here.parent / "tailbird")]),
     "several servers": (None, "cluster_test.py", ["{kafka}", "{http}", "{folder}"]),
 }

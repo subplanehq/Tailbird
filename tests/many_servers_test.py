@@ -424,6 +424,43 @@ def large_sends_go_out_in_parts():
     stop(nodes[1:])
 
 
+class pressed:
+    """Keeps a server so busy that it uploads what its clients send itself."""
+
+    def __init__(self, store, node):
+        self.store, self.node, self.end = store, node, threading.Event()
+        self.before = set(self.crates())
+        self.threads = [threading.Thread(target=self.send) for _ in range(3)]
+
+    def crates(self):
+        return [k for _, k, _ in list(self.store.log) if re.match("here/data/[0-9a-f]+-s", k)]
+
+    def send(self):
+        batch = build_record_batch([(None, b"p" * 900_000)])
+        while not self.end.is_set():
+            c = KafkaClient("127.0.0.1", self.node.port, 10)
+            try:
+                c.connect()
+                while not self.end.is_set():
+                    c.request(API_PRODUCE, 9, encode_produce_request("pressure", 0, batch))
+                    time.sleep(0.005)
+            except (KafkaTransportError, OSError):
+                time.sleep(0.02)
+            finally:
+                c.close()
+
+    def __enter__(self):
+        for t in self.threads:
+            t.start()
+        wait_for(lambda: len(set(self.crates()) - self.before) > 3, "the server doesn't upload anything itself")
+        return self
+
+    def __exit__(self, *_):
+        self.end.set()
+        for t in self.threads:
+            t.join()
+
+
 def followers_outlive_clean_ups():
     """Objects are put together and deleted while others read, and one of them misses all of it."""
     store = Bucket()
@@ -448,9 +485,107 @@ def followers_outlive_clean_ups():
     stop(nodes)
 
 
+def one_request_may_be_as_large_as_in_kafka():
+    store = Bucket()
+    nodes = group(store, "f1", "f2")
+    nodes[0].ask(API_CREATE_TOPICS, 5, encode_create_topics_request([("t", 30, 1)]), parse_create_topics_response)
+    batch = build_record_batch([(None, b"x" * 1_000_000)])
+    w = Writer().compact_nullable_string(None).i16(-1).i32(5000).compact_array_len(1).compact_string("t").compact_array_len(30)
+    for p in range(30):
+        w.i32(p).compact_nullable_bytes(batch).tags()
+    body = w.tags().tags().to_bytes()
+    for turn, n in enumerate((nodes[0], nodes[1], nodes[1])):  # the last one finds the server busy, which then uploads it itself
+        parts = parse_produce_response(n.client.request(API_PRODUCE, 9, body))[0]
+        assert [(p["partition"], p["error_code"], p["base_offset"]) for p in parts] == [(p, 0, turn) for p in range(30)], parts
+        time.sleep(0.1)
+    stop(nodes)
+
+
+def a_busy_server_uploads_for_its_clients():
+    """What its clients send arrives once and in order, also while leaders die and objects are deleted."""
+    store = Bucket()
+    store.delay = 0.003
+    nodes = [Node(store, name, "--cleanup-ms", "50") for name in ("u1", "u2", "u3")]
+    nodes[0].create("t")
+    nodes[0].create("pressure")
+    want, kept, busy = [], {}, nodes[2]
+    ids = lambda: busy.ask(API_INIT_PRODUCER_ID, 4, encode_init_producer_id_request(None), parse_init_producer_id_response)
+
+    def fill(count):
+        """Small and large ones, one after the other without waiting, so they only stay in order if the server keeps it."""
+        c = KafkaClient("127.0.0.1", busy.port, 20)
+        c.connect()
+        asked, unsure = [], []
+        for i in range(count):
+            value = b"%d " % len(want + unsure) * (20_000 if i % 7 == 0 else 5)
+            c.send(API_PRODUCE, 9, encode_produce_request("t", 0, build_record_batch([(None, value)]), acks=0 if i % 5 == 1 else -1))
+            unsure.append(value)
+            if i % 5 != 1:
+                asked.append(c._correlation_id)
+        for id in asked:
+            answer = c._recv_exact(int.from_bytes(c._recv_exact(4), "big"))
+            assert int.from_bytes(answer[:4], "big") == id, "answers came in another order"
+        want.extend(unsure)
+        c.close()
+
+    with pressed(store, busy) as p:
+        for _ in range(8):
+            fill(40)
+        for n in nodes:
+            wait_for(lambda: values(n) == want, f"{n.name} has something else")
+        # sent twice with one number, it is there once
+        numbers = ids()
+        for error in (0, 46):  # clients take the second one for a success
+            batch = build_record_batch([(None, b"once")], producer_id=numbers["producer_id"], producer_epoch=numbers["producer_epoch"], base_sequence=0)
+            (part,) = parse_produce_response(busy.client.request(API_PRODUCE, 9, encode_produce_request("t", 0, batch)))[0]
+            assert (part["error_code"], part["base_offset"]) == (error, len(want)), part
+        want.append(b"once")
+        # what is damaged is refused, and what follows is not
+        damaged = bytearray(build_record_batch([(None, b"damaged")]))
+        damaged[-3] ^= 1
+        (part,) = parse_produce_response(busy.client.request(API_PRODUCE, 9, encode_produce_request("t", 0, bytes(damaged))))[0]
+        assert part["error_code"] == 2, part
+        fill(20)
+        for victim in (nodes[0], None):
+            victim = victim or next(n for n in nodes[1:] if n.leads())
+            if victim is busy:
+                break
+            confirmed = list(want)
+            victim.process.kill()
+            victim.process.wait()
+            alive = [n for n in nodes if n.process.poll() is None]
+            wait_for(lambda: any(n.leads() for n in alive), "nobody took over")
+            wait_for(lambda: values(busy) == confirmed, "a confirmed message is lost or changed")
+            wait_for(busy.answers, "the server doesn't answer any more")
+            fill(20)
+            if len(alive) == 1:
+                break
+    alive = [n for n in nodes if n.process.poll() is None]
+    for n in alive:
+        wait_for(lambda: values(n) == want, f"{n.name} has something else")
+    # crates that never got into the log are deleted in the end
+    wait_for(lambda: len(set(p.crates()) & set(store.keys("here/data/"))) < len(set(p.crates())), "no crate was ever deleted")
+    stop(alive)
+
+
+def the_client_suite_passes_through_a_busy_follower():
+    store = Bucket()
+    nodes = [Node(store, "b1", "--node-id", "1"), Node(store, "b2")]
+    nodes[0].create("pressure")
+    with pressed(store, nodes[1]) as p:
+        client_suite(nodes)
+        assert len(set(p.crates()) - p.before) > 10, "the server wasn't busy"
+    stop(nodes)
+
+
 def the_client_suite_passes_through_a_follower():
     store = Bucket()
     nodes = [Node(store, "e1", "--node-id", "1"), Node(store, "e2")]  # the suite asks about server 1
+    client_suite(nodes)
+    stop(nodes)
+
+
+def client_suite(nodes):
     assert nodes[0].leads() and not nodes[1].leads()
     here = os.path.dirname(os.path.abspath(__file__))
     r = subprocess.run([sys.executable, "-B", f"{here}/e2e_kafka_test.py", "--kafka-port", str(nodes[1].port), "--http-port", str(nodes[1].web), "--fixed-voters"],
@@ -458,13 +593,13 @@ def the_client_suite_passes_through_a_follower():
     # the suite takes the server it talks to for server 1, which is the leader here, so one address differs
     failed = [l for l in r.stdout.splitlines() if re.match(r" *\d+  FAIL ", l) and "DescribeQuorum node 1 listeners" not in l]
     assert " checks, " in r.stdout and not failed, "\n".join(failed) or r.stdout[-1000:] + r.stderr[-1000:]
-    stop(nodes)
 
 
 if __name__ == "__main__":
     failed = run_tests(every_server_takes_everything, partitions_are_spread_over_the_servers, answers_keep_their_order, the_leader_dies_under_load,
                        a_silent_leader_is_replaced_and_follows, many_start_at_once_and_one_leads, logins_and_rights_hold_on_every_server,
                        strangers_get_nothing, the_web_side_is_the_same_everywhere, two_servers_with_one_number_are_refused, an_outage_of_the_store_passes, a_server_waits_for_a_store_that_is_not_ready, large_sends_go_out_in_parts, followers_outlive_clean_ups,
+                       one_request_may_be_as_large_as_in_kafka, a_busy_server_uploads_for_its_clients, the_client_suite_passes_through_a_busy_follower,
                        the_client_suite_passes_through_a_follower)
     for process in started:
         if process.poll() is None:

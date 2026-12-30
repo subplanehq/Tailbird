@@ -105,7 +105,7 @@ priv fn save_soon(board: std.sync.Shared<std.sync.Mutex<SaveBoard>>, wakers: Vec
 }
 
 /// Changes the state as the log will say.
-priv fn ServerState.apply_and_persist(mut state: ServerState, payload: Vec<u8>) {
+fn ServerState.apply_and_persist(mut state: ServerState, payload: Vec<u8>) {
     let _ = try { replay_journal_payload(mut state, payload, 0)? } catch { tailbird_proto.ProtoError { .. } => false }
     journal_persist(mut state, payload)
 }
@@ -115,7 +115,9 @@ fn ServerState.forget_old(mut state: ServerState, now_ms: i64) {
 }
 
 /// Whether what is in this segment is safely in the bucket.
-priv fn MessageLog.is_saved(log: MessageLog, segment: u32) -> bool { segment >= MERGED || segment < log.saved_segment }
+priv fn MessageLog.is_saved(log: MessageLog, segment: u32) -> bool {
+    segment >= MERGED || (if segment >= SHIPPED { segment - SHIPPED < log.saved_shipments } else { segment < log.saved_segment })
+}
 
 /// Drops the segments that were empty in the last round and still are. In between, the answers that were
 /// being read from them have gone out.
@@ -139,7 +141,11 @@ fn ServerState.drop_empty(mut state: ServerState, mut empty: Map<u32, bool>) {
 
 fn MessageLog.drop_segments(mut log: MessageLog, ids: Vec<u8>) fails { std.Malformed } {
     let r = tailbird_broker.StateReader.new(ids.clone())
-    for _ in 0..r.count()? { let _ = log.segments.remove(r.u64()?.to_u32()) }
+    for _ in 0..r.count()? {
+        let id = r.u64()?.to_u32()
+        if id >= SHIPPED && id < MERGED && log.segments.get_cloned(id) is .Some(h) { log.seal(h.key) }
+        let _ = log.segments.remove(id)
+    }
 }
 
 /// What goes into a new segment, in this order, and the homes of the segments it comes from.
@@ -252,15 +258,27 @@ priv fn Janitor.sweep(mut j: Janitor, mut c: tailbird_storage.S3Client, shared: 
     if look.1 != j.author.term { return true }
     let from = look.0
     if !log_is_ours(mut c, from, j.author)? { return false }
-    let needed: Map<str, bool> = Map.new()
-    std.sync.Shared.with_mutex(shared, { mut st => { for h in st.log.segments.values_view() { needed.insert(h.key.clone(), true) } } })
+    let gone: Vec<str> = []
     let unused: Map<str, u64> = Map.new()
-    for key in found {
-        if needed.contains(key) { continue }
-        let since = j.unused.get_cloned(key) ?? j.round
-        if j.round - since >= GRACE_ROUNDS { c.delete(key)? } else { unused.insert(key.clone(), since) }
-    }
+    std.sync.Shared.with_mutex(shared, {
+        mut st => {
+            let needed: Map<str, bool> = Map.new()
+            for h in st.log.segments.values_view() { needed.insert(h.key.clone(), true) }
+            for key in found {
+                if needed.contains(key) { continue }
+                let since = j.unused.get_cloned(key) ?? j.round
+                if j.round - since >= GRACE_ROUNDS {
+                    // no server may bring it into the log any more
+                    st.log.seal(key)
+                    gone.push(key.clone())
+                } else {
+                    unused.insert(key.clone(), since)
+                }
+            }
+        }
+    })
     j.unused = unused
+    for key in gone { c.delete(key)? }
     true
 }
 

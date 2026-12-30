@@ -2366,7 +2366,7 @@ priv fn produce_plain_in_topic(
         return produce_error(tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION)
     }
     let max_msg = tstate.config.max_message_bytes
-    if max_msg > 0 && batch_bytes.len() > max_msg.to_u64() {
+    if max_msg > 0 && std.num.max(batch_bytes.len(), place.len) > max_msg.to_u64() {
         return produce_error(tailbird_types.ERR_MESSAGE_TOO_LARGE)
     }
     let pidx = partition.to_u64()
@@ -2432,7 +2432,7 @@ priv fn produce_in_topic(
         return produce_error(tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION)
     }
     let max_msg = tstate.config.max_message_bytes
-    if max_msg > 0 && batch_bytes.len() > max_msg.to_u64() {
+    if max_msg > 0 && std.num.max(batch_bytes.len(), place.len) > max_msg.to_u64() {
         return produce_error(tailbird_types.ERR_MESSAGE_TOO_LARGE)
     }
     let pidx = partition.to_u64()

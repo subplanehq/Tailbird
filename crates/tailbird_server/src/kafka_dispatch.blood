@@ -30,7 +30,7 @@ pub struct PreparedKafkaResponse {
     pub reads: Vec<DiskRead> = []
 }
 
-@derive(Copy)
+@derive(Copy, Eq, Show)
 pub struct BatchInfo {
     pub records_count: i32
     pub attributes: i16
@@ -79,6 +79,8 @@ pub struct PreparedKafkaFrame {
     pub produce_slices: Vec<Option<Vec<tailbird_proto.BatchSlice>>>
     pub fallback: Option<Box<PreparedKafkaResponse>>
     pub fast: FastPreparedFrame
+    /// From another server, for its client.
+    pub shipped: Option<ShippedRequest> = .None
 }
 
 const ERR_LEADER_NOT_AVAILABLE: i16 = 5
@@ -928,10 +930,23 @@ fn produce_and_persist_batch(
     batch: BatchInfo,
     has_txn_id: bool,
 ) -> tailbird_broker.ProduceResult {
+    produce_and_persist_at(mut state, topic, partition, move records_data, tailbird_types.BatchPlace {}, batch, has_txn_id)
+}
+
+/// The same for a batch that may be saved at `there` already. Then `records_data` is empty.
+fn produce_and_persist_at(
+    mut state: ServerState,
+    topic: str,
+    partition: i32,
+    move records_data: Vec<u8>,
+    there: tailbird_types.BatchPlace,
+    batch: BatchInfo,
+    has_txn_id: bool,
+) -> tailbird_broker.ProduceResult {
     let record_count: u32 = if batch.records_count > 0 { batch.records_count.to_u32() } else { 0 }
     let is_txn: bool = has_txn_id || ((batch.attributes & 0x10) != 0)
     let head: Vec<u8> = []
-    let len = records_data.len()
+    let len = if there.len > 0 { there.len } else { records_data.len() }
     if state.log.on {
         if state.log.durable {
             head = journal_produce_head(
@@ -947,7 +962,7 @@ fn produce_and_persist_batch(
                 len,
             )
         }
-        state.broker.next_place = state.log.next_place(head.len(), len)
+        state.broker.next_place = if there.len > 0 { there } else { state.log.next_place(head.len(), len) }
         if state.log.in_bucket { add_place(mut head, state.broker.next_place) }
     }
     let r = state.broker.produce(
@@ -974,7 +989,7 @@ fn produce_and_persist_batch(
         if state.log.on {
             // clients get these bytes as they are on disk
             let i: u64 = 0
-            while i < 8 && i < len {
+            while i < 8 && i < records_data.len() {
                 records_data[i] = ((r.base_offset.to_u64() >> (56 - 8 * i)) & 255).to_u8()
                 i += 1
             }

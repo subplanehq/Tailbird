@@ -1,0 +1,540 @@
+namespace tailbird_server
+
+// Under load, a server that doesn't lead uploads the messages of its clients itself. It gathers them in
+// a crate, which becomes an object, and then tells the leader only what the batches are and where. So
+// the leader's network and processor carry little more than the order of the log.
+//
+// Nobody else knows an object before the leader has put it into the log. The leader takes it only in the
+// term it was packed for, and never after it began to delete it: `MessageLog.sealed` holds up to which
+// crate of a server that may have happened.
+
+/// The number of these requests, which only servers send each other. Kafka has none below 0.
+const SHIP_KEY: i16 = -17 // 255, 239
+/// Segments that other servers uploaded have numbers from here on, up to `MERGED`.
+const SHIPPED: u32 = 536870912
+/// Below this many bytes in the time of a flush, whole messages go to the leader: they fit into its log
+/// object, which is one request less.
+const SHIP_FROM: u64 = 524288
+const SHIP_WINDOW_NS: u64 = 50000000
+/// After this long, an upload is given up, and for a while the leader gets everything.
+const SHIP_GIVE_UP_NS: u64 = 3000000000
+const SHIP_REST_NS: u64 = 5000000000
+/// So much may be on its way.
+const MAX_SHIPPING_BYTES: u64 = 268435456
+/// Uploaded crates stay in memory for readers until the log says which segment they are.
+const MAX_KEPT_BYTES: u64 = 67108864
+/// How many crates back a request may wait for its own.
+const SHIP_MEMORY: u64 = 4096
+
+/// A batch without its messages: where they are in the crate.
+@derive(Eq, Show)
+pub struct ShippedBatch {
+    batch: BatchInfo
+    at: u64
+    len: u64
+}
+
+@derive(Eq, Show)
+pub struct ShippedPartition {
+    index: i32
+    /// None if what the client sent is damaged.
+    batches: Option<Vec<ShippedBatch>>
+}
+
+@derive(Eq, Show)
+pub struct ShippedTopic {
+    name: str
+    partitions: Vec<ShippedPartition>
+}
+
+/// A request to store messages that are in the bucket already.
+@derive(Eq, Show)
+pub struct ShippedRequest {
+    key: str
+    term: u64
+    len: u64
+    correlation_id: i32
+    api_version: i16
+    client_id: str
+    acks: i16
+    in_transaction: bool
+    topics: Vec<ShippedTopic>
+}
+
+/// What a client sent, and the messages apart from it.
+pub struct Parcel {
+    request: ShippedRequest
+    data: Vec<Vec<u8>>
+}
+
+fn shipped_key(nonce: Vec<u8>, term: u64, number: u64) -> str { "data/${tailbird_storage.hex(nonce)}-s${term}-${padded(number)}" }
+
+/// Whose crate this object is, and which, if it is one.
+fn crate_of(key: str) -> Option<(str, u64)> {
+    if key.len() < 60 || !key.starts_with("data/") || key[37..39] != "-s" { return .None }
+    try { .Some((key[0..37].clone(), std.num.parse_u64(key[key.len() - 20..key.len()])?)) } catch { _ => .None }
+}
+
+/// The same for messages that start at `at` in a crate for the leader of `term`.
+fn ShippedRequest.moved(r: ShippedRequest, at: u64, term: u64) -> ShippedRequest {
+    let out = r.clone()
+    out.term = term
+    for t in 0..out.topics.len() {
+        for p in 0..out.topics[t].partitions.len() {
+            if out.topics[t].partitions[p].batches is .Some(batches) {
+                let moved: Vec<ShippedBatch> = Vec.with_capacity(batches.len())
+                for b in batches { moved.push(ShippedBatch { batch: b.batch, at: b.at + at, len: b.len }) }
+                out.topics[t].partitions[p].batches = .Some(moved)
+            }
+        }
+    }
+    out
+}
+
+/// Takes the messages out of a request. Nothing if it isn't one to store messages, or a wrong one.
+fn pack(move p: PreparedKafkaFrame) -> Option<Parcel> {
+    let data: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    let request = ShippedRequest { key: "", term: 0, len: 0, correlation_id: 0, api_version: 0, client_id: "", acks: 0, in_transaction: false, topics: [] }
+    if p.fast is .Produce(f) {
+        request.correlation_id = f.correlation_id
+        request.api_version = f.api_version
+        request.client_id = f.client_id.clone()
+        request.acks = f.acks
+        request.in_transaction = !f.transactional_id.trim().is_empty()
+        let batch = ShippedBatch { batch: f.batch, at: 0, len: f.records.len() }
+        request.topics = [ShippedTopic { name: f.topic_name.clone(), partitions: [ShippedPartition { index: f.partition_index, batches: .Some([batch]) }] }]
+        data.push(f.records.clone())
+        return .Some(Parcel { request: request, data: data })
+    }
+    let .Some(req) = p.request else { return .None }
+    let .Produce(r) = req.body else { return .None }
+    request.correlation_id = req.header.correlation_id
+    request.api_version = req.header.api_version
+    request.client_id = req.header.client_id ?? ""
+    request.acks = r.acks
+    request.in_transaction = r.transactional_id is .Some(id) && !id.trim().is_empty()
+    let n: u64 = 0
+    for t in r.topics {
+        let partitions: Vec<ShippedPartition> = Vec.with_capacity(t.partitions.len())
+        for q in t.partitions {
+            if n >= p.produce_slices.len() { return .None }
+            let batches: Option<Vec<ShippedBatch>> = .None
+            if p.produce_slices[n] is .Some(slices) && q.records is .Some(records) {
+                let some: Vec<ShippedBatch> = Vec.with_capacity(slices.len())
+                for s in slices {
+                    some.push(ShippedBatch { batch: batch_info_of(s.header), at: at, len: s.end - s.start })
+                    at += s.end - s.start
+                    data.push(std.slice.to_vec(records[s.start..s.end]))
+                }
+                batches = .Some(some)
+            }
+            n += 1
+            partitions.push(ShippedPartition { index: q.index, batches: batches })
+        }
+        request.topics.push(ShippedTopic { name: t.name.clone(), partitions: partitions })
+    }
+    .Some(Parcel { request: request, data: data })
+}
+
+/// Whether a client wants messages stored, in a way that can be done in parts.
+fn is_parcel(p: PreparedKafkaFrame) -> bool {
+    if p.fast is .Produce(_) { return true }
+    p.request is .Some(req) && req.body is .Produce(r) && (r.acks == -1 || r.acks == 0 || r.acks == 1)
+}
+
+/// The request as a frame, with its length before it.
+fn ShippedRequest.encode(r: ShippedRequest) -> Vec<u8> {
+    let w = tailbird_proto.WireWriter.with_capacity(256)
+    w.write_i32(0)
+    w.write_i16(SHIP_KEY)
+    w.write_string(r.key)
+    w.write_u64(r.term)
+    w.write_u64(r.len)
+    w.write_i32(r.correlation_id)
+    w.write_i16(r.api_version)
+    w.write_string(r.client_id)
+    w.write_i16(r.acks)
+    w.write_bool(r.in_transaction)
+    w.write_u32(r.topics.len().to_u32())
+    for t in r.topics {
+        w.write_string(t.name)
+        w.write_u32(t.partitions.len().to_u32())
+        for p in t.partitions {
+            w.write_i32(p.index)
+            w.write_bool(p.batches is .Some(_))
+            let .Some(batches) = p.batches else { continue }
+            w.write_u32(batches.len().to_u32())
+            for b in batches {
+                w.write_i32(b.batch.records_count)
+                w.write_i16(b.batch.attributes)
+                w.write_i64(b.batch.producer_id)
+                w.write_i16(b.batch.producer_epoch)
+                w.write_i32(b.batch.base_sequence)
+                w.write_i64(b.batch.base_timestamp)
+                w.write_i64(b.batch.max_timestamp)
+                w.write_u64(b.at)
+                w.write_u64(b.len)
+            }
+        }
+    }
+    let out = w.into_vec()
+    let len = out.len() - 4
+    for i in 0u64..4 { out[i] = ((len >> (24 - 8 * i)) & 255).to_u8() }
+    out
+}
+
+fn is_shipped(frame: [u8]) -> bool { frame.len() > 2 && frame[0] == 255 && frame[1] == 239 }
+
+/// Reads a frame without its length. Nothing if it is damaged.
+fn ShippedRequest.decode(frame: [u8]) -> Option<ShippedRequest> {
+    try {
+        let r = tailbird_proto.WireReader.new(frame)
+        if r.read_i16()? != SHIP_KEY { return .None }
+        let out = ShippedRequest {
+            key: r.read_string()?, term: r.read_u64()?, len: r.read_u64()?, correlation_id: r.read_i32()?, api_version: r.read_i16()?
+            client_id: r.read_string()?, acks: r.read_i16()?, in_transaction: r.read_bool()?, topics: []
+        }
+        for _ in 0..r.read_u32()? {
+            let topic = ShippedTopic { name: r.read_string()?, partitions: [] }
+            for _ in 0..r.read_u32()? {
+                let part = ShippedPartition { index: r.read_i32()?, batches: .None }
+                if r.read_bool()? {
+                    let batches: Vec<ShippedBatch> = []
+                    for _ in 0..r.read_u32()? {
+                        let info = BatchInfo {
+                            records_count: r.read_i32()?, attributes: r.read_i16()?, producer_id: r.read_i64()?, producer_epoch: r.read_i16()?
+                            base_sequence: r.read_i32()?, base_timestamp: r.read_i64()?, max_timestamp: r.read_i64()?
+                        }
+                        let b = ShippedBatch { batch: info, at: r.read_u64()?, len: r.read_u64()? }
+                        if b.len == 0 || b.at > out.len || b.len > out.len - b.at { return .None }
+                        batches.push(b)
+                    }
+                    part.batches = .Some(batches)
+                }
+                topic.partitions.push(part)
+            }
+            out.topics.push(topic)
+        }
+        .Some(out)
+    } catch { tailbird_proto.ProtoError { .. } => .None }
+}
+
+/// A crate that is on its way to the bucket.
+priv struct Crate {
+    number: u64
+    began_ns: u64
+    len: u64
+}
+
+/// Where the workers of a server that follows pack what their clients send.
+pub struct ShipDesk {
+    nonce: Vec<u8>
+    flush_ns: u64
+    /// The term of the leader, or 0 while there is none to tell.
+    term: u64 = 0
+    /// Counts how often everything was given up. Who waits for something from another round gets nothing.
+    round: u64 = 0
+    /// The open crate, its number, and since when it isn't empty.
+    data: Vec<u8> = []
+    number: u64 = 1
+    since_ns: u64 = 0
+    /// Closed crates that nobody uploads yet.
+    closed: Vec<(u64, Vec<u8>)> = []
+    under_way: Vec<Crate> = []
+    /// The size of those that are in the bucket.
+    landed: Map<u64, u64> = Map.new()
+    kept: Vec<(str, Vec<u8>)> = []
+    kept_bytes: u64 = 0
+    /// Which workers have requests that wait for a crate.
+    waiting: Vec<bool>
+    /// How much came since when, and whether that was enough last time.
+    came: u64 = 0
+    came_since_ns: u64 = 0
+    busy: bool = false
+    rest_until_ns: u64 = 0
+}
+
+fn ShipDesk.new(nonce: Vec<u8>, flush_ns: u64, workers: u64) -> ShipDesk {
+    let waiting: Vec<bool> = Vec.with_capacity(workers)
+    for _ in 0..workers { waiting.push(false) }
+    ShipDesk { nonce: nonce.clone(), flush_ns: flush_ns, waiting: waiting }
+}
+
+/// Notes that clients sent `bytes` more, and says whether it is worth it to upload the next ones here.
+fn ShipDesk.note(mut d: ShipDesk, bytes: u64, now: u64) -> bool {
+    let window = std.num.max(d.flush_ns, SHIP_WINDOW_NS)
+    let took = now.saturating_sub(d.came_since_ns)
+    if took >= window {
+        // for a while as much as in one flush, and it stays on until there is only half of that
+        let much = d.came * window / std.num.max(took, 1)
+        d.busy = much >= if d.busy { SHIP_FROM / 2 } else { SHIP_FROM }
+        d.came = 0
+        d.came_since_ns = now
+    }
+    d.came += bytes
+    let going = d.data.len()
+    for c in d.under_way { going += c.len }
+    d.term != 0 && d.busy && now >= d.rest_until_ns && going < MAX_SHIPPING_BYTES
+}
+
+/// Puts messages into the open crate. Returns its number and where they start in it, and whether the
+/// thread that uploads has to know.
+fn ShipDesk.load(mut d: ShipDesk, chunks: Vec<Vec<u8>>, now: u64) -> (u64, u64, bool) {
+    let first = d.data.len() == 0
+    if first { d.since_ns = now }
+    let at = d.data.len()
+    let number = d.number
+    for c in chunks {
+        let from = d.data.len()
+        d.data.push_bytes(c)
+        // Whatever offset they start with now, the leader gives them another. So nobody takes this for it.
+        for i in from..std.num.min(from + 8, d.data.len()) { d.data[i] = 0 }
+    }
+    let full = d.data.len() >= PART_BYTES
+    if full { d.close(now) }
+    (number, at, first || full)
+}
+
+priv fn ShipDesk.close(mut d: ShipDesk, now: u64) {
+    if d.data.len() == 0 { return }
+    let data = std.mem.take(mut d.data)
+    d.under_way.push(Crate { number: d.number, began_ns: now, len: data.len() })
+    d.closed.push((d.number, move data))
+    d.number += 1
+}
+
+fn ShipDesk.open_for(mut d: ShipDesk, term: u64) { if d.term != term { d.give_up(); d.term = term } }
+
+/// Drops everything that isn't with the leader yet.
+fn ShipDesk.give_up(mut d: ShipDesk) {
+    d.term = 0
+    d.round += 1
+    if d.data.len() > 0 { d.number += 1 }
+    d.data.clear()
+    d.closed.clear()
+    d.under_way.clear()
+    d.landed.clear()
+}
+
+/// Takes the crates to upload next, and says how long there is nothing more to do.
+fn ShipDesk.due(mut d: ShipDesk, now: u64) -> (Vec<Part>, u64) {
+    let wait = std.u64.MAX
+    if d.data.len() > 0 {
+        let since = now.saturating_sub(d.since_ns)
+        if since >= d.flush_ns { d.close(now) } else { wait = d.flush_ns - since }
+    }
+    let out: Vec<Part> = []
+    for c in move std.mem.take(mut d.closed) {
+        let (number, data) = move c
+        out.push(Part { id: 0, key: shipped_key(d.nonce, d.term, number), data: move data })
+    }
+    (move out, wait)
+}
+
+/// Notes that crate `number` is in the bucket.
+fn ShipDesk.land(mut d: ShipDesk, number: u64, move part: Part) {
+    let left: Vec<Crate> = []
+    let known = false
+    for c in move std.mem.take(mut d.under_way) { if c.number == number { known = true } else { left.push(move c) } }
+    d.under_way = left
+    if !known { return }
+    d.landed.insert(number, part.data.len())
+    if number > SHIP_MEMORY { let _ = d.landed.remove(number - SHIP_MEMORY) }
+    d.kept_bytes += part.data.len()
+    d.kept.push((part.key.clone(), move part.data))
+    let n: u64 = 0
+    while d.kept_bytes > MAX_KEPT_BYTES && n < d.kept.len() {
+        d.kept_bytes -= d.kept[n].1.len()
+        n += 1
+    }
+    if n > 0 {
+        let rest: Vec<(str, Vec<u8>)> = []
+        let i: u64 = 0
+        for k in move std.mem.take(mut d.kept) {
+            if i >= n { rest.push(move k) }
+            i += 1
+        }
+        d.kept = rest
+    }
+}
+
+/// Gives back what is in memory of object `key`, once.
+fn ShipDesk.take_kept(mut d: ShipDesk, key: str) -> Option<Vec<u8>> {
+    let out: Option<Vec<u8>> = .None
+    let rest: Vec<(str, Vec<u8>)> = []
+    for k in move std.mem.take(mut d.kept) {
+        if k.0 == key {
+            d.kept_bytes -= k.1.len()
+            out = .Some(k.1)
+        } else { rest.push(move k) }
+    }
+    d.kept = rest
+    out
+}
+
+/// Whether an upload takes so long that the clients should rather go through the leader.
+fn ShipDesk.is_stuck(d: ShipDesk, now: u64) -> bool { d.under_way.len() > 0 && now.saturating_sub(d.under_way[0].began_ns) > SHIP_GIVE_UP_NS }
+
+/// Says which workers wait for something, once.
+fn ShipDesk.waiters(mut d: ShipDesk) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..d.waiting.len() {
+        if d.waiting[i] { out.push(i) }
+        d.waiting[i] = false
+    }
+    out
+}
+
+/// What a request that waits for crate `number` of `round` can do.
+pub enum CrateTurn { Wait, Go { len: u64 }, Gone }
+
+fn ShipDesk.look(d: ShipDesk, round: u64, number: u64) -> CrateTurn {
+    if d.round != round { return .Gone }
+    if d.landed.get_cloned(number) is .Some(len) { return .Go { len } }
+    if number + SHIP_MEMORY <= d.number { return .Gone }
+    .Wait
+}
+
+/// The segment that object `key` is, which may be new. Nothing if it is deleted, or may be soon.
+priv fn ServerState.take_in(mut state: ServerState, key: str, len: u64) -> Option<u32> {
+    if state.log.shipped.get_cloned(key) is .Some(id) { return .Some(id) }
+    let .Some(c) = crate_of(key) else { return .None }
+    if (state.log.sealed.get_cloned(c.0) ?? 0) >= c.1 { return .None }
+    let number = state.log.shipments
+    let w = journal_header(27, 64 + key.len())
+    w.write_u32(number)
+    w.write_string(key)
+    w.write_u64(len)
+    state.apply_and_persist(w.into_vec())
+    .Some(SHIPPED + number)
+}
+
+fn MessageLog.add_shipped(mut log: MessageLog, number: u32, key: str, len: u64) {
+    log.shipments = number + 1
+    log.segments.insert(SHIPPED + number, SegmentHome { key: key.clone(), at: 0, len: len })
+    log.shipped.insert(key.clone(), SHIPPED + number)
+    log.arrived.push((key.clone(), SHIPPED + number))
+}
+
+/// No request may bring this object any more, or an older one of the same server.
+fn MessageLog.seal(mut log: MessageLog, key: str) {
+    let _ = log.shipped.remove(key.clone())
+    if crate_of(key) is .Some(c) { log.sealed.insert(c.0.clone(), std.num.max(log.sealed.get_cloned(c.0) ?? 0, c.1)) }
+}
+
+/// Does what another server asks for. Nothing if it asks for something from another term, or an object
+/// that may be gone: then it has to end its client's connection.
+fn execute_shipped(mut state: ServerState, r: ShippedRequest, user: Option<str>) -> Option<PreparedKafkaResponse> {
+    if state.log.lead == 0 || state.log.lead != r.term { return .None }
+    let .Some(file) = state.take_in(r.key, r.len) else { return .None }
+    state.log.hurry = true
+    let auth = make_acl_context(state, user, "127.0.0.1")
+    let bytes: u64 = 0
+    let topics: Vec<tailbird_proto.ProduceTopicResponse> = []
+    for t in r.topics {
+        let allowed = topic_authorized(auth, state, t.name, "WRITE")
+        let parts: Vec<tailbird_proto.ProducePartitionResponse> = []
+        for p in t.partitions {
+            let res = produce_error_result(if allowed { tailbird_types.ERR_CORRUPT_MESSAGE } else { ERR_TOPIC_AUTHORIZATION_FAILED })
+            if allowed && p.batches is .Some(batches) {
+                let first = true
+                for b in batches {
+                    bytes += b.len
+                    let place = tailbird_types.BatchPlace { file: file, at: b.at, len: b.len, base_offset: 0 }
+                    let one = produce_and_persist_at(mut state, t.name, p.index, [], place, b.batch, r.in_transaction)
+                    if first || one.error_code != tailbird_types.ERR_NONE { res = one }
+                    first = false
+                    if one.error_code != tailbird_types.ERR_NONE { break }
+                }
+            }
+            parts.push(tailbird_proto.ProducePartitionResponse {
+                index: p.index, error_code: res.error_code, base_offset: res.base_offset, log_append_time_ms: res.log_append_time_ms, log_start_offset: res.log_start_offset
+            })
+        }
+        topics.push(tailbird_proto.ProduceTopicResponse { name: t.name.clone(), partitions: parts })
+    }
+    if r.acks == 0 { return .Some(PreparedKafkaResponse { correlation_id: 0, api_version: 0, response: .None }) }
+    let throttle_ms = produce_throttle_ms(mut state, r.client_id, bytes)
+    .Some(PreparedKafkaResponse {
+        correlation_id: r.correlation_id, api_version: r.api_version
+        response: .Some(.Produce(tailbird_proto.ProduceResponse { responses: topics, throttle_time_ms: throttle_ms }))
+    })
+}
+
+fn t_shipped() -> ShippedRequest {
+    let info = BatchInfo { records_count: 3, attributes: 1, producer_id: -1, producer_epoch: -1, base_sequence: -1, base_timestamp: 5, max_timestamp: 9 }
+    ShippedRequest {
+        key: shipped_key(std.slice.to_vec(b"0123456789abcdef"), 7, 1), term: 7, len: 300, correlation_id: 11, api_version: 9, client_id: "me", acks: -1, in_transaction: false
+        topics: [ShippedTopic { name: "t", partitions: [
+            ShippedPartition { index: 0, batches: .Some([ShippedBatch { batch: info, at: 0, len: 100 }, ShippedBatch { batch: info, at: 100, len: 200 }]) }
+            ShippedPartition { index: 1, batches: .None }
+        ] }]
+    }
+}
+
+test "a request for shipped messages comes back as it was, and not if it is cut or points outside" {
+    let r = t_shipped()
+    let frame = r.encode()
+    assert std.bytes.load_u32_be(frame, 0).to_u64() == frame.len() - 4 && is_shipped(frame[4..frame.len()])
+    assert ShippedRequest.decode(frame[4..frame.len()]) == .Some(r.clone())
+    for n in 4..frame.len() { assert ShippedRequest.decode(frame[4..n]) is .None }
+    r.len = 299
+    assert ShippedRequest.decode(r.encode()[4..frame.len()]) is .None
+}
+
+test "the leader takes shipped messages in its term, and none that it may delete" {
+    let st = t_bucket_state()
+    let copy = t_bucket_state()
+    let r = t_shipped()
+    assert execute_shipped(mut st, r, .None) is .None
+    st.log.lead = 7
+    let .Some(a) = execute_shipped(mut st, r, .None) else { return assert false }
+    let .Some(.Produce(p)) = a.response else { return assert false }
+    let parts = p.responses[0].partitions
+    assert parts[0].error_code == 0 && parts[0].base_offset == 0 && parts[1].error_code == tailbird_types.ERR_CORRUPT_MESSAGE
+    let .Some(b) = execute_shipped(mut st, r, .None) else { return assert false }
+    let .Some(.Produce(q)) = b.response else { return assert false }
+    assert q.responses[0].partitions[0].base_offset == 6 && st.log.shipments == 1 && st.log.hurry
+    let .Some(t) = st.broker.topics.get_view_str("t") else { return assert false }
+    let place = t.partitions[0].batches[1].place
+    assert place.file == SHIPPED && place.at == 100 && place.len == 200 && place.base_offset == 0 && t.partitions[0].next_offset == 12
+    // who reads the log finds the same
+    let .Some(f) = st.log.take_flight(1, t_log_author()) else { return assert false }
+    let .Some(o) = decode_log_object(1, f.object) else { return assert false }
+    assert o.segments.len() == 0 && copy.apply_log_object(o)
+    let .Some(u) = copy.broker.topics.get_view_str("t") else { return assert false }
+    assert u.partitions[0].batches == t.partitions[0].batches && copy.log.segments == st.log.segments && copy.snapshot(1, 1) == st.snapshot(1, 1)
+    // from here on, crate 1 and all before it are too late, but not the next
+    st.log.seal(r.key)
+    assert execute_shipped(mut st, r, .None) is .None
+    r.key = shipped_key(std.slice.to_vec(b"0123456789abcdef"), 7, 2)
+    assert execute_shipped(mut st, r, .None) is .Some(_)
+}
+
+test "a desk packs what comes in time, and forgets it when the leader changes" {
+    let d = ShipDesk.new(std.slice.to_vec(b"0123456789abcdef"), 100000000, 2)
+    d.open_for(3)
+    let ms: u64 = 1000000
+    assert !d.note(SHIP_FROM, 100 * ms) && d.note(1, 200 * ms) && d.note(1, 250 * ms)
+    let round = d.round
+    assert d.load([std.slice.to_vec(b"123456789")], 300 * ms) == (1, 0, true)
+    assert d.load([std.slice.to_vec(b"abcdefghi"), []], 310 * ms) == (1, 9, false)
+    let early = d.due(350 * ms)
+    assert early.0.len() == 0 && early.1 == 50 * ms
+    let parts = d.due(400 * ms).0
+    assert parts.len() == 1 && std.bytes.eq(parts[0].data, b"\0\0\0\0\0\0\0\09\0\0\0\0\0\0\0\0i") && crate_of(parts[0].key) is .Some(c) && c.1 == 1
+    assert d.look(round, 1) is .Wait && !d.is_stuck(3000 * ms) && d.is_stuck(3500 * ms)
+    for p in move parts {
+        let key = p.key.clone()
+        d.land(1, move p)
+        assert d.take_kept(key) is .Some(_) && d.take_kept(key) is .None && d.kept_bytes == 0
+    }
+    assert d.look(round, 1) is .Go { len: 18 }
+    // too little comes now
+    assert !d.note(1, 900 * ms)
+    let _ = d.load([std.slice.to_vec(b"123456789")], 900 * ms)
+    d.open_for(4)
+    assert d.look(round, 1) is .Gone && d.look(round, 2) is .Gone && d.due(2000 * ms).0.len() == 0
+    assert d.load([std.slice.to_vec(b"123456789")], 900 * ms).0 == 3
+}

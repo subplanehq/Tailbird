@@ -87,6 +87,24 @@ priv struct Pipe {
     /// Answers that may go out.
     ready: std.bytes.Bytes
     watched: u8
+    /// Requests that can't go out yet, as the first of them waits for a crate, and about how much that is.
+    later: Vec<Later> = []
+    later_bytes: u64 = 0
+}
+
+priv enum Later {
+    Whole { frame: Vec<u8> }
+    /// This waits for crate `number`.
+    Shipped { request: ShippedRequest, round: u64, number: u64, bytes: u64 }
+}
+
+/// A request for the leader.
+priv struct Forward {
+    /// All of it, or what to upload here.
+    frame: Vec<u8>
+    parcel: Option<Parcel> = .None
+    /// Whether the leader answers it.
+    answered: bool
 }
 
 /// `len` bytes of a file that belong before byte `pos` of `tx`.
@@ -122,7 +140,7 @@ priv struct Answer {
     conn: u64
     resp: PreparedKafkaResponse
     /// A request for the leader instead of an answer, and whether it answers that.
-    forward: Option<(Vec<u8>, bool)> = .None
+    forward: Option<Forward> = .None
 }
 
 /// Answers that may go out once the first `target` entries are saved.
@@ -145,6 +163,7 @@ pub struct Links {
     pub switch: std.sync.Shared<std.sync.Mutex<Switchboard>>
     /// How many pipes were asked for.
     pub called: std.sync.Shared<std.sync.Semaphore>
+    pub ship: std.sync.Shared<std.sync.Mutex<ShipDesk>>
 }
 
 /// Connections that were accepted and that no worker has taken yet, by worker.
@@ -207,6 +226,13 @@ pub struct Worker {
     serials: u64 = 0
     /// The last log object that is in the state.
     log_number: u64 = 0
+    /// Whether this server uploads what its clients send, and how much they sent since it last asked.
+    ships: bool = false
+    came: u64 = 0
+    /// Connections with requests that wait for a crate.
+    later: Vec<u64> = []
+    /// Whether there is something new to upload.
+    packed: bool = false
 }
 
 /// Events of pipes have the number of their connection and this.
@@ -340,7 +366,10 @@ priv fn conn_jobs(i: u64, mut c: Conn, require_auth: bool, mut jobs: Vec<Job>) {
         let .Some(len) = next_frame(mut c) else { break }
         let start = at + 4
         let end = start + len
-        let prepared = prepare_kafka_frame(c.rx.view_range(start, end))
+        let shipped = c.trusted && is_shipped(c.rx.view_range(start, end))
+        let prepared = if shipped {
+            PreparedKafkaFrame { request: .None, produce_slices: [], fallback: .None, fast: .None, shipped: ShippedRequest.decode(c.rx.view_range(start, end)) }
+        } else { prepare_kafka_frame(c.rx.view_range(start, end)) }
         let key: i16 = -1
         let sasl: Option<Vec<u8>> = .None
         let join: Option<(str, str)> = .None
@@ -401,11 +430,20 @@ priv fn run_jobs(mut st: ServerState, mut w: Worker, move jobs: Vec<Job>, now: u
         // an earlier request of this connection has to wait, so this one is read again later
         if !(w.conns[i].phase is .Ready) || w.conns[i].closing { continue }
         w.conns[i].pos = job.end
+        if job.prepared.shipped is .Some(r) {
+            if execute_shipped(mut st, r, w.conns[i].user) is .Some(resp) { answers.push(Answer { conn: i, resp: resp }) } else { w.conns[i].closing = true }
+            continue
+        }
         let mirrors = st.mirrors()
         let mine = mirrors && mirror_answers(st, job.prepared, w.conns[i].up is .Some(_))
         if mirrors && !mine && st.leader_node() is .Some(_) {
-            let frame = std.slice.to_vec(w.conns[i].rx.view_range(job.start - 4, job.end))
-            answers.push(Answer { conn: i, resp: no_response(), forward: .Some((frame, !wants_no_answer(job.prepared))) })
+            let f = Forward { frame: [], answered: !wants_no_answer(job.prepared) }
+            if is_parcel(job.prepared) {
+                w.came += job.end - job.start
+                if w.ships { f.parcel = pack(move job.prepared) }
+            }
+            if f.parcel is .None { f.frame = std.slice.to_vec(w.conns[i].rx.view_range(job.start - 4, job.end)) }
+            answers.push(Answer { conn: i, resp: no_response(), forward: .Some(move f) })
             continue
         }
         if !st.serves() && !(if mirrors { mine } else { any_server_answers(job.prepared) }) {
@@ -465,7 +503,7 @@ priv fn poll_join(mut st: ServerState, mut c: Conn, now: u64) -> Option<Prepared
 priv fn no_response() -> PreparedKafkaResponse { PreparedKafkaResponse { correlation_id: 0, api_version: 0, response: .None } }
 
 /// Whether the leader has to take some requests before this connection may send more.
-priv fn Conn.is_stuffed(c: Conn) -> bool { c.up is .Some(p) && p.early.len() + p.out.len() - p.sent > MAX_UNSENT_BYTES }
+priv fn Conn.is_stuffed(c: Conn) -> bool { c.up is .Some(p) && p.early.len() + p.out.len() - p.sent + p.later_bytes > MAX_UNSENT_BYTES }
 
 priv fn Conn.unsent(c: Conn) -> u64 {
     let n = c.tx.len() - c.sent + c.secure.unsent()
@@ -630,8 +668,9 @@ priv fn Worker.settle(mut w: Worker, i: u64, shared: std.sync.Shared<std.sync.Mu
 priv fn Worker.answer(mut w: Worker, links: Links, move answers: Vec<Answer>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
     for a in move answers {
         if a.forward is .Some(f) {
-            w.pass_on(links, a.conn, f.0)
-            if f.1 {
+            let answered = f.answered
+            w.pass_on(links, a.conn, move f)
+            if answered {
                 let waits = Filling.new(a.conn, no_response())
                 waits.remote = true
                 w.conns[a.conn].line.push(move waits)
@@ -798,7 +837,7 @@ priv fn Worker.release_parked(mut w: Worker, links: Links) needs { std.sys.Net, 
 }
 
 /// Sends a request to the leader, on the pipe of connection `i`.
-priv fn Worker.pass_on(mut w: Worker, links: Links, i: u64, frame: Vec<u8>) needs { std.sys.Net, std.sys.Poll } {
+priv fn Worker.pass_on(mut w: Worker, links: Links, i: u64, move f: Forward) needs { std.sys.Net, std.sys.Poll } {
     if w.conns[i].up is .None {
         w.conns[i].up = .Some(Pipe {
             fd: -1, user: w.conns[i].user.clone(), keys: .None, early: std.bytes.Bytes.with_capacity(0), out: std.bytes.Bytes.with_capacity(0), sent: 0
@@ -810,9 +849,84 @@ priv fn Worker.pass_on(mut w: Worker, links: Links, i: u64, frame: Vec<u8>) need
     }
     let .Some(p) = std.mem.take(mut w.conns[i].up) else { return }
     let ok = p.user == w.conns[i].user
-    if !ok {} else if p.keys is .Some(_) { ok = p.send(frame) } else { p.early.push_bytes(frame) }
+    let later: Option<Later> = .None
+    let bytes = f.frame.len()
+    if f.parcel is .Some(parcel) {
+        bytes = 0
+        for d in parcel.data { bytes += d.len() }
+        let now = std.perf.now_ns()
+        let put = std.sync.Shared.with_mutex(links.ship, { mut d => if d.term == 0 { ((0u64, 0u64, false), 0u64, 0u64) } else { (d.load(parcel.data, now), d.round, d.term) } })
+        // without a leader there is nobody to tell
+        if put.2 == 0 { ok = false } else {
+            w.packed = w.packed || put.0.2
+            later = .Some(.Shipped { request: parcel.request.moved(put.0.1, put.2), round: put.1, number: put.0.0, bytes: bytes })
+        }
+    } else if p.later.len() > 0 {
+        later = .Some(.Whole { frame: f.frame.clone() })
+    } else if ok { ok = p.say(f.frame) }
+    if later is .Some(l) {
+        if p.later.len() == 0 { w.later.push(i) }
+        p.later.push(l)
+        p.later_bytes += bytes
+    }
     w.conns[i].up = .Some(move p)
     if !ok || !w.watch_pipe(i) { w.lose_pipe(i) }
+}
+
+/// Sends a request, or keeps it until the pipe is connected.
+priv fn Pipe.say(mut p: Pipe, frame: [u8]) -> bool needs { std.sys.Net } {
+    if p.keys is .Some(_) { return p.send(frame) }
+    p.early.push_bytes(frame)
+    true
+}
+
+/// Sends the requests whose crates are in the bucket, in order.
+priv fn Worker.send_later(mut w: Worker, links: Links) needs { std.sys.Net, std.sys.Poll } {
+    let still: Vec<u64> = []
+    for i in move std.mem.take(mut w.later) {
+        let .Some(p) = std.mem.take(mut w.conns[i].up) else { continue }
+        let ok = true
+        let rest: Vec<Later> = []
+        for l in move std.mem.take(mut p.later) {
+            if rest.len() > 0 || !ok {
+                rest.push(move l)
+                continue
+            }
+            match l {
+                .Whole { frame } => {
+                    p.later_bytes -= frame.len()
+                    ok = p.say(frame)
+                }
+                .Shipped { request, round, number, bytes } => {
+                    let turn = std.sync.Shared.with_mutex(links.ship, {
+                        mut d => {
+                            let t = d.look(round, number)
+                            if t is .Wait { d.waiting[w.number] = true }
+                            t
+                        }
+                    })
+                    match turn {
+                        .Go { len } => {
+                            let whole = request.clone()
+                            whole.len = len
+                            whole.key = std.sync.Shared.with_mutex(links.ship, { mut d => shipped_key(d.nonce, whole.term, number) })
+                            p.later_bytes -= bytes
+                            ok = p.say(whole.encode())
+                        }
+                        .Wait => rest.push(move l)
+                        .Gone => { ok = false }
+                    }
+                }
+            }
+        }
+        if rest.len() > 0 && ok { still.push(i) }
+        p.later = rest
+        w.conns[i].up = .Some(move p)
+        if !ok || !w.watch_pipe(i) { w.lose_pipe(i) }
+        // it may read on
+        w.list(i)
+    }
+    w.later = still
 }
 
 priv fn Pipe.send(mut p: Pipe, plain: [u8]) -> bool needs { std.sys.Net } {
@@ -1015,6 +1129,11 @@ priv fn Worker.round(mut w: Worker, links: Links, wakers: Vec<std.sys.Waker>) ne
             }
         })
         w.answer_saved(links, wakers, target.0, target.1, move answers)
+        if w.came > 0 {
+            w.ships = std.sync.Shared.with_mutex(links.ship, { mut d => d.note(w.came, now) })
+            w.came = 0
+        }
+        if std.mem.replace(mut w.packed, false) { wakers[wakers.len() - 1].wake() }
     }
     for i in work { w.settle(i, links.shared) }
 }
@@ -1081,6 +1200,7 @@ pub fn Worker.run(
             }
         }
         if w.parked.len() > 0 { w.release_parked(links) }
+        if w.later.len() > 0 { w.send_later(links) }
         if w.lines.len() > 0 {
             w.release_held(links)
             w.advance_all(links)

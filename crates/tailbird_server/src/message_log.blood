@@ -32,6 +32,16 @@ pub struct MessageLog {
     merged: u32 = 0
     /// The log up to this object is in the bucket, and with it all segments before this one.
     saved_number: u64 = 0
+    /// Segments that other servers uploaded: how many there were, how many of them are in the log, which
+    /// object is which, and which came lately.
+    shipments: u32 = 0
+    saved_shipments: u32 = 0
+    shipped: Map<str, u32> = Map.new()
+    arrived: Vec<(str, u32)> = []
+    /// By server, the last crate that may be deleted.
+    sealed: Map<str, u64> = Map.new()
+    /// Whether something is queued that has waited long enough elsewhere.
+    hurry: bool = false
     saved_segment: u32 = 0
     /// Counts how often the state was read anew, as a segment may have got another meaning then.
     epoch: u64 = 0
