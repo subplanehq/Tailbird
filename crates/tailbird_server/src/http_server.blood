@@ -505,6 +505,8 @@ pub fn handle_http_bytes_into(
     raw_req: [u8],
     keep_alive: bool,
     mut tx: std.bytes.Bytes,
+    // who the certificate of the client says it is
+    certified: Option<str> = .None,
 ) -> bool {
     let scan = scan_http_head(raw_req)
     if scan.status == 501u16 {
@@ -547,7 +549,7 @@ pub fn handle_http_bytes_into(
         }
     }
     if state.require_auth {
-        let user = http_login(state, raw_req[scan.login_start..scan.login_end])
+        let user = if certified is .Some(_) { certified.clone() } else { http_login(state, raw_req[scan.login_start..scan.login_end]) }
         if user is .None {
             let body = b"{\"error_code\":401,\"message\":\"Login required\"}"
             tx.push_str("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"tailbird\", charset=\"UTF-8\"\r\nContent-Type: application/json\r\nContent-Length: ")

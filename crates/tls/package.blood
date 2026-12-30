@@ -1,0 +1,5 @@
+/// Blood's own `tls` package of version 0.0.26, with certificates for clients added. See README.md.
+Package {
+    name: "tls"
+    caps: [.Fs]
+}

@@ -1,5 +1,6 @@
 Workspace {
     members: [
+        "crates/tls",
         "crates/tailbird_types",
         "crates/tailbird_proto",
         "crates/tailbird_wal",

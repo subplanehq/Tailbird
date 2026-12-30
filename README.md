@@ -114,6 +114,16 @@ openssl req -x509 -nodes -newkey rsa:2048 -keyout key.pem -out cert.pem -days 30
   -subj /CN=localhost -addext subjectAltName=DNS:localhost -addext basicConstraints=critical,CA:FALSE
 ```
 
+Once a new certificate and its key are in these files, new connections use
+them within a few seconds, without a restart.
+
+With `--tls-client-ca FILE`, clients of both ports need a certificate, too,
+from one of the authorities in that file. It is then their login, as in Kafka:
+the user in a rule or in `--admin` is its subject, such as
+`User:CN=ada,O=Example`. With `--require-auth` as well, a client needs both,
+and is the user it logs in as. A certificate counts until it runs out: lists of
+withdrawn ones aren't read.
+
 ### Everything in a bucket
 
 This needs a store that speaks S3 and refuses to overwrite an object when asked
@@ -215,7 +225,7 @@ v0.1 is a preview. Known limits:
 - **`--durable` is new.** Servers of a cluster always work this way. It syncs each message to disk before confirming it. If a write to disk fails, the server stops.
 - **`--durable` uses more CPU.** While a sync runs, the server's threads check for its end instead of sleeping, for up to 3 ms at a time.
 - **In a cluster with disks, `journal.log` only grows.** Deleting messages doesn't make it smaller, and a start reads all of it. The log of a single server with `--durable` shrinks, and so does a bucket.
-- **The TLS code has had no security audit.** It is [Blood's own](https://github.com/anomalyco/blood/tree/dev/pkg/tls), and its authors call it early. For the open internet, put a proxy you trust in front. It has no client certificates, and a new certificate needs a restart.
+- **The TLS code has had no security audit.** It is [Blood's own](https://github.com/anomalyco/blood/tree/dev/pkg/tls), whose authors call it early, with [certificates for clients added](crates/tls). [Our tests attack it](tests/tls_attack_test.py), which doesn't replace an audit by others. For the open internet, put a proxy you trust in front.
 - **Without `--admin` and without rules, a login gives full control.** Rules for one address don't open the HTTP side, only rules for all addresses do.
 - **Clusters are new.** The list of servers is fixed when they start. The encryption between the servers has had no security audit.
 - **`--bucket` is new.** It was tested with s0 and a simulated store, not with S3 on AWS. s0 ran as three processes on one computer while they, and the servers of tailbird, were killed at random.

@@ -239,13 +239,13 @@ priv fn let_in(
             wakers[to].wake()
             return
         }
-        if serves && hello is .Some(.Web) {
+        if serves && hello is .Some(.Web { user }) {
             let fd = std.os.from_raw(raw)
             let ok = try { std.sys.Net.set_nonblocking(fd, false)?; true } catch { std.sys.IoError { .. } => false }
             let _ = std.os.into_raw(move fd)
             // from here on it is like any other HTTP connection, and what it takes over closes it
             if ok {
-                handle_http_connection(shared.share(), writer.share(), board.share(), raw, Secure.of_link(move seat), wakers)
+                handle_http_connection(shared.share(), writer.share(), board.share(), raw, Secure.of_link(move seat, user), wakers)
                 return
             }
         } else if serves && hello is .Some(.Feed { node }) {

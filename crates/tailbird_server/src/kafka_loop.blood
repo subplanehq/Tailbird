@@ -396,6 +396,10 @@ priv fn conn_receive(mut c: Conn) needs { std.sys.Net } {
             c.closing = true
             return
         }
+        if c.user is .None && c.secure.user is .Some(name) {
+            c.user = .Some(name.clone())
+            c.longest = MAX_KAFKA_FRAME_BYTES
+        }
         if n < want { return }
     }
 }
