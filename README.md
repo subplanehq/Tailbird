@@ -54,10 +54,19 @@ can't afford to lose. [Status](#status) lists the limits.
 
 ## How to use it
 
-tailbird usually runs as one server with two ports: 9092 for Kafka clients and 8080
-for HTTP. It needs Blood 0.0.26 to build.
+tailbird usually runs as one server with two ports: 9092 for Kafka clients and
+8080 for HTTP.
 
-**1. Build it:**
+**1. Get it.** The [releases](https://github.com/subplanehq/Tailbird/releases) have
+it for `linux-x86_64`, `linux-arm64` and `macos-arm64`, with `SHA256SUMS` to
+compare. It is one file that needs nothing but the system, on Linux with glibc
+2.34 or newer:
+
+```sh
+curl -fsSL https://github.com/subplanehq/Tailbird/releases/download/v0.1.0/tailbird-0.1.0-linux-x86_64.tar.gz | tar xz --strip-components 1
+```
+
+Or build it, with Blood 0.0.26:
 
 ```sh
 blood build tailbird_server.main --release -o tailbird
