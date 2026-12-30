@@ -33,7 +33,7 @@ TESTS = {  # name: server flags (None: the script starts its own), script, its f
         "many_start_at_once_and_one_leads", "logins_and_rights_hold_on_every_server", "users_may_only_do_what_rules_allow", "strangers_get_little_memory", "strangers_get_nothing", "a_crowd_does_not_keep_servers_apart", "two_servers_with_one_number_are_refused",
         "the_client_suite_passes_through_a_follower", "followers_outlive_clean_ups", "large_sends_go_out_in_parts"]),
     "one bucket, takeovers": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], ["the_leader_dies_under_load", "a_silent_leader_is_replaced_and_follows"]),
-    "one bucket, outages": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], ["an_outage_of_the_store_passes", "a_server_waits_for_a_store_that_is_not_ready", "nobody_waits_for_ever"]),
+    "one bucket, outages": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], ["an_outage_of_the_store_passes", "a_server_waits_for_a_store_that_is_not_ready", "nobody_waits_for_ever", "clients_of_a_follower_stay_connected"]),
     "one bucket, busy servers": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], [
         "one_request_may_be_as_large_as_in_kafka", "a_busy_server_uploads_for_its_clients", "the_client_suite_passes_through_a_busy_follower"]),
     "one bucket, crashes at random": (None, "chaos.py", ["8", "3", "{folder}", str(here.parent / "tailbird")]),
