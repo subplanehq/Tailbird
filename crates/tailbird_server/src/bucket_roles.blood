@@ -110,6 +110,13 @@ priv fn run_bucket(move log: BucketLog, move links: BucketLinks, move poller: st
     }
 }
 
+/// Tells the workers that `node` leads. From then on a server that is starting takes clients.
+priv fn BucketLinks.name_leader(links: BucketLinks, node: ClusterNode, term: u64) {
+    std.sync.Shared.with_mutex(links.shared, {
+        mut st => st.cluster = .Some(ClusterView { nodes: [node.clone()], leader: .Some(node.id), term: term, ready: true, wanted: [], spread: true })
+    })
+}
+
 /// Finds out who leads. The result is the connection to that server, or nothing if it is this one.
 priv fn BucketLog.settle(mut log: BucketLog, mut c: tailbird_storage.S3Client, links: BucketLinks, me: ClusterNode, wakers: Vec<std.sys.Waker>) -> Option<LinkSeat>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
@@ -135,17 +142,14 @@ priv fn BucketLog.settle(mut log: BucketLog, mut c: tailbird_storage.S3Client, l
         if log.last is .Some(a) {
             if a.nonce != log.author.nonce && !(a.host == me.host && a.cluster_port == me.cluster_port) {
                 let node = ClusterNode { id: a.node_id, host: a.host.clone(), kafka_port: a.kafka_port, cluster_port: a.cluster_port }
-                std.sync.Shared.with_mutex(links.shared, {
-                    mut st => {
-                        // clients that can reach it should go there, as this server can't
-                        st.cluster = .Some(ClusterView { nodes: [node.clone()], leader: .Some(node.id), term: a.term, ready: true, wanted: [], spread: true })
-                    }
-                })
                 let secret = std.sync.Shared.with_mutex(links.shared, { mut st => st.broker.token_secret.clone() })
                 let silent = false
                 match call_server(node, secret, .Feed { node: me.clone() }) {
                     .Open(seat) => {
-                        if !mute { return .Some(move seat) }
+                        if !mute {
+                            links.name_leader(node, a.term)
+                            return .Some(move seat)
+                        }
                         std.sys.Net.close_quiet(std.os.from_raw(seat.fd))
                         silent = true
                         mute = false
@@ -155,6 +159,9 @@ priv fn BucketLog.settle(mut log: BucketLog, mut c: tailbird_storage.S3Client, l
                 }
                 let now = std.perf.now_ns()
                 free = (!silent || now - log.heard_ns >= SILENT_NS) && now - log.lost_ns >= log.hold_ns
+                // Clients that can reach it should go there, as this server can't. But if this one is about to
+                // take over, they wait for that: nobody would answer them there.
+                if !free { links.name_leader(node, a.term) }
             }
         }
         if more { continue }

@@ -525,6 +525,23 @@ def schemas_and_shares_are_everywhere():
     late.stop()
 
 
+def a_server_takes_nobody_before_it_knows_who_leads():
+    store = Bucket()
+    a = Node(store, "w1")
+    a.create("t")
+    a.send("t", b"before")
+    a.process.kill()
+    a.process.wait()
+    store.delay = 0.15  # so that taking over takes a while
+    b = Node(store, "w2")
+    b.producer()  # only the leader can do this, and it has to work the first time
+    c = Node(store, "w3")
+    c.producer()
+    assert b.leads() and not c.leads()
+    assert values(b) == values(c) == [b"before"]
+    stop([b, c])
+
+
 def two_servers_with_one_number_are_refused():
     store = Bucket()
     a = Node(store, "n1", "--node-id", "7")
@@ -842,7 +859,7 @@ def client_suite(nodes):
 if __name__ == "__main__":
     failed = run_tests(every_server_takes_everything, waiting_fetches_hear_at_once_everywhere, partitions_are_spread_over_the_servers, answers_keep_their_order, the_leader_dies_under_load,
                        a_silent_leader_is_replaced_and_follows, many_start_at_once_and_one_leads, logins_and_rights_hold_on_every_server,
-                       users_may_only_do_what_rules_allow, strangers_get_little_memory, strangers_get_nothing, the_web_side_is_the_same_everywhere, schemas_and_shares_are_everywhere, two_servers_with_one_number_are_refused, an_outage_of_the_store_passes, a_server_waits_for_a_store_that_is_not_ready, large_sends_go_out_in_parts, nobody_waits_for_ever, followers_outlive_clean_ups,
+                       users_may_only_do_what_rules_allow, strangers_get_little_memory, strangers_get_nothing, the_web_side_is_the_same_everywhere, schemas_and_shares_are_everywhere, a_server_takes_nobody_before_it_knows_who_leads, two_servers_with_one_number_are_refused, an_outage_of_the_store_passes, a_server_waits_for_a_store_that_is_not_ready, large_sends_go_out_in_parts, nobody_waits_for_ever, followers_outlive_clean_ups,
                        one_request_may_be_as_large_as_in_kafka, a_busy_server_uploads_for_its_clients, the_client_suite_passes_through_a_busy_follower,
                        the_client_suite_passes_through_a_follower)
     for process in started:
