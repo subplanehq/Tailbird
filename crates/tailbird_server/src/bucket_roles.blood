@@ -1,0 +1,404 @@
+namespace tailbird_server
+
+// Any number of servers work on one bucket. One of them leads: it alone writes the log. The others follow:
+// they read what it writes, answer those who read messages, and pass on the rest.
+//
+// The bucket decides who leads. Whoever writes the next log object under a new term does, as a store
+// takes each object only once. So nobody has to know the others beforehand, and a server that thinks it
+// still leads finds out before it confirms anything.
+
+/// How long the leader may be silent.
+const SILENT_NS: u64 = 3000000000
+const FOLLOW_TOKEN: u64 = 1
+const POLL_MS: i64 = 200
+/// A follower that is this many log objects behind starts from a snapshot.
+const FAR_BEHIND: u64 = 256
+const HOLD_NS: u64 = 10000000000
+const MAX_HOLD_NS: u64 = 60000000000
+
+pub struct BucketLinks {
+    shared: std.sync.Shared<std.sync.Mutex<ServerState>>
+    board: std.sync.Shared<std.sync.Mutex<SaveBoard>>
+    cache: std.sync.Shared<std.sync.Mutex<SegmentCache>>
+    desk: std.sync.Shared<std.sync.Mutex<SnapshotDesk>>
+    ready: std.sync.Shared<std.sync.Semaphore>
+    switch: std.sync.Shared<std.sync.Mutex<Switchboard>>
+    /// Messages on their way to the bucket, many at once, and entries of the log, one after another.
+    parts: Uploads
+    entries: Uploads
+}
+
+priv fn BucketLinks.share(l: BucketLinks) -> BucketLinks {
+    BucketLinks { shared: l.shared.share(), board: l.board.share(), cache: l.cache.share(), desk: l.desk.share(), ready: l.ready.share(), switch: l.switch.share(), parts: l.parts.share(), entries: l.entries.share() }
+}
+
+priv fn bucket_links_release(move links: BucketLinks) {
+    let BucketLinks { shared, board, cache, desk, ready, switch, parts, entries } = move links
+    uploads_release(move parts)
+    uploads_release(move entries)
+    std.sync.Shared.release_mutex(move shared)
+    std.sync.Shared.release_mutex(move board)
+    std.sync.Shared.release_mutex(move cache)
+    std.sync.Shared.release_mutex(move desk)
+    std.sync.Shared.release(move ready)
+    std.sync.Shared.release_mutex(move switch)
+}
+
+/// Runs everything that a server with a bucket has besides its workers, for good.
+fn run_bucket_threads(
+    move links: BucketLinks,
+    move inboxes: std.sync.Shared<std.sync.Mutex<Inboxes>>,
+    move called: std.sync.Shared<std.sync.Semaphore>,
+    move writer: std.sync.Shared<std.sync.Mutex<LogWriter>>,
+    wakers: Vec<std.sys.Waker>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    defer bucket_links_release(move links)
+    defer std.sync.Shared.release_mutex(move writer)
+    defer std.sync.Shared.release_mutex(move inboxes)
+    defer std.sync.Shared.release(move called)
+    let part = std.sync.Shared.with_mutex(inboxes, { mut b => (std.mem.take(mut b.bucket), std.mem.take(mut b.saver)) })
+    let .Some(log) = part.0 else { return }
+    let .Some(poller) = part.1 else { return }
+    let opened: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(feed_poller) = opened else { return }
+    let woken: Option<std.sys.Waker> = try { .Some(feed_poller.waker(std.sys.Token { raw: 0 })?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(feed_waker) = woken else { return }
+    defer std.sys.Waker.release(move feed_waker)
+    std.sync.Shared.with_mutex(inboxes, { mut b => b.feed = .Some(move feed_poller) })
+    let place = log.options.place.clone()
+    let author = log.author.clone()
+    let cleanup_ns = log.options.cleanup_ns
+    let door = log.options.door
+    let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+    scope {
+        tasks.push_linear(fork { run_snapshots(links.desk.share(), links.ready.share(), place) })
+        tasks.push_linear(fork { run_janitor(links.shared.share(), links.board.share(), place, links.switch.share(), author, cleanup_ns, wakers) })
+        tasks.push_linear(fork { run_door(door, links.shared.share(), links.switch.share(), inboxes.share(), writer.share(), links.board.share(), wakers, feed_waker.share()) })
+        tasks.push_linear(fork {
+            if std.sync.Shared.with_mutex(inboxes, { mut b => std.mem.take(mut b.feed) }) is .Some(p) { run_feeds(links.shared.share(), links.switch.share(), move p) }
+        })
+        for _ in 0..UPLOADERS { tasks.push_linear(fork { run_uploads(links.parts.share(), links.switch.share(), place, wakers) }) }
+        tasks.push_linear(fork { run_uploads(links.entries.share(), links.switch.share(), place, wakers) })
+        for _ in 0..CALLERS { tasks.push_linear(fork { run_caller(links.shared.share(), links.switch.share(), inboxes.share(), called.share(), wakers) }) }
+        run_bucket(move log, links.share(), move poller, wakers, feed_waker)
+        tasks.drain_with({ move t => std.tasks.Task.cancel(move t) })
+    }
+}
+
+/// Follows or leads, for good.
+priv fn run_bucket(move log: BucketLog, move links: BucketLinks, move poller: std.sys.Poller, wakers: Vec<std.sys.Waker>, feed_waker: std.sys.Waker)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+{
+    defer bucket_links_release(move links)
+    let c = tailbird_storage.S3Client.new(log.options.place)
+    defer c.close()
+    let me = std.sync.Shared.with_mutex(links.switch, { mut s => s.me.clone() })
+    while true {
+        if log.settle(mut c, links, me, wakers) is .Some(seat) {
+            log.follow(mut c, links, move seat, me, mut poller, wakers)
+            continue
+        }
+        feed_waker.wake()
+        std.sys.Stdio.eprintln("this server leads now, in term ${log.author.term}")
+        log.lead(mut c, links, mut poller, wakers, feed_waker)
+        std.sys.Stdio.eprintln("another server leads now")
+        log.step_down(links, wakers)
+        feed_waker.wake()
+        log.start_over(links, wakers)
+    }
+}
+
+/// Finds out who leads. The result is the connection to that server, or nothing if it is this one.
+priv fn BucketLog.settle(mut log: BucketLog, mut c: tailbird_storage.S3Client, links: BucketLinks, me: ClusterNode, wakers: Vec<std.sys.Waker>) -> Option<LinkSeat>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+{
+    // whether the last connection was good for nothing
+    let mute = log.mute
+    // whose object was the last one when this server tried to reach its author
+    let called: Option<LogAuthor> = .None
+    // when a leader dies, the next one is there in a moment
+    let pause: i64 = 10
+    while true {
+        // Up to the end of the log, or to the first object of another server. That one may write as fast as
+        // this one reads, so the rest has to wait until they are connected.
+        let more = true
+        while more {
+            more = log.read_on(mut c, links, log.next + 1, wakers) > 0
+            // whoever writes is well, even if it can't be reached from here
+            if more { log.heard_ns = std.perf.now_ns() }
+            if log.last != called { break }
+        }
+        called = log.last.clone()
+        let free = true
+        if log.last is .Some(a) {
+            if a.nonce != log.author.nonce && !(a.host == me.host && a.cluster_port == me.cluster_port) {
+                let node = ClusterNode { id: a.node_id, host: a.host.clone(), kafka_port: a.kafka_port, cluster_port: a.cluster_port }
+                std.sync.Shared.with_mutex(links.shared, {
+                    mut st => {
+                        // clients that can reach it should go there, as this server can't
+                        st.cluster = .Some(ClusterView { nodes: [node.clone()], leader: .Some(node.id), term: a.term, ready: true, wanted: [], spread: true })
+                    }
+                })
+                let secret = std.sync.Shared.with_mutex(links.shared, { mut st => st.broker.token_secret.clone() })
+                let silent = false
+                match call_server(node, secret, .Feed { node: me.clone() }) {
+                    .Open(seat) => {
+                        if !mute { return .Some(move seat) }
+                        std.sys.Net.close_quiet(std.os.from_raw(seat.fd))
+                        silent = true
+                        mute = false
+                    }
+                    .Silent => { silent = true }
+                    .Refused => {}
+                }
+                let now = std.perf.now_ns()
+                free = (!silent || now - log.heard_ns >= SILENT_NS) && now - log.lost_ns >= log.hold_ns
+            }
+        }
+        if more { continue }
+        if free && log.claim(mut c, links, me, wakers) { return .None }
+        let _ = try { std.tasks.sleep(std.time.millis(pause))?; true } catch { std.tasks.Cancelled { .. } => false }
+        pause = std.num.min(pause * 2, POLL_MS)
+    }
+    .None
+}
+
+/// Applies what is new in the log before object `end`, and returns how many objects that were.
+priv fn BucketLog.read_on(mut log: BucketLog, mut c: tailbird_storage.S3Client, links: BucketLinks, end: u64, wakers: Vec<std.sys.Waker>) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+{
+    let from = log.next
+    let body = std.bytes.Bytes.new()
+    let now_ns = std.perf.now_ns()
+    let now = std.time.wall_ns()
+    let whole = try {
+        while log.next < end && c.get(log_key(log.next), 0, 0, mut body)? { log.take_object(links, log.next, body.view_of(), wakers) }
+        // after a long time, the next object may have been here and be deleted again
+        !log.is_stale() || log_ends_at(mut c, log.next)?
+    } catch { _ => { return log.next - from } }
+    if !whole {
+        log.start_over(links, wakers)
+        return 1
+    }
+    log.proven_ns = now_ns
+    log.proven_at = now
+    log.next - from
+}
+
+/// Applies log object `number`, which is the next one.
+priv fn BucketLog.take_object(mut log: BucketLog, links: BucketLinks, number: u64, data: [u8], wakers: Vec<std.sys.Waker>) needs { std.sys.Stdio, std.sys.Process } {
+    let ok = false
+    if decode_log_object(number, data) is .Some(o) {
+        // who reads along gets the messages from memory
+        for s in o.segments { if s.key.is_empty() { std.sync.Shared.with_mutex(links.cache, { mut c => c.add_segment(s.id, data[o.body_at..]) }) } }
+        ok = std.sync.Shared.with_mutex(links.shared, {
+            mut st => {
+                let known = st.apply_log_object(o)
+                let all = st.broker.unconfirmed()
+                st.broker.confirm(all)
+                st.log.saved_number = number
+                st.log.saved_segment = st.log.segment
+                known
+            }
+        })
+        log.passed(o)
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("tailbird stopped: ${log_key(number)} is damaged or from another version")
+        std.sys.Process.exit(1)
+    }
+    for i in std.sync.Shared.with_mutex(links.board, { mut b => b.reach(number) }) { wakers[i].wake() }
+}
+
+/// Tries to take the lead with an object of a new term: once it is there, the last leader can't write any
+/// more. False if another server was faster, or if nobody knows.
+priv fn BucketLog.claim(mut log: BucketLog, mut c: tailbird_storage.S3Client, links: BucketLinks, me: ClusterNode, wakers: Vec<std.sys.Waker>) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+{
+    let number = log.next
+    let first = std.sync.Shared.with_mutex(links.shared, { mut st => st.broker.token_secret.len() == 0 })
+    // a log of its own, so that the state has nothing in it if this fails
+    let entry = MessageLog.in_bucket()
+    entry.queue(if first { journal_token_secret_payload(log.secret) } else { journal_header(0, 5).into_vec() }, [])
+    let .Some(f) = entry.take_flight(number, log.author) else { return false }
+    let now_ns = std.perf.now_ns()
+    let now = std.time.wall_ns()
+    let turn: u8 = try {
+        let done = c.put(log_key(number), f.object, [], true)? is .Done || wrote(mut c, number, log.author)?
+        if done { if log_ends_at(mut c, number)? { 1 } else { 2 } } else { 0 }
+    } catch {
+        e => {
+            if !e.passes() {
+                std.sys.Stdio.eprintln("tailbird stopped: it could not save to the bucket: ${e}")
+                std.sys.Process.exit(1)
+            }
+            0
+        }
+    }
+    if turn == 2 {
+        // the log has gone on without us, and this part of it is deleted already
+        log.start_over(links, wakers)
+    }
+    if turn != 1 { return false }
+    let term = log.author.term
+    log.take_object(links, number, f.object, wakers)
+    log.author.term = term
+    log.proven_ns = now_ns
+    log.proven_at = now
+    // the workers count what is saved from here on
+    let queued = std.sync.Shared.with_mutex(links.shared, { mut st => st.log.queued })
+    std.sync.Shared.with_mutex(links.board, {
+        mut b => {
+            b.saved = queued
+            b.waiting = 0
+            b.busy = false
+            b.term = term
+        }
+    })
+    std.sync.Shared.with_mutex(links.switch, {
+        mut s => {
+            s.lead = term
+            s.number = number
+            s.fresh.clear()
+            s.trouble = 0
+            s.overtaken = false
+        }
+    })
+    std.sync.Shared.with_mutex(links.shared, {
+        mut st => {
+            st.broker.follows = false
+            st.cluster = .Some(ClusterView { nodes: [me.clone()], leader: .Some(me.id), term: term, ready: true, wanted: [], spread: true })
+            st.log.lead = term
+        }
+    })
+    true
+}
+
+/// Stops to lead. Whatever isn't confirmed is lost, and those who wait for it are told so.
+priv fn BucketLog.step_down(mut log: BucketLog, links: BucketLinks, wakers: Vec<std.sys.Waker>) {
+    let now = std.perf.now_ns()
+    log.hold_ns = if log.lost_ns > 0 && now - log.lost_ns < MAX_HOLD_NS * 5 { std.num.min(log.hold_ns * 2, MAX_HOLD_NS) } else { HOLD_NS }
+    log.lost_ns = now
+    log.heard_ns = now
+    std.sync.Shared.with_mutex(links.shared, {
+        mut st => {
+            st.log.lead = 0
+            st.log.pending.clear()
+            st.admin.ready = false
+            st.cluster = .Some(ClusterView { nodes: [], leader: .None, term: 0, ready: false, wanted: [], spread: true })
+        }
+    })
+    std.sync.Shared.with_mutex(links.switch, { mut s => { s.lead = 0; s.fresh.clear() } })
+    let waiting = std.sync.Shared.with_mutex(links.board, {
+        mut b => {
+            b.term = 0
+            b.waiting = 0
+            b.release(b.saved, true)
+        }
+    })
+    for i in waiting { wakers[i].wake() }
+}
+
+/// Reads everything from the bucket again, and puts it in the place of the state.
+priv fn BucketLog.start_over(mut log: BucketLog, links: BucketLinks, wakers: Vec<std.sys.Waker>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+{
+    log.author.term += 1
+    while true {
+        let ok = try {
+            let fresh = log.load()?
+            fresh.require_auth = log.require_auth
+            for u in log.users { if register_sasl_user(mut fresh, u.0, u.1) { fresh.http_users.push(u.0.clone()) } }
+            let epoch = std.sync.Shared.with_mutex(links.shared, {
+                mut st => {
+                    fresh.log.epoch = st.log.epoch + 1
+                    fresh.log.readers = st.log.readers
+                    fresh.admin.metrics = std.mem.replace(mut st.admin.metrics, tailbird_features.MetricsRegistry.new())
+                    st = move fresh
+                    st.log.epoch
+                }
+            })
+            // a segment may have got another meaning
+            std.sync.Shared.with_mutex(links.cache, { mut c => c.start_over(epoch) })
+            true
+        } catch {
+            e => {
+                if !(e is .Store { e: s } && s.passes()) {
+                    std.sys.Stdio.eprintln("tailbird stopped: ${e}")
+                    std.sys.Process.exit(1)
+                }
+                false
+            }
+        }
+        if ok { break }
+        let _ = try { std.tasks.sleep(std.time.millis(POLL_MS))?; true } catch { std.tasks.Cancelled { .. } => false }
+    }
+    for i in std.sync.Shared.with_mutex(links.board, { mut b => b.reach(log.next - 1) }) { wakers[i].wake() }
+}
+
+/// Reads along with the leader until it is gone.
+priv fn BucketLog.follow(mut log: BucketLog, mut c: tailbird_storage.S3Client, links: BucketLinks, move seat: LinkSeat, me: ClusterNode, mut poller: std.sys.Poller, wakers: Vec<std.sys.Waker>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+{
+    let leader: (i32, u64) = if log.last is .Some(a) { (a.node_id, a.term) } else { (-1, 0) }
+    let fd = std.os.from_raw(seat.fd)
+    defer std.sys.Net.close_quiet(move fd)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    log.mute = true
+    let going = try { std.sys.Poll.register(mut poller, seat.fd, std.sys.Token { raw: FOLLOW_TOKEN }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
+    if !going { return }
+    let last = std.perf.now_ns()
+    while going {
+        // a server that was asleep first hears what it has missed
+        while going {
+            let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut seat.arrived, 1048576)?) } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => { break }
+                std.sys.IoError { .. } => .None
+            }
+            going = (got ?? 0) > 0
+            while true {
+                let word: Option<FeedWord> = match seat.keys.open(mut seat.arrived) {
+                    .More => { break }
+                    .Broken => .None
+                    .Frame { body, .. } => FeedWord.decode(body)
+                }
+                last = std.perf.now_ns()
+                match move word {
+                    .Some(.Object { number, data }) => {
+                        if number > log.next { let _ = log.read_on(mut c, links, number, wakers) }
+                        if number == log.next { log.take_object(links, number, data, wakers) }
+                        log.proven_ns = last
+                        log.proven_at = std.time.wall_ns()
+                    }
+                    .Some(.Beat { number, nodes }) => {
+                        if number >= log.next + FAR_BEHIND { log.start_over(links, wakers) } else if number >= log.next { let _ = log.read_on(mut c, links, number + 1, wakers) }
+                        // the leader has written it, so it is gone if it isn't there
+                        if number >= log.next && log.is_stale() { log.start_over(links, wakers) }
+                        if number < log.next {
+                            log.proven_ns = last
+                            log.proven_at = std.time.wall_ns()
+                        }
+                        log.mute = false
+                        log.heard_ns = std.perf.now_ns()
+                        log.lost_ns = 0
+                        log.hold_ns = 0
+                        std.sync.Shared.with_mutex(links.shared, {
+                            mut st => st.cluster = .Some(ClusterView { nodes: nodes, leader: .Some(leader.0), term: leader.1, ready: true, wanted: [], spread: true })
+                        })
+                    }
+                    .Some(.Refused { why }) => {
+                        std.sys.Stdio.eprintln("tailbird stopped: $why")
+                        std.sys.Process.exit(1)
+                    }
+                    .None => {
+                        going = false
+                        break
+                    }
+                }
+            }
+        }
+        if !going || std.perf.now_ns() - last >= SILENT_NS { break }
+        let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(BEAT_NS))?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let _ = try { std.sys.Poll.deregister(mut poller, seat.fd)?; true } catch { std.sys.IoError { .. } => false }
+}

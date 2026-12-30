@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import argparse
 import json
 import math
@@ -162,6 +163,7 @@ class SuiteConfig:
     kafka_port: int
     http_port: int
     timeout: float
+    fixed_voters: bool = False
 
 
 def encode_uvarint(value: int) -> bytes:
@@ -480,6 +482,7 @@ def _build_crc32c_table() -> Tuple[int, ...]:
 _CRC32C_TABLE = _build_crc32c_table()
 
 
+@functools.lru_cache(maxsize=32)
 def crc32c(data: bytes) -> int:
     crc = 0xFFFFFFFF
     for byte in data:
@@ -876,6 +879,7 @@ def encode_create_topics_request(
     topics: Sequence[Tuple[str, int, int]],
     timeout_ms: int = 5000,
     validate_only: bool = False,
+    settings: Optional[Dict[str, str]] = None,
 ) -> bytes:
     writer = Writer().compact_array_len(len(topics))
     for name, num_partitions, rf in topics:
@@ -884,9 +888,11 @@ def encode_create_topics_request(
             .i32(num_partitions)
             .i16(rf)
             .compact_array_len(0)
-            .compact_array_len(0)
-            .tags()
+            .compact_array_len(len(settings or {}))
         )
+        for key, value in (settings or {}).items():
+            writer.compact_string(key).compact_string(value).tags()
+        writer.tags()
     return writer.i32(timeout_ms).boolean(validate_only).tags().to_bytes()
 
 
@@ -5267,6 +5273,10 @@ class E2ESuite:
         added = parse_add_raft_voter_v0_response(
             self._kafka_call(API_ADD_RAFT_VOTER, 0, add_request)
         )
+        if self.config.fixed_voters:
+            if added["error_code"] != 42:
+                raise CheckError(f"AddRaftVoter error_code={added['error_code']} (expected 42, as this server has none)")
+            return "refused, as it should be"
         self._expect_ok(added["error_code"], "AddRaftVoter id=2")
         duplicate = parse_add_raft_voter_v0_response(
             self._kafka_call(API_ADD_RAFT_VOTER, 0, add_request)
@@ -5475,6 +5485,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=10.0,
         help="Socket and HTTP timeout in seconds",
     )
+    parser.add_argument("--fixed-voters", action="store_true", help="The server has to refuse new Raft voters")
     args = parser.parse_args(argv)
     if not args.host:
         parser.error("--host must not be empty")
@@ -5493,6 +5504,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         kafka_port=args.kafka_port,
         http_port=args.http_port,
         timeout=args.timeout,
+        fixed_voters=args.fixed_voters,
     )
     print("tailbird end-to-end Kafka & HTTP integration suite")
     print(f"  kafka:   {config.host}:{config.kafka_port}")

@@ -1,0 +1,342 @@
+namespace tailbird_storage
+
+priv fn t_creds() -> S3Credentials {
+    S3Credentials {
+        access_key: "AKIAIOSFODNN7EXAMPLE",
+        secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        zone: "us-east-1",
+    }
+}
+
+priv fn t_suite_creds() -> S3Credentials {
+    S3Credentials {
+        access_key: "AKIDEXAMPLE",
+        secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        zone: "us-east-1",
+        service: "service",
+    }
+}
+
+test "S3SigV4 AWS documentation examples" {
+    let c = t_creds()
+    let c_timestamp = "20130524T000000Z"
+    let h: Vec<S3Header> = [
+        S3Header.new("host", "examplebucket.s3.amazonaws.com"),
+        S3Header.new("range", "bytes=0-9"),
+        S3Header.new("x-amz-content-sha256", EMPTY_SHA256),
+        S3Header.new("x-amz-date", c_timestamp),
+    ]
+    assert signature(c, "GET", "/test.txt", "", h, EMPTY_SHA256, c_timestamp) == "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+
+    let ph = sha256_hex("Welcome to Amazon S3.")
+    let hp: Vec<S3Header> = [
+        S3Header.new("date", "Fri, 24 May 2013 00:00:00 GMT"),
+        S3Header.new("host", "examplebucket.s3.amazonaws.com"),
+        S3Header.new("x-amz-content-sha256", ph),
+        S3Header.new("x-amz-date", c_timestamp),
+        S3Header.new("x-amz-storage-class", "REDUCED_REDUNDANCY"),
+    ]
+    let path = uri_encode("/test$$file.text", true)
+    assert signature(c, "PUT", path, "", hp, ph, c_timestamp) == "98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"
+
+    let hb: Vec<S3Header> = [
+        S3Header.new("host", "examplebucket.s3.amazonaws.com"),
+        S3Header.new("x-amz-content-sha256", EMPTY_SHA256),
+        S3Header.new("x-amz-date", c_timestamp),
+    ]
+    assert signature(c, "GET", "/", "lifecycle=", hb, EMPTY_SHA256, c_timestamp) == "fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543"
+    assert signature(c, "GET", "/", "max-keys=2&prefix=J", hb, EMPTY_SHA256, c_timestamp) == "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"
+}
+
+test "S3SigV4 sign_s3_request PUT GET DELETE HEAD deterministic" {
+    let c = t_creds()
+    let host = "examplebucket.s3.amazonaws.com"
+    let stamp = "20130524T000000Z"
+    let extra = Vec.new<S3Header>()
+    let put = sign_s3_request(c, "PUT", host, "/test.txt", "", extra, EMPTY_SHA256, stamp)
+    assert put.signature == "ea04dce2c5225534613582aa88f3fa9164370b73f396ad0e8cfeda0e9ef6669e"
+    assert put.authorization == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;x-amz-content-sha256;x-amz-date,Signature=ea04dce2c5225534613582aa88f3fa9164370b73f396ad0e8cfeda0e9ef6669e"
+    assert put.headers.len() == 3
+    assert put.headers[0].name == "host"
+    assert put.headers[1].name == "x-amz-content-sha256"
+    assert put.headers[2].name == "x-amz-date"
+
+    let get = sign_s3_request(c, "GET", host, "/test.txt", "", extra, EMPTY_SHA256, stamp)
+    assert get.signature == "df548e2ce037944d03f3e68682813b093763996d597cf890ca3d9037fd231eb4"
+    assert get.authorization == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;x-amz-content-sha256;x-amz-date,Signature=df548e2ce037944d03f3e68682813b093763996d597cf890ca3d9037fd231eb4"
+    let del = sign_s3_request(c, "DELETE", host, "/test.txt", "", extra, EMPTY_SHA256, stamp)
+    assert del.signature == "6c438fd8462d72c52c853c21024341c13138927b9fa4d2863a4f639bc99f25fe"
+    assert del.authorization == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;x-amz-content-sha256;x-amz-date,Signature=6c438fd8462d72c52c853c21024341c13138927b9fa4d2863a4f639bc99f25fe"
+    let head = sign_s3_request(c, "HEAD", host, "/test.txt", "", extra, EMPTY_SHA256, stamp)
+    assert head.signature == "69463d8f0bf59cfd12d6fc9f45cd84a5323d7bf3c5bd316736a2f8e50c8959a7"
+    assert head.authorization == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;x-amz-content-sha256;x-amz-date,Signature=69463d8f0bf59cfd12d6fc9f45cd84a5323d7bf3c5bd316736a2f8e50c8959a7"
+    let spike_creds = S3Credentials { access: "AKIAIOSFODNN7EXAMPLE", secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", zone: "us-east-1" }
+    assert signature(spike_creds, "HEAD", "/test.txt", "", head.headers, EMPTY_SHA256, stamp) == head.signature
+    assert head.signature == signature(c, "HEAD", "/test.txt", "", head.headers, EMPTY_SHA256, stamp)
+    assert head.authorization == authorization(c, "HEAD", "/test.txt", "", head.headers, EMPTY_SHA256, stamp)
+
+    let body = sign_s3_request_body(c, "PUT", host, "/test.txt", "", extra, b"Welcome to Amazon S3.", stamp)
+    assert body.payload_hash == sha256_hex("Welcome to Amazon S3.")
+}
+
+test "SigV4 URI canonical headers credentials and stamp edges" {
+    assert uri_encode("AZaz09-._~", true) == "AZaz09-._~"
+    assert uri_encode(" /+%", true) == "%20/%2B%25"
+    assert uri_encode(" /+%", false) == "%20%2F%2B%25"
+    assert uri_encode("é", true) == "%C3%A9"
+    assert canonical_header_value("  a \t  b  ") == "a b"
+    assert canonical_header_value("") == ""
+    let hs = canonical_headers([
+        S3Header.new("X-Test", " b  c "),
+        S3Header.new("A", "1"),
+        S3Header.new("x-test", "a"),
+    ])
+    assert hs.len() == 2
+    assert hs[0].name == "a" && hs[0].value == "1"
+    assert hs[1].name == "x-test" && hs[1].value == "b c,a"
+
+    let c = S3Credentials { access: "AK", secret: "SK", zone: "us-east-1" }
+    let alias = S3Credentials { access_key: "AK", secret_key: "SK", zone: "us-east-1" }
+    let mixed = S3Credentials { access: "AK", secret_key: "SK", zone: "us-east-1" }
+    let stamp = "20130524T000000Z"
+    let headers = Vec.new<S3Header>()
+    let sig = signature(c, "GET", "/", "", headers, EMPTY_SHA256, stamp)
+    assert signature(alias, "GET", "/", "", headers, EMPTY_SHA256, stamp) == sig
+    assert signature(mixed, "GET", "/", "", headers, EMPTY_SHA256, stamp) == sig
+
+    let empty_put = sign_s3_request_body(c, "PUT", "h", "/k", "", headers, Vec.new<u8>(), stamp)
+    assert empty_put.payload_hash == EMPTY_SHA256
+    assert empty_put.signature == sign_s3_request(c, "PUT", "h", "/k", "", headers, EMPTY_SHA256, stamp).signature
+    let body_put = sign_s3_request_body(c, "PUT", "h", "/k", "", headers, b"data", stamp)
+    assert body_put.payload_hash == sha256_hex("data")
+    assert body_put.signature != empty_put.signature
+
+    let extra: Vec<S3Header> = [S3Header.new("X-Amz-Meta", "  a  b ")]
+    let signed = sign_s3_request(c, "GET", "h", "/k", "", extra, EMPTY_SHA256, stamp)
+    assert signed.canonical_request.contains("\nx-amz-meta:a b\n")
+    assert signed.authorization.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-meta")
+
+    let odd_stamp = "1234567é9"
+    let odd_sig = signature(c, "GET", "/", "", headers, EMPTY_SHA256, odd_stamp)
+    assert odd_sig.len() == 64
+
+    let empty_headers = Vec.new<S3Header>()
+    let sorted_q = canonical_request_text("GET", "/", "b=2&a=1", empty_headers, EMPTY_SHA256)
+    assert sorted_q.contains("\n/\na=1&b=2\n")
+    let dup_q = canonical_request_text("GET", "/", "a=2&a=1", empty_headers, EMPTY_SHA256)
+    assert dup_q.contains("\n/\na=1&a=2\n")
+    let bare_q = canonical_request_text("GET", "/", "flag", empty_headers, EMPTY_SHA256)
+    assert bare_q.contains("\n/\nflag=\n")
+    let encoded_q = canonical_request_text("GET", "/", "x=%2f&prefix=a%20b&raw=a b", empty_headers, EMPTY_SHA256)
+    assert encoded_q.contains("\n/\nprefix=a%20b&raw=a%20b&x=%2F\n")
+}
+
+test "S3SigV4 official AWS test suite vectors" {
+    let c = t_suite_creds()
+    let stamp = "20150830T123600Z"
+    let empty_headers = Vec.new<S3Header>()
+    let base_headers: Vec<S3Header> = [
+        S3Header.new("Host", "example.amazonaws.com"),
+        S3Header.new("X-Amz-Date", stamp),
+    ]
+    let expected_creq = "GET\n/\n\nhost:example.amazonaws.com\nx-amz-date:20150830T123600Z\n\nhost;x-amz-date\n${EMPTY_SHA256}"
+    assert canonical_request_text("GET", "/", "", base_headers, EMPTY_SHA256) == expected_creq
+    let get_vanilla = signature(c, "GET", "/", "", base_headers, EMPTY_SHA256, stamp)
+    assert get_vanilla == "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"
+    assert signature(c, "GET", "", "", base_headers, EMPTY_SHA256, stamp) == get_vanilla
+    assert signature(c, "GET", "/%E1%88%B4", "", base_headers, EMPTY_SHA256, stamp) == signature(c, "GET", "/ሴ", "", base_headers, EMPTY_SHA256, stamp)
+    assert authorization(c, "GET", "/", "", base_headers, EMPTY_SHA256, stamp).contains("Signature=$get_vanilla")
+    let vanilla_signed = sign_s3_request(c, "GET", "example.amazonaws.com", "/", "", empty_headers, EMPTY_SHA256, stamp)
+    assert vanilla_signed.string_to_sign == "AWS4-HMAC-SHA256\n20150830T123600Z\n20150830/us-east-1/service/aws4_request\n${sha256_hex(vanilla_signed.canonical_request)}"
+    assert vanilla_signed.canonical_request == canonical_request_text("GET", "/", "", [
+        S3Header.new("Host", "example.amazonaws.com"),
+        S3Header.new("X-Amz-Content-Sha256", EMPTY_SHA256),
+        S3Header.new("X-Amz-Date", stamp),
+    ], EMPTY_SHA256)
+    assert sign_s3_request(c, "GET", "example.amazonaws.com", "", "", empty_headers, EMPTY_SHA256, stamp).canonical_request == vanilla_signed.canonical_request
+
+    assert signature(c, "GET", "/", "Param2=value2&Param1=value1", base_headers, EMPTY_SHA256, stamp) == "b97d918cfa904a5beff61c982a1b6f458b799221646efd99d3219ec94cdf2500"
+    assert signature(c, "GET", "/", "Param1=value2&Param1=Value1", base_headers, EMPTY_SHA256, stamp) == "eedbc4e291e521cf13422ffca22be7d2eb8146eecf653089df300a15b2382bd1"
+    assert signature(c, "GET", "/", "Param1=value2&Param1=value1", base_headers, EMPTY_SHA256, stamp) == "5772eed61e12b33fae39ee5e7012498b51d56abc0abb7c60486157bd471c4694"
+    assert signature(c, "GET", "/", "ሴ=bar", base_headers, EMPTY_SHA256, stamp) == "2cdec8eed098649ff3a119c94853b13c643bcf08f8b0a1d91e12c9027818dd04"
+    assert signature(c, "GET", "/-._~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", "", base_headers, EMPTY_SHA256, stamp) == "07ef7494c76fa4850883e2b006601f940f8a34d404d0cfa977f52a65bbf5f24f"
+    assert signature(c, "GET", "/ሴ", "", base_headers, EMPTY_SHA256, stamp) == "8318018e0b0f223aa2bbf98705b62bb787dc9c0e678f255a891fd03141be5d85"
+    assert canonical_request_text("GET", "/ሴ", "", base_headers, EMPTY_SHA256).contains("\n/%E1%88%B4\n")
+    assert signature(c, "POST", "/", "", base_headers, EMPTY_SHA256, stamp) == "5da7c1a2acd57cee7505fc6676e4e544621c30862966e37dddb68e92efbe5d6b"
+
+    let trim_headers: Vec<S3Header> = [
+        S3Header.new("Host", "example.amazonaws.com"),
+        S3Header.new("My-Header1", "value1"),
+        S3Header.new("My-Header2", "\"a   b   c\""),
+        S3Header.new("X-Amz-Date", stamp),
+    ]
+    assert signature(c, "GET", "/", "", trim_headers, EMPTY_SHA256, stamp) == "acc3ed3afb60bb290fc8d2dd0098b9911fcaa05412b367055dee359757a9c736"
+    let multiline_headers: Vec<S3Header> = [
+        S3Header.new("Host", "example.amazonaws.com"),
+        S3Header.new("My-Header1", "value1\n  value2\n     value3"),
+        S3Header.new("X-Amz-Date", stamp),
+    ]
+    assert canonical_request_text("GET", "/", "", multiline_headers, EMPTY_SHA256).contains("my-header1:value1,value2,value3\n")
+    assert signature(c, "GET", "/", "", multiline_headers, EMPTY_SHA256, stamp) == "ba17b383a53190154eb5fa66a1b836cc297cc0a3d70a5d00705980573d8ff790"
+    let duplicate_headers: Vec<S3Header> = [
+        S3Header.new("Host", "example.amazonaws.com"),
+        S3Header.new("My-Header1", "value2"),
+        S3Header.new("My-Header1", "value2"),
+        S3Header.new("My-Header1", "value1"),
+        S3Header.new("X-Amz-Date", stamp),
+    ]
+    assert canonical_request_text("GET", "/", "", duplicate_headers, EMPTY_SHA256).contains("my-header1:value2,value2,value1\n")
+    assert signature(c, "GET", "/", "", duplicate_headers, EMPTY_SHA256, stamp) == "c9d5ea9f3f72853aea855b47ea873832890dbdd183b4468f858259531a5138ea"
+    let order_headers: Vec<S3Header> = [
+        S3Header.new("Host", "example.amazonaws.com"),
+        S3Header.new("My-Header1", "value4"),
+        S3Header.new("My-Header1", "value1"),
+        S3Header.new("My-Header1", "value3"),
+        S3Header.new("My-Header1", "value2"),
+        S3Header.new("X-Amz-Date", stamp),
+    ]
+    assert signature(c, "GET", "/", "", order_headers, EMPTY_SHA256, stamp) == "08c7e5a9acfcfeb3ab6b2185e75ce8b1deb5e634ec47601a50643f830c755c01"
+
+    let token = "AQoDYXdzEPT//////////wEXAMPLEtc764bNrC9SAPBSM22wDOk4x4HIZ8j4FZTwdQWLWsKWHGBuFqwAeMicRXmxfpSPfIeoIYRqTflfKD8YUuwthAx7mSEI/qkPpKPi/kMcGdQrmGdeehM4IC1NtBmUpp2wUE8phUZampKsburEDy0KPkyQDYwT7WZ0wq5VSXDvp75YU9HFvlRd8Tx6q6fE8YQcHNVXAkiY9q6d+xo0rKwT38xVqr7ZD0u0iPPkUL64lIZbqBAz+scqKmlzm8FDrypNC9Yjc8fPOLn9FX9KSYvKTr4rvx3iSIlTJabIQwj2ICCR/oLxBA=="
+    let tc = S3Credentials {
+        access_key: "AKIDEXAMPLE",
+        secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        zone: "us-east-1",
+        service: "service",
+        session_token: token.clone(),
+    }
+    assert signature(tc, "POST", "/", "", base_headers, EMPTY_SHA256, stamp) == "85d96828115b5dc0cfc3bd16ad9e210dd772bbebba041836c64533a82be05ead"
+    let explicit_headers: Vec<S3Header> = [
+        S3Header.new("Host", "example.amazonaws.com"),
+        S3Header.new("X-Amz-Date", stamp),
+        S3Header.new("X-Amz-Security-Token", token),
+    ]
+    assert signature(c, "POST", "/", "", explicit_headers, EMPTY_SHA256, stamp) == "85d96828115b5dc0cfc3bd16ad9e210dd772bbebba041836c64533a82be05ead"
+    let sts_signed_headers: Vec<S3Header> = [
+        S3Header.new("Host", "example.amazonaws.com"),
+        S3Header.new("X-Amz-Content-Sha256", EMPTY_SHA256),
+        S3Header.new("X-Amz-Date", stamp),
+        S3Header.new("X-Amz-Security-Token", token),
+    ]
+    let sts = sign_s3_request(tc, "POST", "example.amazonaws.com", "/", "", empty_headers, EMPTY_SHA256, stamp)
+    assert sts.signature == signature(tc, "POST", "/", "", sts_signed_headers, EMPTY_SHA256, stamp)
+    assert sts.authorization.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token")
+    assert sts.headers.len() == 4
+    assert sts.headers[3].name == "x-amz-security-token" && sts.headers[3].value == token
+    let explicit_token: Vec<S3Header> = [S3Header.new("X-Amz-Security-Token", token)]
+    let sts_explicit = sign_s3_request(tc, "POST", "example.amazonaws.com", "/", "", explicit_token, EMPTY_SHA256, stamp)
+    assert sts_explicit.signature == sts.signature
+    assert sts_explicit.headers.len() == 4
+    assert sts_explicit.headers[3].value == token
+}
+
+test "SigV4 URI encoding canonical query and path edges" {
+    assert uri_encode("/a b/%2f/%zz/é", true) == "/a%20b/%2F/%25zz/%C3%A9"
+    assert uri_encode(uri_encode("/a b/é", true), true) == "/a%20b/%C3%A9"
+    assert uri_encode("a/b?c=d&e", false) == "a%2Fb%3Fc%3Dd%26e"
+    assert uri_encode("AZaz09-._~", true) == "AZaz09-._~"
+    assert uri_encode("", true) == "/"
+    assert uri_encode("", false) == ""
+    assert uri_encode("/a%7eb/%20/%2520/%2f", true) == "/a~b/%20/%2520/%2F"
+    let empty_headers = Vec.new<S3Header>()
+    let empty_path = canonical_request_text("GET", "", "", empty_headers, EMPTY_SHA256)
+    assert empty_path == "GET\n/\n\n\n\n${EMPTY_SHA256}"
+    let raw_path = canonical_request_text("GET", r#"/test$$file.text"#, "", empty_headers, EMPTY_SHA256)
+    let encoded_path = canonical_request_text("GET", "/test%24%24file.text", "", empty_headers, EMPTY_SHA256)
+    assert raw_path == encoded_path
+    assert raw_path.contains("\n/test%24%24file.text\n")
+    let q = canonical_request_text("GET", "/", "b=2&a=2&a=1&a=&=empty&&flag&k=&k&&x=%2f&x=a%20b&raw=a b", empty_headers, EMPTY_SHA256)
+    assert q.contains("\n/\n=empty&a=&a=1&a=2&b=2&flag=&k=&k=&raw=a%20b&x=%2F&x=a%20b\n")
+    let tie = canonical_request_text("GET", "/", "a=2&a=z&a=A", empty_headers, EMPTY_SHA256)
+    assert tie.contains("\n/\na=2&a=A&a=z\n")
+}
+
+test "SigV4 canonical headers duplicates multiline and sorting" {
+    assert canonical_header_value("\t a\t\tb  \r\n  c\n") == "a b,c"
+    assert canonical_header_value("a\n\nb") == "a,b"
+    assert canonical_header_value("  a \t  b  ") == "a b"
+    assert canonical_header_value("") == ""
+    let hs = canonical_headers([
+        S3Header.new("X-Zed", " 4 "),
+        S3Header.new("host", "example"),
+        S3Header.new("A-Header", "1"),
+        S3Header.new("x-zed", "2\t\t3"),
+        S3Header.new("X-Zed", "5"),
+        S3Header.new("a-header", "0"),
+    ])
+    assert hs.len() == 3
+    assert hs[0].name == "a-header" && hs[0].value == "1,0"
+    assert hs[1].name == "host" && hs[1].value == "example"
+    assert hs[2].name == "x-zed" && hs[2].value == "4,2 3,5"
+    let c = t_creds()
+    let empty_headers = Vec.new<S3Header>()
+    let short_sig = signature(c, "GET", "/", "", empty_headers, EMPTY_SHA256, "1234")
+    assert short_sig.len() == 64
+    let unicode_stamp = signature(c, "GET", "/", "", empty_headers, EMPTY_SHA256, "1234567é9")
+    assert unicode_stamp.len() == 64
+}
+
+test "SigV4 extra official vectors query encoding and token precedence" {
+    let c = t_suite_creds()
+    let stamp = "20150830T123600Z"
+    let base_headers: Vec<S3Header> = [
+        S3Header.new("Host", "example.amazonaws.com"),
+        S3Header.new("X-Amz-Date", stamp),
+    ]
+    assert signature(c, "GET", "/", "Param1=value1", base_headers, EMPTY_SHA256, stamp) == "a67d582fa61cc504c4bae71f336f98b97f1ea3c7a6bfe1b6e45aec72011b9aeb"
+    assert signature(c, "GET", "/", "-._~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz=-._~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", base_headers, EMPTY_SHA256, stamp) == "9c3e54bfcdf0b19771a7f523ee5669cdf59bc7cc0884027167c21bb143a40197"
+    let sort_headers: Vec<S3Header> = [
+        S3Header.new("Host", "example.amazonaws.com"),
+        S3Header.new("My-Header1", "value1"),
+        S3Header.new("X-Amz-Date", stamp),
+    ]
+    assert signature(c, "POST", "/", "", sort_headers, EMPTY_SHA256, stamp) == "c5410059b04c1ee005303aed430f6e6645f61f4dc9e1461ec8f8916fdf18852c"
+    let value_headers: Vec<S3Header> = [
+        S3Header.new("Host", "example.amazonaws.com"),
+        S3Header.new("My-Header1", "VALUE1"),
+        S3Header.new("X-Amz-Date", stamp),
+    ]
+    assert signature(c, "POST", "/", "", value_headers, EMPTY_SHA256, stamp) == "cdbc9802e29d2942e5e10b5bccfdd67c5f22c7c4e8ae67b53629efa58b974b7d"
+    let form = sha256_hex("Param1=value1")
+    let form_headers: Vec<S3Header> = [
+        S3Header.new("Content-Type", "application/x-www-form-urlencoded"),
+        S3Header.new("Host", "example.amazonaws.com"),
+        S3Header.new("X-Amz-Date", stamp),
+    ]
+    assert signature(c, "POST", "/", "", form_headers, form, stamp) == "ff11897932ad3f4e8b18135d722051e5ac45fc38421b1da7b9d196a0fe09473a"
+    let form_params: Vec<S3Header> = [
+        S3Header.new("Content-Type", "application/x-www-form-urlencoded; charset=utf8"),
+        S3Header.new("Host", "example.amazonaws.com"),
+        S3Header.new("X-Amz-Date", stamp),
+    ]
+    assert signature(c, "POST", "/", "", form_params, form, stamp) == "1a72ec8f64bd914b0e42e42607c7fbce7fb2c7465f63e3092b3b0d39fa77a6fe"
+
+    let empty_headers = Vec.new<S3Header>()
+    let canonical_q = canonical_request_text("GET", "/", "a%31=2&a1=1&a1=&a=&flag&flag=z&x=%2b&x=+", empty_headers, EMPTY_SHA256)
+    assert canonical_q.contains("\n/\na=&a1=&a1=1&a1=2&flag=&flag=z&x=%2B&x=%2B\n")
+    let special_path = canonical_request_text("GET", "/%2e%2e/a%20b/%7e/%2f%2F/%zz/%E1%88%B4", "", empty_headers, EMPTY_SHA256)
+    assert special_path.contains("\n/../a%20b/~/%2F%2F/%25zz/%E1%88%B4\n")
+
+    let token_creds = S3Credentials {
+        access_key: "AKIDEXAMPLE",
+        secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        zone: "us-east-1",
+        service: "service",
+        security_token: "tok-123",
+    }
+    let auto = sign_s3_request(token_creds, "GET", "example.amazonaws.com", "/", "", empty_headers, EMPTY_SHA256, stamp)
+    assert auto.headers.len() == 4
+    assert auto.headers[3].name == "x-amz-security-token" && auto.headers[3].value == "tok-123"
+    assert auto.authorization.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token")
+    let explicit_headers: Vec<S3Header> = [S3Header.new("X-Amz-Security-Token", "tok-123")]
+    let explicit = sign_s3_request(token_creds, "GET", "example.amazonaws.com", "/", "", explicit_headers, EMPTY_SHA256, stamp)
+    assert explicit.headers.len() == 4
+    assert explicit.signature == auto.signature
+    assert signature(token_creds, "GET", "/", "", auto.headers, EMPTY_SHA256, stamp) == auto.signature
+    let override_headers: Vec<S3Header> = [S3Header.new("x-amz-security-token", "other")]
+    let overridden = sign_s3_request(token_creds, "GET", "example.amazonaws.com", "/", "", override_headers, EMPTY_SHA256, stamp)
+    assert overridden.headers.len() == 4
+    assert overridden.headers[3].value == "other"
+    assert overridden.signature != auto.signature
+}
+

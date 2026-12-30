@@ -8,7 +8,7 @@ Package {
         Dep { name: "tailbird_proto", source: .Path { path: "../tailbird_proto" } }
         Dep { name: "tailbird_wal", source: .Path { path: "../tailbird_wal" } }
         Dep { name: "tailbird_raft", source: .Path { path: "../tailbird_raft" } }
-        Dep { name: "tailbird_storage", source: .Path { path: "../tailbird_storage" } }
+        Dep { name: "tailbird_storage", source: .Path { path: "../tailbird_storage" }, caps: [.Fs, .Net, .Random, .Clock] }
         Dep { name: "tailbird_broker", source: .Path { path: "../tailbird_broker" } }
         Dep { name: "tailbird_features", source: .Path { path: "../tailbird_features" } }
         Dep { name: "tailbird_sim", source: .Path { path: "../tailbird_sim" } }

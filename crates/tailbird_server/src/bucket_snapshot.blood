@@ -1,0 +1,208 @@
+namespace tailbird_server
+
+// Now and then a server stores its whole state, so that the next one doesn't have to read the log from
+// its beginning. Snapshot N holds what log objects 1 to N say.
+//
+//   "TBS1" | number | term | segments | broker | CRC-32C of all before
+
+const SNAPSHOT_MAGIC: [u8; 4] = b"TBS1"
+/// A snapshot comes after this many log objects,
+const SNAPSHOT_EVERY: u64 = 500
+/// but a large one only once the log since the last has a quarter of its size,
+const SNAPSHOT_SHARE: u64 = 4
+/// or after this many.
+const SNAPSHOT_LATEST: u64 = 5000
+/// Older ones stay for servers that are just reading them.
+const SNAPSHOTS_KEPT: u64 = 2
+const SNAPSHOT_TRIES: u64 = 5
+
+pub fn snapshot_key(number: u64) -> str { "snapshots/${padded(number)}" }
+
+pub fn snapshot_number(key: str) -> Option<u64> {
+    if !key.starts_with("snapshots/") || key.len() != 30 { return .None }
+    try { .Some(std.num.parse_u64(key[10..30])?) } catch { _ => .None }
+}
+
+/// The state after log object `number`, which is of `term`.
+fn ServerState.snapshot(state: ServerState, number: u64, term: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_bytes(SNAPSHOT_MAGIC)
+    tailbird_broker.put_u64(mut out, number)
+    tailbird_broker.put_u64(mut out, term)
+    tailbird_broker.put_u64(mut out, state.log.segment.to_u64())
+    tailbird_broker.put_u64(mut out, state.log.merged.to_u64())
+    tailbird_broker.put_u64(mut out, state.log.segments.len())
+    let homes = state.log.segments.values_view()
+    let n: u64 = 0
+    for id in state.log.segments.keys_view() {
+        let h = homes[n]
+        n += 1
+        tailbird_broker.put_u64(mut out, id.to_u64())
+        // most are in log objects, and a number is shorter than a key
+        let inline = log_number(h.key) ?? 0
+        tailbird_broker.put_u64(mut out, inline)
+        if inline == 0 { tailbird_broker.put_str(mut out, h.key) }
+        tailbird_broker.put_u64(mut out, h.at)
+        tailbird_broker.put_u64(mut out, h.len)
+    }
+    state.broker.save_state(mut out)
+    let sum = std.hash.crc32c(out.view_of())
+    out.push_u32_be(sum)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Fills a new state with snapshot `number`, and returns its term. Nothing if it is damaged.
+fn ServerState.load_snapshot(mut state: ServerState, number: u64, data: [u8]) -> Option<u64> {
+    if data.len() < 8 || !std.bytes.eq(data[0..4], SNAPSHOT_MAGIC) { return .None }
+    let end = data.len() - 4
+    if std.hash.crc32c(data[0..end]) != std.bytes.load_u32_be(data, end) { return .None }
+    let term = try {
+        let r = tailbird_broker.StateReader.new(std.slice.to_vec(data[4..end]))
+        if r.u64()? != number { return .None }
+        let term = r.u64()?
+        state.log.segment = r.u64()?.to_u32()
+        state.log.merged = r.u64()?.to_u32()
+        for _ in 0..r.count()? {
+            let id = r.u64()?.to_u32()
+            let inline = r.u64()?
+            let key = if inline == 0 { r.str()? } else { log_key(inline) }
+            state.log.segments.insert(id, SegmentHome { key: key, at: r.u64()?, len: r.u64()? })
+        }
+        state.broker.load_state(mut r)?
+        if !r.at_end() { return .None }
+        term
+    } catch { std.Malformed { .. } => { return .None } }
+    // what the log would have brought along
+    for t in state.broker.list_topics() { let _ = register_topic_id(mut state, t.name) }
+    let groups: Vec<str> = []
+    for g in state.broker.group_offsets.keys_view() { groups.push(g.clone()) }
+    for g in groups { upsert_group(mut state.admin, g, "Empty", 0, []) }
+    .Some(term)
+}
+
+/// Decides when a snapshot is due.
+pub struct SnapshotPace {
+    /// Log objects since the last one, and the size of what they say.
+    pub objects: u64 = 0
+    pub bytes: u64 = 0
+    /// The size of the last one.
+    pub last: u64 = 0
+}
+
+fn SnapshotPace.due(p: SnapshotPace) -> bool {
+    p.objects >= SNAPSHOT_EVERY && (p.bytes >= p.last / SNAPSHOT_SHARE || p.objects >= SNAPSHOT_LATEST)
+}
+
+/// Where the thread that writes the log leaves a snapshot for the one that stores it.
+pub struct SnapshotDesk {
+    number: u64 = 0
+    data: Vec<u8> = []
+    busy: bool = false
+}
+
+/// Stores snapshots for good. The log doesn't need them, so a store that fails only makes the next
+/// start slower.
+fn run_snapshots(
+    move desk: std.sync.Shared<std.sync.Mutex<SnapshotDesk>>,
+    move ready: std.sync.Shared<std.sync.Semaphore>,
+    place: tailbird_storage.BucketPlace,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+    defer std.sync.Shared.release_mutex(move desk)
+    defer std.sync.Shared.release(move ready)
+    let c = tailbird_storage.S3Client.new(place)
+    defer c.close()
+    while true {
+        std.sync.Shared.with(ready, { s => s.acquire(1) })
+        let job = std.sync.Shared.with_mutex(desk, { mut d => (d.number, std.mem.take(mut d.data)) })
+        let pause: i64 = 100
+        for n in 1..SNAPSHOT_TRIES + 1 {
+            let done = try {
+                let _ = c.put(snapshot_key(job.0), job.1, [], true)?
+                let old: Vec<str> = []
+                for o in c.list("snapshots/", "")? { if snapshot_number(o.key) is .Some(_) { old.push(o.key.clone()) } }
+                for i in 0..old.len() { if i + SNAPSHOTS_KEPT < old.len() { c.delete(old[i])? } }
+                true
+            } catch {
+                e => {
+                    if n == SNAPSHOT_TRIES || !e.passes() {
+                        std.sys.Stdio.eprintln("a snapshot could not be stored, so the next start takes longer: ${e}")
+                        true
+                    } else { false }
+                }
+            }
+            if done { break }
+            let slept = try { std.tasks.sleep(std.time.millis(pause))?; true } catch { std.tasks.Cancelled { .. } => false }
+            if !slept { return }
+            pause *= 3
+        }
+        std.sync.Shared.with_mutex(desk, { mut d => d.busy = false })
+    }
+}
+
+/// The newest snapshot, if there is any: its number and its bytes.
+fn newest_snapshot(mut c: tailbird_storage.S3Client) -> Option<(u64, Vec<u8>)>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { tailbird_storage.S3Error }
+{
+    while true {
+        let newest: Option<u64> = .None
+        for o in c.list("snapshots/", "")? { if snapshot_number(o.key) is .Some(n) { newest = .Some(n) } }
+        let .Some(number) = newest else { return .None }
+        let body = std.bytes.Bytes.new()
+        if c.get(snapshot_key(number), 0, 0, mut body)? { return .Some((number, std.bytes.Bytes.into_vec(move body))) }
+        // a newer one has replaced it since the listing
+    }
+    .None
+}
+
+test "a server that loads a snapshot goes on like the one that made it" {
+    let a = t_bucket_state()
+    let _ = t_fill(mut a, "small", 100, 3, 1)
+    let .Some(one) = a.log.take_flight(1, t_log_author()) else { return assert false }
+    let _ = t_fill(mut a, "large", INLINE_BYTES + 1, 4, 4)
+    journal_persist(mut a, journal_offset_commit_payload("g", "small", 0, 2, "note"))
+    let _ = a.broker.offset_commit("g", "small", 0, 2, "note")
+    let .Some(two) = a.log.take_flight(2, t_log_author()) else { return assert false }
+    let data = a.snapshot(2, 7)
+    let b = ServerState.new(tailbird_types.ClusterConfig {})
+    b.log = MessageLog.in_bucket()
+    assert b.load_snapshot(2, data) == .Some(7)
+    assert b.log.segment == a.log.segment && b.log.segments == a.log.segments && b.log.segments.len() == 2
+    assert b.snapshot(2, 7) == data
+    assert find_topic_by_uuid(b, topic_uuid("large")) == .Some("large") && b.admin.groups.contains_str("g")
+    // it is what the log says, too
+    let c = t_bucket_state()
+    for f in [one, two] {
+        let .Some(o) = decode_log_object(f.number, f.object) else { return assert false }
+        assert c.apply_log_object(o)
+    }
+    assert c.snapshot(2, 7) == data
+}
+
+test "a snapshot with any byte changed or missing is refused" {
+    let a = t_bucket_state()
+    let _ = t_fill(mut a, "t", 100, 3, 1)
+    let _ = a.log.take_flight(1, t_log_author())
+    let data = a.snapshot(1, 1)
+    let other = ServerState.new(tailbird_types.ClusterConfig {})
+    assert other.load_snapshot(2, data) is .None
+    for n in 0..data.len() {
+        let bad = data.clone()
+        bad[n] = bad[n] ^ 1
+        let x = ServerState.new(tailbird_types.ClusterConfig {})
+        assert x.load_snapshot(1, bad) is .None && x.load_snapshot(1, data[0..n]) is .None
+    }
+}
+
+test "snapshots come more rarely if they are large" {
+    let p = SnapshotPace { objects: SNAPSHOT_EVERY - 1, bytes: 1000000 }
+    assert !p.due()
+    p.objects += 1
+    assert p.due()
+    p.last = 4000001
+    assert p.due()
+    p.last = 8000000
+    assert !p.due()
+    p.objects = SNAPSHOT_LATEST
+    assert p.due()
+    assert snapshot_number(snapshot_key(77)) == .Some(77) && snapshot_number(log_key(77)) is .None
+}

@@ -21,6 +21,21 @@ pub struct SaveBoard {
     parked: Vec<u64>
     /// In a cluster, the term in which this server leads. What it queued in another one may be gone.
     term: u64 = 0
+    /// The last log object that is in the state, if everything is kept in a bucket, and which workers want
+    /// to know when that changes.
+    number: u64 = 0
+    watching: Vec<bool> = []
+}
+
+/// Notes that log object `number` is in the state, and returns the workers to wake.
+fn SaveBoard.reach(mut b: SaveBoard, number: u64) -> Vec<u64> {
+    b.number = number
+    let out: Vec<u64> = []
+    for i in 0..b.watching.len() {
+        if b.watching[i] { out.push(i) }
+        b.watching[i] = false
+    }
+    out
 }
 
 pub enum SaveTurn { Saved, Wait { wake: bool }, Lost }

@@ -294,9 +294,9 @@ def a_late_server_catches_up():
     c = Cluster("late", start=(1, 2))
     _, s = c.leader()
     s.create("t")
-    sent = [b"%d " % i * 100_000 for i in range(150)]
+    sent = [b"%d " % (i % 5) * 150_000 for i in range(150)]  # few different ones, as Python takes long for their checksums
     for value in sent:
-        s.send("t", value)
+        s.send("t", value, base_timestamp=1)
     s.transaction("t", b"committed", "x", True)
     s.ask(API_OFFSET_COMMIT, 8, encode_offset_commit_request("g", -1, "", "t", 0, 77), parse_offset_commit_response)
     before = c.entries(1)

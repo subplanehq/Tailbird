@@ -1,0 +1,120 @@
+namespace tailbird_server
+
+// The threads that write to the bucket. What they get may take any time, as a store can be slow or away,
+// so the thread that leads never waits for them: they tell it when something is done.
+
+/// How many parts are uploaded at once.
+const UPLOADERS: u64 = 16
+
+pub enum Upload {
+    /// Messages. An object for them is written once, so it doesn't matter if that happens twice.
+    Part { flight: u64, part: Part }
+    /// A log object, which only counts if no other server has written that one.
+    Entry { flight: u64, object: Vec<u8>, author: LogAuthor }
+}
+
+/// What became of an upload.
+pub enum UploadEnd {
+    Part { flight: u64, part: Part }
+    /// The object comes back, and when the write began that worked, by both clocks.
+    Entry { flight: u64, object: Vec<u8>, ours: bool, began_ns: u64, began_at: i64 }
+}
+
+pub struct UploadDesk {
+    term: u64 = 0
+    jobs: Vec<Upload> = []
+    ends: Vec<UploadEnd> = []
+}
+
+pub struct Uploads {
+    desk: std.sync.Shared<std.sync.Mutex<UploadDesk>>
+    waiting: std.sync.Shared<std.sync.Semaphore>
+}
+
+fn Uploads.new() -> Uploads {
+    Uploads { desk: std.sync.Shared.new_mutex(UploadDesk {}), waiting: std.sync.Shared.new(std.sync.Semaphore.new(0)) }
+}
+
+fn Uploads.share(u: Uploads) -> Uploads { Uploads { desk: u.desk.share(), waiting: u.waiting.share() } }
+
+fn uploads_release(move u: Uploads) {
+    let Uploads { desk, waiting } = move u
+    std.sync.Shared.release_mutex(move desk)
+    std.sync.Shared.release(move waiting)
+}
+
+/// Forgets what is left from another term, and what comes of it.
+fn Uploads.start(u: Uploads, term: u64) {
+    std.sync.Shared.with_mutex(u.desk, {
+        mut d => {
+            d.term = term
+            d.jobs.clear()
+            d.ends.clear()
+        }
+    })
+}
+
+fn Uploads.add(u: Uploads, move job: Upload) {
+    std.sync.Shared.with_mutex(u.desk, { mut d => d.jobs.push(move job) })
+    std.sync.Shared.with(u.waiting, { s => s.release(1) })
+}
+
+fn Uploads.ended(u: Uploads) -> Vec<UploadEnd> { std.sync.Shared.with_mutex(u.desk, { mut d => std.mem.take(mut d.ends) }) }
+
+/// Uploads for good.
+fn run_uploads(move u: Uploads, move switch: std.sync.Shared<std.sync.Mutex<Switchboard>>, place: tailbird_storage.BucketPlace, wakers: Vec<std.sys.Waker>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+{
+    defer uploads_release(move u)
+    defer std.sync.Shared.release_mutex(move switch)
+    let c = tailbird_storage.S3Client.new(place)
+    defer c.close()
+    while true {
+        std.sync.Shared.with(u.waiting, { s => s.acquire(1) })
+        let next = std.sync.Shared.with_mutex(u.desk, {
+            mut d => {
+                let first: Option<Upload> = try { .Some(d.jobs.remove(0)?) } catch { std.NotFound { .. } => .None }
+                (d.term, move first)
+            }
+        })
+        let term = next.0
+        let .Some(job) = next.1 else { continue }
+        let pause = RETRY_NS
+        while std.sync.Shared.with_mutex(u.desk, { mut d => d.term == term }) {
+            let began_ns = std.perf.now_ns()
+            let began_at = std.time.wall_ns()
+            // whether a log object is there and ours. If it was there already, that may be because the
+            // answer to an earlier try got lost.
+            let turn: Option<bool> = try {
+                .Some(match job {
+                    .Part { part, .. } => c.put(part.key, part.data, [], false)? is .Done
+                    .Entry { flight, object, author } => c.put(log_key(flight), object, [], true)? is .Done || wrote(mut c, flight, author)?
+                })
+            } catch {
+                e => {
+                    if !e.passes() {
+                        std.sys.Stdio.eprintln("tailbird stopped: it could not save to the bucket: ${e}")
+                        std.sys.Process.exit(1)
+                    }
+                    if std.sync.Shared.with_mutex(switch, { mut s => s.trouble == 0 && s.lead == term && { s.trouble = began_ns; true } }) {
+                        std.sys.Stdio.eprintln("the bucket can't be written, and nothing is confirmed until it can: ${e}")
+                    }
+                    .None
+                }
+            }
+            if turn is .Some(ours) {
+                if std.sync.Shared.with_mutex(switch, { mut s => std.mem.replace(mut s.trouble, 0) != 0 }) { std.sys.Stdio.eprintln("the bucket can be written again") }
+                let end: UploadEnd = match move job {
+                    .Part { flight, part } => .Part { flight: flight, part: move part }
+                    .Entry { flight, object, .. } => .Entry { flight: flight, object: move object, ours: ours, began_ns: began_ns, began_at: began_at }
+                }
+                std.sync.Shared.with_mutex(u.desk, { mut d => if d.term == term { d.ends.push(move end) } })
+                wakers[wakers.len() - 1].wake()
+                break
+            }
+            let slept = try { std.tasks.sleep(std.time.millis((pause / 1000000).to_i64()))?; true } catch { std.tasks.Cancelled { .. } => false }
+            if !slept { return }
+            pause = std.num.min(pause * 2, MAX_RETRY_NS)
+        }
+    }
+}

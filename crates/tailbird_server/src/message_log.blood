@@ -21,6 +21,20 @@ pub struct MessageLog {
     /// In a cluster, the term in which this server leads and serves clients, or 0.
     pub lead: u64 = 0
     pending: Vec<QueuedEntry>
+    /// Whether everything is kept in a bucket. Then a place names a segment and not a file.
+    pub in_bucket: bool = false
+    /// The segment that the next messages go to, and `at` is the offset in it.
+    segment: u32 = 0
+    segments: Map<u32, SegmentHome> = Map.new()
+    /// How many bytes of messages are queued.
+    unwritten: u64 = 0
+    /// How many segments were made by copying others together.
+    merged: u32 = 0
+    /// The log up to this object is in the bucket, and with it all segments before this one.
+    saved_number: u64 = 0
+    saved_segment: u32 = 0
+    /// Counts how often the state was read anew, as a segment may have got another meaning then.
+    epoch: u64 = 0
 }
 
 priv struct QueuedEntry {
@@ -41,6 +55,7 @@ pub struct DiskRead {
     pub topic: u64
     pub partition: u64
     pub pieces: Vec<DiskPiece>
+    epoch: u64 = 0
 }
 
 pub struct DiskPiece {
@@ -103,16 +118,25 @@ fn MessageLog.open(durable: bool, dir: str, fd: i32, at: u64) -> MessageLog {
 
 /// Where a body of `len` bytes goes if it is queued next, after a head of `head_len`.
 fn MessageLog.next_place(log: MessageLog, head_len: u64, len: u64) -> tailbird_types.BatchPlace {
+    if log.in_bucket { return tailbird_types.BatchPlace { file: log.segment, at: log.at, len: len } }
     let before = if log.durable { tailbird_wal.HDR_LEN + head_len } else { 0 }
     tailbird_types.BatchPlace { file: (log.fds.len() - 1).to_u32(), at: log.at + before, len: len }
 }
 
 fn MessageLog.queue(mut log: MessageLog, move head: Vec<u8>, move body: Vec<u8>) {
-    let len = body.len() + if log.durable { tailbird_wal.HDR_LEN + head.len() } else { 0 }
-    let fd = log.fds[log.fds.len() - 1]
+    let len = body.len() + if log.durable && !log.in_bucket { tailbird_wal.HDR_LEN + head.len() } else { 0 }
+    let fd = if log.in_bucket { log.segment.to_i32() } else { log.fds[log.fds.len() - 1] }
     log.pending.push(QueuedEntry { fd: fd, at: log.at, entry: tailbird_wal.JournalEntry { head: move head, body: move body } })
     log.at += len
     log.queued += 1
+    if log.in_bucket {
+        log.unwritten += len
+        // parts of this size are uploaded side by side
+        if log.at >= PART_BYTES {
+            log.segment += 1
+            log.at = 0
+        }
+    }
 }
 
 /// Takes what is queued. If the last file is full, this also starts a new one, and empties those
@@ -236,11 +260,13 @@ fn batch_records(mut state: ServerState, batches: Vec<tailbird_types.StoredBatch
             raw: b.raw_bytes.clone()
         })
     }
-    state.reads.push(DiskRead { topic: topic, partition: partition, pieces: pieces })
+    state.reads.push(DiskRead { topic: topic, partition: partition, pieces: pieces, epoch: state.log.epoch })
     []
 }
 
+/// The open file with this number. In a bucket it is a segment, and its number is all a reader needs.
 fn ServerState.file_fd(state: ServerState, file: u32) -> i32 {
+    if state.log.in_bucket { return file.to_i32() }
     if state.log.on { state.log.fds[file.to_u64()] } else { -1 }
 }
 
@@ -317,20 +343,25 @@ fn fill_from_disk(mut resp: PreparedKafkaResponse) needs { std.sys.Fs } {
     let reads = std.mem.take(mut resp.reads)
     for r in reads {
         let records: Option<Vec<u8>> = try { .Some(read_pieces(r.pieces)?) } catch { std.sys.IoError { .. } => .None }
-        let failed = records is .None
-        let .Some(body) = std.mem.take(mut resp.response) else { continue }
-        resp.response = .Some(match move body {
-            .Fetch(f) => {
-                if failed { f.responses[r.topic].partitions[r.partition].error_code = ERR_KAFKA_STORAGE_ERROR }
-                f.responses[r.topic].partitions[r.partition].records = records
-                .Fetch(move f)
-            }
-            .ShareFetch(f) => {
-                if failed { f.responses[r.topic].partitions[r.partition].error_code = ERR_KAFKA_STORAGE_ERROR }
-                f.responses[r.topic].partitions[r.partition].records = records
-                .ShareFetch(move f)
-            }
-            other => other
-        })
+        set_records(mut resp, r.topic, r.partition, move records)
     }
+}
+
+/// Puts the messages of one partition into the answer, or an error if they can't be read.
+fn set_records(mut resp: PreparedKafkaResponse, topic: u64, partition: u64, move records: Option<Vec<u8>>) {
+    let failed = records is .None
+    let .Some(body) = std.mem.take(mut resp.response) else { return }
+    resp.response = .Some(match move body {
+        .Fetch(f) => {
+            if failed { f.responses[topic].partitions[partition].error_code = ERR_KAFKA_STORAGE_ERROR }
+            f.responses[topic].partitions[partition].records = records
+            .Fetch(move f)
+        }
+        .ShareFetch(f) => {
+            if failed { f.responses[topic].partitions[partition].error_code = ERR_KAFKA_STORAGE_ERROR }
+            f.responses[topic].partitions[partition].records = records
+            .ShareFetch(move f)
+        }
+        other => other
+    })
 }

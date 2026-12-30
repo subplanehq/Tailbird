@@ -1,5 +1,5 @@
 // Loads a Kafka broker through franz-go and prints one JSON line for each load.
-// Usage: loadgen -broker 127.0.0.1:9092 [-acks all] wait|hold|warm|run
+// Usage: loadgen -broker 127.0.0.1:9092 [-acks all] wait|hold|warm|run|stream
 package main
 
 import (
@@ -262,10 +262,17 @@ func consume(topic string, n int) {
 func main() {
 	seconds := flag.Float64("seconds", 2, "how long each load with waiting runs")
 	n := flag.Int("messages", 300000, "how many messages the batched load sends")
+	rate := flag.Float64("rate", 0, "MB each second that stream sends in all, 0 for as much as possible")
+	producers, readers := flag.Int("producers", 4, "clients that send in stream"), flag.Int("consumers", 4, "clients that read in stream")
+	parts := flag.Int("partitions", 24, "partitions of the topic in stream")
 	flag.Parse()
 	d := time.Duration(*seconds * float64(time.Second))
 	if flag.Arg(0) == "wait" {
 		wait()
+		return
+	}
+	if flag.Arg(0) == "stream" {
+		stream(*rate, *producers, *readers, *parts, d)
 		return
 	}
 	admin := client()
@@ -287,6 +294,6 @@ func main() {
 		with("many", func() { single("many", 64, d) })
 		with("bulk", func() { batched("bulk", *n); read("bulk", *n) })
 	default:
-		log.Fatal("say wait, hold, warm or run")
+		log.Fatal("say wait, hold, warm, run or stream")
 	}
 }

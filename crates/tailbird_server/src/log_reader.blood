@@ -1,0 +1,100 @@
+namespace tailbird_server
+
+// Reads a long stretch of the log. A store takes some time for every request, so many go out at once,
+// and what they bring is applied in order.
+
+const READERS: u64 = 16
+/// How far the readers may be ahead, which bounds the memory they take.
+const READ_AHEAD: u64 = 64
+
+priv struct ReadAhead {
+    next: u64
+    end: u64
+    /// What has arrived and is not applied yet. Nothing stands for an object that isn't there.
+    got: Map<u64, Option<Vec<u8>>>
+    failed: Option<tailbird_storage.S3Error>
+}
+
+/// Applies the log objects from `from` to before `end`, all of which must be there. Raises `term` to be
+/// above theirs, and returns the size of what they say.
+fn ServerState.replay_log(mut state: ServerState, mut term: u64, place: tailbird_storage.BucketPlace, from: u64, end: u64) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { OpenError }
+{
+    let ahead = std.sync.Shared.new_mutex(ReadAhead { next: from, end: end, got: Map.new(), failed: .None })
+    defer std.sync.Shared.release_mutex(move ahead)
+    let room = std.sync.Shared.new(std.sync.Semaphore.new(READ_AHEAD))
+    defer std.sync.Shared.release(move room)
+    let arrived = std.sync.Shared.new(std.sync.Semaphore.new(0))
+    defer std.sync.Shared.release(move arrived)
+    let bytes: u64 = 0
+    let damaged: Option<u64> = .None
+    let n = from
+    let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+    scope {
+        for _ in 0..std.num.min(READERS, end - from) {
+            tasks.push_linear(fork { read_objects(ahead.share(), room.share(), arrived.share(), place) })
+        }
+        while n < end {
+            let turn = std.sync.Shared.with_mutex(ahead, { mut a => (a.got.remove(n), a.failed is .Some(_)) })
+            if turn.1 { break }
+            let .Some(object) = turn.0 else {
+                std.sync.Shared.with(arrived, { s => s.acquire(1) })
+                continue
+            }
+            let ok = false
+            if object is .Some(data) {
+                if decode_log_object(n, data) is .Some(o) {
+                    ok = state.apply_log_object(o)
+                    term = std.num.max(term, o.author.term + 1)
+                    bytes += o.body_at
+                }
+            }
+            if !ok {
+                damaged = .Some(n)
+                break
+            }
+            n += 1
+            std.sync.Shared.with(room, { s => s.release(1) })
+        }
+        // the readers end when nothing is left to read
+        std.sync.Shared.with_mutex(ahead, { mut a => a.next = a.end })
+        std.sync.Shared.with(room, { s => s.release(READERS) })
+        tasks.drain_with({ move t => std.tasks.Task.cancel(move t) })
+    }
+    if damaged is .Some(number) { fail .Damaged { number: number } }
+    if std.sync.Shared.with_mutex(ahead, { mut a => std.mem.take(mut a.failed) }) is .Some(e) { fail .Store { e: e } }
+    bytes
+}
+
+priv fn read_objects(
+    move ahead: std.sync.Shared<std.sync.Mutex<ReadAhead>>,
+    move room: std.sync.Shared<std.sync.Semaphore>,
+    move arrived: std.sync.Shared<std.sync.Semaphore>,
+    place: tailbird_storage.BucketPlace,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    defer std.sync.Shared.release_mutex(move ahead)
+    defer std.sync.Shared.release(move room)
+    defer std.sync.Shared.release(move arrived)
+    let c = tailbird_storage.S3Client.new(place)
+    defer c.close()
+    while true {
+        std.sync.Shared.with(room, { s => s.acquire(1) })
+        let mine = std.sync.Shared.with_mutex(ahead, {
+            mut a => {
+                let n = a.next
+                if n < a.end { a.next += 1 }
+                n
+            }
+        })
+        if std.sync.Shared.with_mutex(ahead, { mut a => mine >= a.end }) { return }
+        let body = std.bytes.Bytes.new()
+        try {
+            let found = c.get(log_key(mine), 0, 0, mut body)?
+            let object: Option<Vec<u8>> = if found { .Some(std.bytes.Bytes.into_vec(move body)) } else { .None }
+            std.sync.Shared.with_mutex(ahead, { mut a => a.got.insert(mine, move object) })
+        } catch {
+            e => std.sync.Shared.with_mutex(ahead, { mut a => a.failed = .Some(e) })
+        }
+        std.sync.Shared.with(arrived, { s => s.release(1) })
+    }
+}

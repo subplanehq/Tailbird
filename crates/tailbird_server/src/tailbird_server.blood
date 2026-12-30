@@ -112,7 +112,7 @@ priv fn journal_read_topic_config(mut r: tailbird_proto.WireReader) -> tailbird_
     }
 }
 
-priv fn journal_header(tag: u8, cap: u64) -> tailbird_proto.WireWriter {
+fn journal_header(tag: u8, cap: u64) -> tailbird_proto.WireWriter {
     let w = tailbird_proto.WireWriter.with_capacity(cap)
     w.write_raw(JOURNAL_MAGIC)
     w.write_u8(tag)
@@ -169,6 +169,15 @@ fn journal_produce_head(
     w.write_i64(max_timestamp)
     w.write_i32(records_len.to_i32())
     w.into_vec()
+}
+
+/// Turns the entry of a batch into one that says where the batch is, instead of coming before it.
+fn add_place(mut head: Vec<u8>, place: tailbird_types.BatchPlace) {
+    let w = tailbird_proto.WireWriter.with_capacity(12)
+    w.write_u32(place.file)
+    w.write_u64(place.at)
+    head[4] = 24
+    head.push_bytes(w.into_vec())
 }
 
 fn journal_offset_commit_payload(
@@ -414,7 +423,7 @@ priv fn journal_refresh_produced_topic(mut state: ServerState, topic: str) {
 }
 
 @inline(never)
-priv fn replay_journal_payload(mut state: ServerState, payload: [u8], at: u64) -> bool fails { tailbird_proto.ProtoError } {
+fn replay_journal_payload(mut state: ServerState, payload: [u8], at: u64) -> bool fails { tailbird_proto.ProtoError } {
     let r = tailbird_proto.WireReader.new(payload)
     let magic = r.read_raw_vec(4)?
     if !std.bytes.eq(magic, JOURNAL_MAGIC) {
@@ -450,7 +459,7 @@ priv fn replay_journal_payload(mut state: ServerState, payload: [u8], at: u64) -
         if err == tailbird_types.ERR_NONE {
             refresh_admin_topic(mut state, name)
         }
-    } else if tag == 5 {
+    } else if tag == 5 || tag == 24 {
         let topic = r.read_string()?
         let partition = r.read_i32()?
         let is_txn = r.read_bool()?
@@ -460,12 +469,18 @@ priv fn replay_journal_payload(mut state: ServerState, payload: [u8], at: u64) -
         let base_sequence = r.read_i32()?
         let base_timestamp = r.read_i64()?
         let max_timestamp = r.read_i64()?
-        let records_data = r.read_bytes()?
-        state.broker.next_place = tailbird_types.BatchPlace {
-            file: 0
-            at: at + payload.len() - records_data.len()
-            len: records_data.len()
-            base_offset: if records_data.len() >= 8 { std.bytes.load_u64_be(records_data, 0).to_i64() } else { 0 }
+        let records_data: Vec<u8> = []
+        if tag == 24 {
+            let len = r.read_i32()?.to_u64()
+            state.broker.next_place = tailbird_types.BatchPlace { file: r.read_u32()?, at: r.read_u64()?, len: len }
+        } else {
+            records_data = r.read_bytes()?
+            state.broker.next_place = tailbird_types.BatchPlace {
+                file: 0
+                at: at + payload.len() - records_data.len()
+                len: records_data.len()
+                base_offset: if records_data.len() >= 8 { std.bytes.load_u64_be(records_data, 0).to_i64() } else { 0 }
+            }
         }
         let res = state.broker.produce(
             topic,
@@ -650,6 +665,20 @@ priv fn replay_journal_payload(mut state: ServerState, payload: [u8], at: u64) -
         } else {
             let _ = state.broker.end_txn(tid, pid, epoch, r.read_bool()?)
         }
+    } else if tag == 25 || tag == 26 {
+        try {
+            if tag == 25 {
+                let number = r.read_u32()?
+                let key = r.read_string()?
+                let len = r.read_u64()?
+                state.apply_merge(number, key, len, r.read_bytes()?)?
+            } else {
+                state.log.drop_segments(r.read_bytes()?)?
+            }
+        } catch {
+            std.Malformed { .. } => { return false }
+            e => { fail e }
+        }
     }
     true
 }
@@ -724,7 +753,7 @@ pub fn register_sasl_user(mut state: ServerState, username: str, password: str) 
     }
     let salt_hash = std.crypto.sha256(std.bytes.of_str(username))
     let salt: Vec<u8> = std.slice.to_vec(salt_hash[0..16])
-    state.broker.sasl.add_scram_user(username, password, salt, 4096)
+    state.broker.sasl.add_given_user(username, password, salt, 4096)
 }
 
 pub fn version() -> str { "0.1.0" }

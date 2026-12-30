@@ -1,0 +1,649 @@
+namespace tailbird_broker
+
+// The state of a broker as bytes, so that a server can start without running everything that ever
+// happened. It holds what the log would bring back, and not what only lives in the memory of a server,
+// like the members of groups.
+
+/// Reads what the `put_` functions below wrote.
+pub struct StateReader {
+    data: Vec<u8>
+    at: u64
+}
+
+pub fn StateReader.new(move data: Vec<u8>) -> StateReader { StateReader { data: move data, at: 0 } }
+
+pub fn StateReader.at_end(r: StateReader) -> bool { r.at == r.data.len() }
+
+pub fn put_u64(mut out: std.bytes.Bytes, v: u64) {
+    let rest = v
+    while rest >= 128 {
+        out.push_byte((rest & 127).to_u8() | 128)
+        rest = rest >> 7
+    }
+    out.push_byte(rest.to_u8())
+}
+
+pub fn StateReader.u64(mut r: StateReader) -> u64 fails { std.Malformed } {
+    let out: u64 = 0
+    for i in 0u64..10 {
+        if r.at >= r.data.len() { fail std.Malformed { at: r.at } }
+        let b = r.data[r.at].to_u64()
+        r.at += 1
+        if i == 9 && b > 1 { fail std.Malformed { at: r.at } }
+        out = out | ((b & 127) << (i * 7))
+        if b < 128 { return out }
+    }
+    fail std.Malformed { at: r.at }
+}
+
+/// Small numbers of either sign take little space.
+priv fn put_i64(mut out: std.bytes.Bytes, v: i64) {
+    let u = v.to_u64()
+    put_u64(mut out, if v < 0 { ((u ^ std.u64.MAX) << 1) | 1 } else { u << 1 })
+}
+
+priv fn StateReader.i64(mut r: StateReader) -> i64 fails { std.Malformed } {
+    let u = r.u64()?
+    if u & 1 == 1 { ((u >> 1) ^ std.u64.MAX).to_i64() } else { (u >> 1).to_i64() }
+}
+
+priv fn StateReader.i32(mut r: StateReader) -> i32 fails { std.Malformed } {
+    let v = r.i64()?
+    if v < -2147483648 || v > 2147483647 { fail std.Malformed { at: r.at } }
+    v.to_i32()
+}
+
+priv fn StateReader.i16(mut r: StateReader) -> i16 fails { std.Malformed } {
+    let v = r.i64()?
+    if v < -32768 || v > 32767 { fail std.Malformed { at: r.at } }
+    v.to_i16()
+}
+
+priv fn StateReader.u32(mut r: StateReader) -> u32 fails { std.Malformed } {
+    let v = r.u64()?
+    if v > 4294967295 { fail std.Malformed { at: r.at } }
+    v.to_u32()
+}
+
+pub fn put_bytes(mut out: std.bytes.Bytes, v: [u8]) {
+    put_u64(mut out, v.len())
+    out.push_bytes(v)
+}
+
+pub fn StateReader.bytes(mut r: StateReader) -> Vec<u8> fails { std.Malformed } {
+    let n = r.count()?
+    r.at += n
+    std.slice.to_vec(r.data[r.at - n..r.at])
+}
+
+/// A number of things that follow. Each takes at least a byte, so damage can't ask for more memory than
+/// there is data.
+pub fn StateReader.count(mut r: StateReader) -> u64 fails { std.Malformed } {
+    let n = r.u64()?
+    if n > r.data.len() - r.at { fail std.Malformed { at: r.at } }
+    n
+}
+
+pub fn put_str(mut out: std.bytes.Bytes, v: str) { put_bytes(mut out, std.bytes.of_str(v)) }
+
+pub fn StateReader.str(mut r: StateReader) -> str fails { std.Malformed } { std.text.from_utf8(r.bytes()?)? }
+
+priv fn put_bool(mut out: std.bytes.Bytes, v: bool) { out.push_byte(if v { 1 } else { 0 }) }
+
+priv fn StateReader.bool(mut r: StateReader) -> bool fails { std.Malformed } {
+    let v = r.u64()?
+    if v > 1 { fail std.Malformed { at: r.at } }
+    v == 1
+}
+
+priv fn put_config(mut out: std.bytes.Bytes, c: tailbird_types.TopicConfig) {
+    put_str(mut out, c.name)
+    put_bool(mut out, c.kind is .Object)
+    put_i64(mut out, c.partitions.to_i64())
+    put_i64(mut out, c.replication_factor.to_i64())
+    put_u64(mut out, match c.cleanup_policy { .Delete => 0, .Compact => 1, .CompactDelete => 2 })
+    put_i64(mut out, c.retention_ms)
+    put_i64(mut out, c.retention_bytes)
+    put_i64(mut out, c.max_message_bytes.to_i64())
+}
+
+priv fn StateReader.config(mut r: StateReader) -> tailbird_types.TopicConfig fails { std.Malformed } {
+    let name = r.str()?
+    let object = r.bool()?
+    let partitions = r.i32()?
+    let replicas = r.i16()?
+    let policy = r.u64()?
+    if policy > 2 { fail std.Malformed { at: r.at } }
+    tailbird_types.TopicConfig {
+        name: name
+        kind: if object { .Object } else { .Replicated }
+        partitions: partitions
+        replication_factor: replicas
+        cleanup_policy: if policy == 0 { .Delete } else if policy == 1 { .Compact } else { .CompactDelete }
+        retention_ms: r.i64()?
+        retention_bytes: r.i64()?
+        max_message_bytes: r.i32()?
+    }
+}
+
+/// Batches mostly follow each other, so their differences are small.
+priv fn put_batches(mut out: std.bytes.Bytes, batches: Vec<tailbird_types.StoredBatch>) {
+    put_u64(mut out, batches.len())
+    let end: i64 = 0
+    let time: i64 = 0
+    for b in batches {
+        out.push_byte((if b.is_transactional { 1u8 } else { 0 }) | (if b.is_control { 2u8 } else { 0 }) | (if b.is_aborted { 4u8 } else { 0 })
+            | (if b.producer_id >= 0 { 8u8 } else { 0 }) | (if b.place.len > 0 { 16u8 } else { 0 }))
+        put_i64(mut out, b.base_offset.wrapping_sub(end))
+        put_u64(mut out, b.record_count.to_u64())
+        put_i64(mut out, b.base_timestamp.wrapping_sub(time))
+        put_i64(mut out, b.max_timestamp.wrapping_sub(b.base_timestamp))
+        if b.producer_id >= 0 { put_i64(mut out, b.producer_id) }
+        put_i64(mut out, b.producer_epoch.to_i64())
+        put_i64(mut out, b.base_sequence.to_i64())
+        if b.place.len > 0 {
+            put_u64(mut out, b.place.file.to_u64())
+            put_u64(mut out, b.place.at)
+            put_u64(mut out, b.place.len)
+            put_i64(mut out, b.place.base_offset.wrapping_sub(b.base_offset))
+        } else {
+            put_bytes(mut out, b.raw_bytes)
+        }
+        end = b.base_offset + b.record_count.to_i64()
+        time = b.base_timestamp
+    }
+}
+
+priv fn StateReader.batches(mut r: StateReader) -> Vec<tailbird_types.StoredBatch> fails { std.Malformed } {
+    let n = r.count()?
+    let out: Vec<tailbird_types.StoredBatch> = Vec.with_capacity(n)
+    let end: i64 = 0
+    let time: i64 = 0
+    for _ in 0..n {
+        let flags = r.u64()?
+        let base = end.wrapping_add(r.i64()?)
+        let count = r.u32()?
+        let first_time = time.wrapping_add(r.i64()?)
+        let last_time = first_time.wrapping_add(r.i64()?)
+        let producer: i64 = if flags & 8 != 0 { r.i64()? } else { -1 }
+        let epoch = r.i16()?
+        let sequence = r.i32()?
+        let place = tailbird_types.BatchPlace {}
+        let raw: Vec<u8> = []
+        if flags & 16 != 0 {
+            place = tailbird_types.BatchPlace { file: r.u32()?, at: r.u64()?, len: r.u64()?, base_offset: base.wrapping_add(r.i64()?) }
+        } else {
+            raw = r.bytes()?
+        }
+        out.push(tailbird_types.StoredBatch {
+            base_offset: base, record_count: count, producer_id: producer, producer_epoch: epoch, base_sequence: sequence
+            base_timestamp: first_time, max_timestamp: last_time
+            is_transactional: flags & 1 != 0, is_control: flags & 2 != 0, is_aborted: flags & 4 != 0
+            raw_bytes: raw, place: place
+        })
+        end = base.wrapping_add(count.to_i64())
+        time = first_time
+    }
+    out
+}
+
+priv fn put_partition(mut out: std.bytes.Bytes, p: PartitionState) {
+    put_i64(mut out, p.log_start_offset)
+    put_i64(mut out, p.next_offset)
+    put_u64(mut out, p.total_bytes)
+    put_batches(mut out, p.batches)
+    put_u64(mut out, p.producers.len())
+    let states = p.producers.values_view()
+    let n: u64 = 0
+    for id in p.producers.keys_view() {
+        let s = states[n]
+        n += 1
+        put_i64(mut out, id)
+        put_i64(mut out, s.epoch.to_i64())
+        put_i64(mut out, s.next_sequence.to_i64())
+        put_u64(mut out, s.sequences.len())
+        for q in s.sequences {
+            put_i64(mut out, q.base_sequence.to_i64())
+            put_i64(mut out, q.last_sequence.to_i64())
+            put_i64(mut out, q.base_offset)
+            put_u64(mut out, q.record_count.to_u64())
+        }
+    }
+    put_u64(mut out, p.ongoing.len())
+    for o in p.ongoing {
+        put_str(mut out, o.transactional_id)
+        put_i64(mut out, o.first_offset)
+    }
+    put_u64(mut out, p.aborted_txns.len())
+    for a in p.aborted_txns {
+        put_i64(mut out, a.producer_id)
+        put_i64(mut out, a.first_offset)
+        put_i64(mut out, a.last_offset)
+    }
+    put_u64(mut out, p.batch_txn_offsets.len())
+    let offsets = p.batch_txn_offsets.values_view()
+    n = 0
+    for id in p.batch_txn_offsets.keys_view() {
+        put_str(mut out, id)
+        put_u64(mut out, offsets[n].len())
+        for o in offsets[n] { put_i64(mut out, o) }
+        n += 1
+    }
+}
+
+priv fn StateReader.partition(mut r: StateReader) -> PartitionState fails { std.Malformed } {
+    let p = PartitionState.empty()
+    p.log_start_offset = r.i64()?
+    p.next_offset = r.i64()?
+    p.total_bytes = r.u64()?
+    p.batches = r.batches()?
+    for _ in 0..r.count()? {
+        let id = r.i64()?
+        let s = ProducerState { epoch: r.i16()?, next_sequence: r.i32()?, sequences: [] }
+        for _ in 0..r.count()? {
+            s.sequences.push(SeqRecord { base_sequence: r.i32()?, last_sequence: r.i32()?, base_offset: r.i64()?, record_count: r.u32()? })
+        }
+        p.producers.insert(id, move s)
+    }
+    for _ in 0..r.count()? { p.ongoing.push(OngoingTxn { transactional_id: r.str()?, first_offset: r.i64()? }) }
+    for _ in 0..r.count()? { p.aborted_txns.push(AbortedTxn { producer_id: r.i64()?, first_offset: r.i64()?, last_offset: r.i64()? }) }
+    for _ in 0..r.count()? {
+        let id = r.str()?
+        let offsets: Vec<i64> = []
+        for _ in 0..r.count()? { offsets.push(r.i64()?) }
+        p.batch_txn_offsets.insert(id, offsets)
+    }
+    p
+}
+
+priv fn put_txn(mut out: std.bytes.Bytes, t: TxnState) {
+    put_str(mut out, t.transactional_id)
+    put_i64(mut out, t.producer_id)
+    put_i64(mut out, t.producer_epoch.to_i64())
+    put_i64(mut out, t.timeout_ms.to_i64())
+    put_i64(mut out, t.start_time_ms)
+    put_bool(mut out, t.active)
+    put_u64(mut out, t.partitions.len())
+    for p in t.partitions {
+        put_str(mut out, p.topic)
+        put_i64(mut out, p.partition.to_i64())
+    }
+    put_u64(mut out, t.offsets.len())
+    let groups = t.offsets.values_view()
+    let g: u64 = 0
+    for group in t.offsets.keys_view() {
+        put_str(mut out, group)
+        put_u64(mut out, groups[g].len())
+        let topics = groups[g].values_view()
+        let n: u64 = 0
+        for topic in groups[g].keys_view() {
+            put_str(mut out, topic)
+            put_u64(mut out, topics[n].len())
+            let values = topics[n].values_view()
+            let k: u64 = 0
+            for part in topics[n].keys_view() {
+                put_i64(mut out, part.to_i64())
+                put_i64(mut out, values[k])
+                k += 1
+            }
+            n += 1
+        }
+        g += 1
+    }
+}
+
+priv fn StateReader.txn(mut r: StateReader) -> TxnState fails { std.Malformed } {
+    let t = TxnState {
+        transactional_id: r.str()?, producer_id: r.i64()?, producer_epoch: r.i16()?, timeout_ms: r.i32()?
+        start_time_ms: r.i64()?, active: r.bool()?, partitions: [], partition_index: Map.new(), offsets: Map.new()
+    }
+    for _ in 0..r.count()? {
+        let topic = r.str()?
+        let part = r.i32()?
+        let known = t.partition_index.get_cloned_str(topic) ?? Map.new<i32, bool>()
+        known.insert(part, true)
+        t.partition_index.insert(topic.clone(), known)
+        t.partitions.push(TxnPartition { topic: topic, partition: part })
+    }
+    for _ in 0..r.count()? {
+        let group = r.str()?
+        let topics: Map<str, Map<i32, i64>> = Map.new()
+        for _ in 0..r.count()? {
+            let topic = r.str()?
+            let values: Map<i32, i64> = Map.new()
+            for _ in 0..r.count()? {
+                let part = r.i32()?
+                values.insert(part, r.i64()?)
+            }
+            topics.insert(topic, values)
+        }
+        t.offsets.insert(group, topics)
+    }
+    t
+}
+
+pub fn BrokerEngine.save_state(e: BrokerEngine, mut out: std.bytes.Bytes) {
+    put_u64(mut out, e.next_topic_id)
+    put_u64(mut out, e.topics.len())
+    for t in e.topics.values_view() {
+        put_u64(mut out, t.id)
+        put_config(mut out, t.config)
+        put_u64(mut out, t.partitions.len())
+        for p in t.partitions { put_partition(mut out, p) }
+    }
+    put_i64(mut out, e.next_producer_id)
+    put_u64(mut out, e.producer_epochs.len())
+    let epochs = e.producer_epochs.values_view()
+    let n: u64 = 0
+    for id in e.producer_epochs.keys_view() {
+        put_i64(mut out, id)
+        put_i64(mut out, epochs[n].to_i64())
+        n += 1
+    }
+    put_u64(mut out, e.txn_by_id.len())
+    for t in e.txn_by_id.values_view() { put_txn(mut out, t) }
+    put_u64(mut out, e.producer_to_txn.len())
+    let ids = e.producer_to_txn.values_view()
+    n = 0
+    for id in e.producer_to_txn.keys_view() {
+        put_i64(mut out, id)
+        put_str(mut out, ids[n])
+        n += 1
+    }
+    put_u64(mut out, e.group_offsets.len())
+    let groups = e.group_offsets.values_view()
+    n = 0
+    for group in e.group_offsets.keys_view() {
+        put_str(mut out, group)
+        put_u64(mut out, groups[n].len())
+        let topics = groups[n].values_view()
+        let m: u64 = 0
+        for topic in groups[n].keys_view() {
+            put_str(mut out, topic)
+            put_u64(mut out, topics[m].len())
+            let values = topics[m].values_view()
+            let k: u64 = 0
+            for part in topics[m].keys_view() {
+                put_i64(mut out, part.to_i64())
+                put_i64(mut out, values[k].offset)
+                put_str(mut out, values[k].metadata)
+                k += 1
+            }
+            m += 1
+        }
+        n += 1
+    }
+    put_bytes(mut out, e.token_secret)
+    put_u64(mut out, e.next_token_seq)
+    put_u64(mut out, e.delegation_tokens.len())
+    for t in e.delegation_tokens {
+        put_str(mut out, t.token_id)
+        put_str(mut out, t.owner_principal_type)
+        put_str(mut out, t.owner_principal_name)
+        put_str(mut out, t.requester_principal_type)
+        put_str(mut out, t.requester_principal_name)
+        put_u64(mut out, t.renewers.len())
+        for w in t.renewers {
+            put_str(mut out, w.0)
+            put_str(mut out, w.1)
+        }
+        put_i64(mut out, t.issue_timestamp_ms)
+        put_i64(mut out, t.expiry_timestamp_ms)
+        put_i64(mut out, t.max_timestamp_ms)
+        put_bytes(mut out, t.hmac)
+    }
+    // logins from the command line belong to that server and that start
+    let kept: Vec<(str, SaslCredential)> = []
+    for user in e.sasl.credentials.keys_view() {
+        if e.sasl.credentials.get_cloned_str(user) is .Some(c) {
+            if !c.given { kept.push((user.clone(), c)) } else if e.sasl.hidden.get_cloned_str(user) is .Some(h) { kept.push((user.clone(), h)) }
+        }
+    }
+    put_u64(mut out, kept.len())
+    for login in kept {
+        let user = login.0
+        let c = login.1
+        put_str(mut out, user)
+        put_bytes(mut out, c.password_digest)
+        put_bytes(mut out, c.salt)
+        put_u64(mut out, c.iterations.to_u64())
+        put_bytes(mut out, c.stored_key)
+        put_bytes(mut out, c.server_key)
+    }
+    put_u64(mut out, e.acls.rules.len())
+    for a in e.acls.rules {
+        put_str(mut out, a.principal)
+        put_str(mut out, a.resource_type)
+        put_str(mut out, a.resource_name)
+        put_str(mut out, a.operation)
+        put_bool(mut out, a.allow)
+        put_i64(mut out, a.pattern_type.to_i64())
+        put_str(mut out, a.host)
+    }
+    let q = e.quotas
+    put_i64(mut out, q.default_produce_rate)
+    put_i64(mut out, q.default_fetch_rate)
+    put_bool(mut out, q.default_configured_produce)
+    put_bool(mut out, q.default_configured_fetch)
+    let set: u64 = 0
+    for c in q.clients.values_view() { if c.configured_produce || c.configured_fetch { set += 1 } }
+    put_u64(mut out, set)
+    let clients = q.clients.values_view()
+    n = 0
+    for name in q.clients.keys_view() {
+        let c = clients[n]
+        n += 1
+        if !c.configured_produce && !c.configured_fetch { continue }
+        put_str(mut out, name)
+        put_i64(mut out, c.produce_rate)
+        put_i64(mut out, c.fetch_rate)
+        put_i64(mut out, c.burst)
+        put_bool(mut out, c.configured_produce)
+        put_bool(mut out, c.configured_fetch)
+    }
+}
+
+/// Fills a new broker with what `save_state` wrote.
+pub fn BrokerEngine.load_state(mut e: BrokerEngine, mut r: StateReader) fails { std.Malformed } {
+    e.next_topic_id = r.u64()?
+    for _ in 0..r.count()? {
+        let id = r.u64()?
+        let config = r.config()?
+        let partitions: Vec<PartitionState> = []
+        for i in 0..r.count()? {
+            partitions.push(r.partition()?)
+            e.router.set_partition_leader(config.name, i.to_i32(), e.config.node_id)
+        }
+        if partitions.len() != config.partitions.to_u64() { fail std.Malformed { at: r.at } }
+        e.topics.insert(config.name.clone(), TopicState { id: id, config: config, partitions: partitions })
+    }
+    invalidate_topic_cache(mut e)
+    e.next_producer_id = r.i64()?
+    for _ in 0..r.count()? {
+        let id = r.i64()?
+        e.producer_epochs.insert(id, r.i16()?)
+    }
+    for _ in 0..r.count()? {
+        let t = r.txn()?
+        e.txn_by_id.insert(t.transactional_id.clone(), move t)
+    }
+    for _ in 0..r.count()? {
+        let id = r.i64()?
+        e.producer_to_txn.insert(id, r.str()?)
+    }
+    for _ in 0..r.count()? {
+        let group = r.str()?
+        let topics: Map<str, Map<i32, OffsetValue>> = Map.new()
+        for _ in 0..r.count()? {
+            let topic = r.str()?
+            let values: Map<i32, OffsetValue> = Map.new()
+            for _ in 0..r.count()? {
+                let part = r.i32()?
+                values.insert(part, OffsetValue { offset: r.i64()?, metadata: r.str()? })
+            }
+            topics.insert(topic, move values)
+        }
+        e.group_offsets.insert(group, move topics)
+    }
+    e.token_secret = r.bytes()?
+    e.next_token_seq = r.u64()?
+    for _ in 0..r.count()? {
+        let t = DelegationToken {
+            token_id: r.str()?, owner_principal_type: r.str()?, owner_principal_name: r.str()?
+            requester_principal_type: r.str()?, requester_principal_name: r.str()?, renewers: []
+            issue_timestamp_ms: 0, expiry_timestamp_ms: 0, max_timestamp_ms: 0, hmac: []
+        }
+        for _ in 0..r.count()? { t.renewers.push((r.str()?, r.str()?)) }
+        t.issue_timestamp_ms = r.i64()?
+        t.expiry_timestamp_ms = r.i64()?
+        t.max_timestamp_ms = r.i64()?
+        t.hmac = r.bytes()?
+        e.delegation_tokens.push(t)
+    }
+    for _ in 0..r.count()? {
+        let user = r.str()?
+        e.sasl.credentials.insert(user, SaslCredential {
+            password_digest: r.bytes()?, salt: r.bytes()?, iterations: r.u32()?, stored_key: r.bytes()?, server_key: r.bytes()?
+        })
+    }
+    for _ in 0..r.count()? {
+        e.acls.rules.push(AclRule {
+            principal: r.str()?, resource_type: r.str()?, resource_name: r.str()?, operation: r.str()?, allow: r.bool()?
+            pattern_type: r.i16()?.to_i8(), host: r.str()?
+        })
+    }
+    e.quotas.default_produce_rate = r.i64()?
+    e.quotas.default_fetch_rate = r.i64()?
+    e.quotas.default_configured_produce = r.bool()?
+    e.quotas.default_configured_fetch = r.bool()?
+    for _ in 0..r.count()? {
+        let name = r.str()?
+        let produce = r.i64()?
+        let fetch = r.i64()?
+        let burst = r.i64()?
+        e.quotas.clients.insert(name, ClientQuota {
+            produce_rate: produce, fetch_rate: fetch, burst: burst, produce_tokens: burst, fetch_tokens: burst, last_ms: 0, started: false
+            configured_produce: r.bool()?, configured_fetch: r.bool()?
+        })
+    }
+}
+
+priv fn t_saved(e: BrokerEngine) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    e.save_state(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn t_loads(data: Vec<u8>) -> bool {
+    let e = BrokerEngine.new()
+    let r = StateReader.new(data.clone())
+    try { e.load_state(mut r)?; true } catch { std.Malformed { .. } => false }
+}
+
+/// A broker that has a bit of everything.
+priv fn t_full() -> BrokerEngine {
+    let e = BrokerEngine.new()
+    e.token_secret = [1, 2, 3]
+    let _ = e.create_topic(tailbird_types.TopicConfig { name: "t", partitions: 3, cleanup_policy: .CompactDelete, retention_bytes: 1000000 })
+    let _ = e.create_topic(tailbird_types.TopicConfig { name: "gone" })
+    let _ = e.create_topic(tailbird_types.TopicConfig { name: "empty", kind: .Object, max_message_bytes: 77 })
+    let _ = e.delete_topic("gone")
+    for i in 0u64..20 {
+        e.next_place = tailbird_types.BatchPlace { file: i.to_u32() / 3, at: i * 1000000, len: 100 + i }
+        let _ = e.produce("t", 0, [], 1 + i.to_u32(), -1, -1, -1, 1700000000000 + i.to_i64(), 1700000000005, false)
+    }
+    e.next_place = tailbird_types.BatchPlace {}
+    let _ = e.produce("t", 1, b"held in memory", 2, -1, -1, -1, 5, 4, false)
+    let _ = e.delete_records("t", 0, 5)
+    let own = e.init_producer_id(.None, 0, -1, -1)
+    for n in 0i32..7 { let _ = e.produce("t", 1, b"0123456789", 1, own.producer_id, own.producer_epoch, n, 1, 1, false) }
+    let names: Vec<str> = ["done", "undone", "open"]
+    for each in names {
+        let name = each.clone()
+        let p = e.init_producer_id(.Some(name.clone()), 60000, -1, -1)
+        let _ = e.add_partitions_to_txn(name, p.producer_id, p.producer_epoch, [tailbird_types.TopicPartition { topic: "t", partition: 2 }])
+        let _ = e.produce("t", 2, b"0123456789", 1, p.producer_id, p.producer_epoch, 0, 1, 1, true)
+        let _ = e.add_offsets_to_txn(name, p.producer_id, p.producer_epoch, "g", "", 0, -1)
+        let _ = e.txn_offset_commit(name, p.producer_id, p.producer_epoch, "g", "t", 2, 1)
+        if name != "open" { let _ = e.end_txn(name, p.producer_id, p.producer_epoch, name == "done") }
+    }
+    let _ = e.offset_commit("other", "t", 1, 2, "a note")
+    let _ = e.create_delegation_token(DelegationTokenCreate {
+        owner_principal_type: "User", owner_principal_name: "o", requester_principal_type: "User", requester_principal_name: "r"
+        renewers: [("User", "w")], max_lifetime_ms: 1000, now_ms: 5
+    })
+    let _ = e.sasl.add_scram_user("ada", "password", [9, 9, 9, 9, 9, 9, 9, 9], 4096)
+    let _ = e.create_acl("Topic", "t", 3, "User:ada", "*", "Read", true)
+    e.quotas.set_client_quota("c", 10, 2000)
+    e
+}
+
+test "a broker that is saved and loaded is the same" {
+    let e = t_full()
+    let data = t_saved(e)
+    let f = BrokerEngine.new()
+    let r = StateReader.new(data.clone())
+    f.load_state(mut r)?
+    assert r.at_end() && t_saved(f) == data
+    // saving could leave out the same things twice, so look at the state too
+    for part in [0i32, 1, 2] {
+        for level in [0i32, 1] { assert e.fetch("t", part, 5, 1000000, level) == f.fetch("t", part, 5, 1000000, level) }
+    }
+    assert f.fetch("t", 2, 0, 1000000, 1).last_stable_offset < f.fetch("t", 2, 0, 1000000, 1).high_watermark
+    assert e.list_topics() == f.list_topics() && f.list_topics().len() == 2
+    assert f.offset_fetch("other", "t", 1) == e.offset_fetch("other", "t", 1) && f.offset_fetch("other", "t", 1).metadata == "a note"
+    assert f.offset_fetch("g", "t", 2) == e.offset_fetch("g", "t", 2) && f.offset_fetch("g", "t", 2).offset == 1
+    assert f.delegation_tokens == e.delegation_tokens && f.acls.rules == e.acls.rules && f.delegation_tokens.len() == 1
+    // and both go on alike: the same next numbers, a repeated batch is known, and the open transaction ends
+    let p = e.init_producer_id(.Some("open"), 60000, -1, -1)
+    let q = f.init_producer_id(.Some("open"), 60000, -1, -1)
+    assert p == q && p.error_code == tailbird_types.ERR_NONE
+    assert e.init_producer_id(.None, 0, -1, -1) == f.init_producer_id(.None, 0, -1, -1)
+    let _ = e.create_topic(tailbird_types.TopicConfig { name: "new" })
+    let _ = f.create_topic(tailbird_types.TopicConfig { name: "new" })
+    assert t_saved(e) == t_saved(f)
+}
+
+test "logins from the command line are not saved" {
+    let e = t_full()
+    let before = t_saved(e)
+    let salt: Vec<u8> = [9, 9, 9, 9, 9, 9, 9, 9]
+    assert e.sasl.add_given_user("given", "password", salt, 4096) && t_saved(e) == before
+    // one with the name of a saved login leaves that one as it was
+    for password in ["other", "third"] {
+        assert e.sasl.add_given_user("ada", password, salt, 4096) && e.sasl.verify_plain("ada", password)
+        assert t_saved(e) == before
+    }
+    let f = BrokerEngine.new()
+    let r = StateReader.new(before.clone())
+    f.load_state(mut r)?
+    assert f.sasl.verify_plain("ada", "password")
+    // a change by a client is saved again
+    let _ = e.sasl.add_scram_user("ada", "new", salt, 4096)
+    assert t_saved(e) != before
+}
+
+test "a saved state that is cut off or damaged never crashes a server" {
+    let data = t_saved(t_full())
+    let load = 0u64
+    for n in 0..data.len() {
+        assert !t_loads(std.slice.to_vec(data[0..n]))
+        for flip in [1u8, 128, 255] {
+            let bad = data.clone()
+            bad[n] = bad[n] ^ flip
+            if t_loads(bad) { load += 1 }
+        }
+    }
+    // most damage gives other numbers and not an error, which is why the object has a checksum
+    assert load > 0
+}
+
+test "numbers of every size come back" {
+    let out = std.bytes.Bytes.new()
+    let all: Vec<i64> = [0, 1, -1, 63, 64, -64, -65, 2147483647, -2147483648, std.i64.MAX, std.i64.MIN]
+    for v in all { put_i64(mut out, v) }
+    put_u64(mut out, std.u64.MAX)
+    let r = StateReader.new(std.bytes.Bytes.into_vec(move out))
+    for v in all { assert r.i64()? == v }
+    assert r.u64()? == std.u64.MAX && r.at_end()
+}

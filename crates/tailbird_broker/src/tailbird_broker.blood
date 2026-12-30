@@ -370,6 +370,19 @@ priv struct PartitionState {
     ongoing: Vec<OngoingTxn>,
     aborted_txns: Vec<AbortedTxn>,
     batch_txn_offsets: Map<str, Vec<i64>>,
+    /// How far this partition is confirmed, for all readers and for those that only want finished
+    /// transactions. Only kept if the broker holds back the rest.
+    confirmed_end: i64 = 0,
+    confirmed_lso: i64 = 0,
+}
+
+/// How far a partition is once everything that has happened to it is saved.
+pub struct PartitionMark {
+    topic: str,
+    topic_id: u64,
+    partition: u64,
+    end: i64,
+    lso: i64,
 }
 
 priv struct TopicState {
@@ -480,6 +493,8 @@ priv struct SaslCredential {
     iterations: u32,
     stored_key: Vec<u8>,
     server_key: Vec<u8>,
+    /// Whether it comes from the command line, and so isn't part of the state that servers share.
+    given: bool = false,
 }
 
 priv const DEFAULT_QUOTA_RATE: i64 = 1048576
@@ -827,6 +842,19 @@ priv fn acl_rule_matches_filters(
 pub struct SaslAuth {
     credentials: Map<str, SaslCredential>,
     nonce_counter: u64,
+    /// Saved logins that one from the command line stands in for.
+    hidden: Map<str, SaslCredential> = Map.new(),
+}
+
+/// Adds a login from the command line. It counts instead of a saved one, which stays saved.
+pub fn SaslAuth.add_given_user(mut a: SaslAuth, username: str, password: str, salt: [u8], iterations: u32) -> bool {
+    if a.credentials.get_cloned_str(username) is .Some(c) && !c.given { a.hidden.insert(username.clone(), move c) }
+    if !a.add_scram_user(username, password, salt, iterations) { return false }
+    if a.credentials.get_cloned_str(username) is .Some(c) {
+        c.given = true
+        a.credentials.insert(username.clone(), move c)
+    }
+    true
 }
 
 pub fn SaslAuth.new() -> SaslAuth {
@@ -1175,6 +1203,11 @@ pub struct BrokerEngine {
     delegation_tokens: Vec<DelegationToken> = [],
     /// Where the next batch passed to `produce` is on disk. The broker then keeps no copy of it.
     pub next_place: tailbird_types.BatchPlace = tailbird_types.BatchPlace {},
+    /// Whether readers see only what `confirm` was told about. Then they never have to wait for a save.
+    pub holds_back: bool = false,
+    /// Whether this one follows another broker. Then a reader who asks for more than it has isn't wrong:
+    /// it may have read there before.
+    pub follows: bool = false,
     /// Signs delegation tokens. Whoever makes the broker sets it to random bytes.
     pub token_secret: Vec<u8> = [],
     next_token_seq: u64 = 0,
@@ -1453,6 +1486,42 @@ pub fn BrokerEngine.delete_topic(mut e: BrokerEngine, name: str) -> i16 {
         tailbird_types.ERR_NONE
     } else {
         tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+    }
+}
+
+/// The marks of all partitions that changed since they were last confirmed.
+pub fn BrokerEngine.unconfirmed(e: BrokerEngine) -> Vec<PartitionMark> {
+    let out: Vec<PartitionMark> = []
+    for ts in e.topics.values_view() {
+        for i in 0..ts.partitions.len() {
+            let p = ts.partitions[i]
+            let lso = partition_lso(p)
+            if p.next_offset != p.confirmed_end || lso != p.confirmed_lso {
+                out.push(PartitionMark { topic: ts.config.name.clone(), topic_id: ts.id, partition: i, end: p.next_offset, lso: lso })
+            }
+        }
+    }
+    out
+}
+
+/// Shows readers everything up to these marks.
+pub fn BrokerEngine.confirm(mut e: BrokerEngine, marks: Vec<PartitionMark>) {
+    for m in marks {
+        let .Some(n) = e.topics.index_of_str_opt(m.topic) else { continue }
+        let slots = e.topics.values_view_mut()
+        // it may have been deleted and made again meanwhile
+        if slots[n].id != m.topic_id { continue }
+        slots[n].partitions[m.partition].confirmed_end = m.end
+        slots[n].partitions[m.partition].confirmed_lso = m.lso
+    }
+}
+
+/// How far readers see a partition: its end, and the end of what is in no open transaction.
+pub fn BrokerEngine.visible(e: BrokerEngine, p: PartitionState) -> (i64, i64) {
+    if e.holds_back {
+        (std.num.max(p.confirmed_end, p.log_start_offset), std.num.max(p.confirmed_lso, p.log_start_offset))
+    } else {
+        (p.next_offset, partition_lso(p))
     }
 }
 
@@ -2783,10 +2852,11 @@ pub fn BrokerEngine.fetch(
         return fetch_error(tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION)
     }
     let p = ts.partitions[partition.to_u64()]
-    let hwm = p.next_offset
-    let lso = partition_lso(p)
+    let seen = e.visible(p)
+    let hwm = seen.0
+    let lso = seen.1
     let log_start = p.log_start_offset
-    if fetch_offset < log_start || fetch_offset > hwm {
+    if fetch_offset < log_start || (fetch_offset > p.next_offset && !e.follows) {
         return FetchResult {
             error_code: tailbird_types.ERR_OFFSET_OUT_OF_RANGE,
             batches: [],
@@ -2815,11 +2885,13 @@ pub fn BrokerEngine.fetch(
         out = Vec.with_capacity(batch_count - start_idx)
         if max_bytes.to_u64() >= p.total_bytes {
             for b in p.batches[start_idx..] {
+                if b.base_offset >= hwm { break }
                 out.push(clone_stored_batch(b))
             }
         } else {
             let remaining: u64 = max_bytes.to_u64()
             for b in p.batches[start_idx..] {
+                if b.base_offset >= hwm { break }
                 let blen = b.size()
                 if blen > remaining && out.len() > 0 {
                     break
@@ -5349,7 +5421,7 @@ priv fn partition_lso(p: PartitionState) -> i64 {
     min_off
 }
 
-priv fn PartitionState.empty() -> PartitionState {
+fn PartitionState.empty() -> PartitionState {
     PartitionState {
         log_start_offset: 0,
         next_offset: 0,
@@ -5378,3 +5450,44 @@ priv fn ClassicGroup.empty(group_id: str) -> ClassicGroup {
     }
 }
 
+test "readers see only what is confirmed, also in transactions" {
+    let e = BrokerEngine.new()
+    e.holds_back = true
+    let send = b"0123456789"
+    assert e.create_topic(tailbird_types.TopicConfig { name: "t", partitions: 2 }) == tailbird_types.ERR_NONE
+    assert e.unconfirmed().len() == 0
+    assert e.produce("t", 1, send, 2, -1, -1, -1, 1, 1, false).base_offset == 0
+    let first = e.unconfirmed()
+    assert first.len() == 1
+    assert e.produce("t", 1, send, 3, -1, -1, -1, 1, 1, false).base_offset == 2
+    for level in [0i32, 1] {
+        let none = e.fetch("t", 1, 0, 1000, level)
+        assert none.error_code == tailbird_types.ERR_NONE && none.batches.len() == 0 && none.high_watermark == 0
+    }
+    e.confirm(first)
+    for level in [0i32, 1] {
+        let one = e.fetch("t", 1, 0, 1000, level)
+        assert one.batches.len() == 1 && one.high_watermark == 2 && one.last_stable_offset == 2
+        // the end of what is confirmed is a fine place to wait at, and so is what comes after it
+        for at in [2i64, 5] { assert e.fetch("t", 1, at, 1000, level).error_code == tailbird_types.ERR_NONE }
+        assert e.fetch("t", 1, 6, 1000, level).error_code == tailbird_types.ERR_OFFSET_OUT_OF_RANGE
+    }
+    // the end of a transaction shows only once it is confirmed itself
+    let p = e.init_producer_id(.Some("x"), 60000, -1, -1)
+    let _ = e.add_partitions_to_txn("x", p.producer_id, p.producer_epoch, [tailbird_types.TopicPartition { topic: "t", partition: 0 }])
+    assert e.produce("t", 0, send, 1, p.producer_id, p.producer_epoch, 0, 1, 1, true).error_code == tailbird_types.ERR_NONE
+    e.confirm(e.unconfirmed())
+    let open = e.fetch("t", 0, 0, 1000, 0)
+    assert open.high_watermark == 1 && open.last_stable_offset == 0 && open.batches.len() == 1
+    assert e.end_txn("x", p.producer_id, p.producer_epoch, true).error_code == tailbird_types.ERR_NONE
+    assert e.fetch("t", 0, 0, 1000, 1).batches.len() == 0
+    e.confirm(e.unconfirmed())
+    assert e.fetch("t", 0, 0, 1000, 1).batches.len() == 1
+    // marks of a topic that was deleted don't count for a new one with its name
+    assert e.produce("t", 0, send, 1, -1, -1, -1, 1, 1, false).error_code == tailbird_types.ERR_NONE
+    let old = e.unconfirmed()
+    assert e.delete_topic("t") == tailbird_types.ERR_NONE
+    assert e.create_topic(tailbird_types.TopicConfig { name: "t", partitions: 2 }) == tailbird_types.ERR_NONE
+    e.confirm(old)
+    assert e.fetch("t", 0, 0, 1000, 0).high_watermark == 0
+}

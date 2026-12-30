@@ -119,7 +119,7 @@ pub struct BatchPlace {
 
 /// This place, for a batch whose copy on disk is about to get `base_offset`.
 pub fn BatchPlace.starting(p: BatchPlace, base_offset: i64) -> BatchPlace {
-    if p.base_offset >= 0 { p } else { BatchPlace { base_offset: base_offset, ..p } }
+    if p.len == 0 || p.base_offset >= 0 { p } else { BatchPlace { base_offset: base_offset, ..p } }
 }
 
 @inline

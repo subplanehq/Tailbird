@@ -60,6 +60,10 @@ pub fn handle_kafka_connection(
         writer: std.sync.Shared.new_mutex(take_writer(shared))
         inboxes: std.sync.Shared.new_mutex(Inboxes { waiting: [], workers: [], saver: .None })
         board: std.sync.Shared.new_mutex(SaveBoard.new(0))
+        cache: std.sync.Shared.new_mutex(SegmentCache.new(1, 0))
+        asked: std.sync.Shared.new(std.sync.Semaphore.new(0))
+        switch: std.sync.Shared.new_mutex(Switchboard { me: ClusterNode { id: 0, host: "", kafka_port: 0, cluster_port: 0 } })
+        called: std.sync.Shared.new(std.sync.Semaphore.new(0))
     }
     defer links_release(move links)
     let fd = std.os.from_raw(raw_fd)
@@ -103,14 +107,21 @@ priv fn wait_saved(
     false
 }
 
+/// Has the leader answer, if that is another server of the same bucket.
+priv fn pass_web(shared: std.sync.Shared<std.sync.Mutex<ServerState>>, request: [u8]) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random } {
+    let to = std.sync.Shared.with_mutex(shared, { mut st => if st.mirrors() { (st.leader_node(), st.broker.token_secret.clone()) } else { (Option<ClusterNode>.None, Vec.new<u8>()) } })
+    let .Some(leader) = to.0 else { return .None }
+    if is_about_this_server(request) { return .None }
+    ask_web(leader, to.1, request)
+}
+
 pub fn handle_http_connection(
     move shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
     move writer: std.sync.Shared<std.sync.Mutex<LogWriter>>,
     move board: std.sync.Shared<std.sync.Mutex<SaveBoard>>,
     raw_fd: i32,
-    handshake: u64,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
-    let secure = Secure.new(handshake)
+    move secure: Secure,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     defer std.sync.Shared.release_mutex(move writer)
     defer std.sync.Shared.release_mutex(move board)
     let fd = std.os.from_raw(raw_fd)
@@ -166,9 +177,15 @@ pub fn handle_http_connection(
                 break
             }
             let keep_alive = scan.keep_alive && served + 1 < MAX_HTTP_REQUESTS_PER_CONNECTION
-            let response_keep_alive = std.sync.Shared.with_mutex(shared, {
-                mut st => handle_http_bytes_into(mut st, rx.view_range(pos, total_end), keep_alive, mut tx)
-            })
+            let passed = pass_web(shared, rx.view_range(pos, total_end))
+            let response_keep_alive = if passed is .Some(answer) {
+                tx.push_bytes(answer)
+                http_response_keeps_alive(answer)
+            } else {
+                std.sync.Shared.with_mutex(shared, {
+                    mut st => handle_http_bytes_into(mut st, rx.view_range(pos, total_end), keep_alive, mut tx)
+                })
+            }
             served += 1
             pos = total_end
             if !keep_alive || !response_keep_alive {
@@ -211,7 +228,7 @@ pub fn handle_http_connection(
     }
 }
 
-priv fn reap_finished_tasks(
+fn reap_finished_tasks(
     move pending: Vec<std.tasks.Task<(), std.tasks.NoError>>,
 ) -> Vec<std.tasks.Task<(), std.tasks.NoError>> needs { std.tasks.Tasks } {
     let live = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -226,7 +243,7 @@ priv fn reap_finished_tasks(
 }
 
 /// Accepts connections for good. When the system is out of descriptors, it waits for some to close.
-priv fn accept_next(listener: std.os.Fd, nonblocking: bool) -> i32 needs { std.sys.Net, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+fn accept_next(listener: std.os.Fd, nonblocking: bool) -> i32 needs { std.sys.Net, std.tasks.Tasks } fails { std.tasks.Cancelled } {
     loop {
         let fd: Option<i32> = try {
             .Some(std.os.into_raw(if nonblocking { std.sys.Net.accept_nonblocking(listener)? } else { std.sys.Net.accept(listener)? }))
@@ -255,7 +272,7 @@ fn http_accept_loop(
     move board: std.sync.Shared<std.sync.Mutex<SaveBoard>>,
     raw_listener: i32,
     move server: std.sync.Shared<std.sync.Mutex<Option<tls.TlsServer>>>,
-) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let listener = std.os.from_raw(raw_listener)
     defer release_tls(move server)
     defer std.sync.Shared.release_mutex(move shared)
@@ -269,7 +286,7 @@ fn http_accept_loop(
             if raw < 0 { break }
             pending = reap_finished_tasks(move pending)
             let .Some(handshake) = begin_secure(server, raw) else { continue }
-            pending.push_linear(fork { handle_http_connection(shared.share(), writer.share(), board.share(), raw, handshake) })
+            pending.push_linear(fork { handle_http_connection(shared.share(), writer.share(), board.share(), raw, Secure.new(handshake)) })
         }
         pending.drain_with({ move t => std.tasks.Task.cancel(move t) })
     }
@@ -299,7 +316,11 @@ fn kafka_accept_loop(
 }
 
 fn links_release(move links: Links) {
-    let Links { shared, writer, inboxes, board } = move links
+    let Links { shared, writer, inboxes, board, cache, asked, switch, called } = move links
+    std.sync.Shared.release_mutex(move switch)
+    std.sync.Shared.release(move called)
+    std.sync.Shared.release_mutex(move cache)
+    std.sync.Shared.release(move asked)
     std.sync.Shared.release_mutex(move shared)
     std.sync.Shared.release_mutex(move writer)
     std.sync.Shared.release_mutex(move inboxes)
@@ -313,15 +334,34 @@ priv fn run_worker(n: u64, move links: Links, wakers: Vec<std.sys.Waker>) needs 
     }
 }
 
-/// Serves for good. `config` says where to listen, and `cluster` is this server's part of one.
-pub fn serve_state(config: tailbird_types.ClusterConfig, move state: ServerState, move cluster: Option<Cluster>, server: std.sync.Shared<std.sync.Mutex<Option<tls.TlsServer>>>) -> () needs { Cpu, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+/// The sockets that clients connect to.
+@derive(Copy)
+pub struct Ports {
+    kafka: i32
+    http: i32
+}
+
+pub fn open_ports(config: tailbird_types.ClusterConfig) -> Ports needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
     let options = std.sys.ListenOptions {}
-    let kaddr = parse_bind_addr(config.host, config.kafka_port)?
-    let haddr = parse_bind_addr(config.host, config.http_port)?
-    let klistener = std.sys.Net.listen(kaddr, options)?
-    errdefer std.sys.Net.close_quiet(move klistener)
-    let hlistener = std.sys.Net.listen(haddr, options)?
-    errdefer std.sys.Net.close_quiet(move hlistener)
+    let kafka = std.sys.Net.listen(parse_bind_addr(config.host, config.kafka_port)?, options)?
+    errdefer std.sys.Net.close_quiet(move kafka)
+    let http = std.sys.Net.listen(parse_bind_addr(config.host, config.http_port)?, options)?
+    Ports { kafka: std.os.into_raw(move kafka), http: std.os.into_raw(move http) }
+}
+
+/// The socket for other servers of the same bucket, and its port. 0 lets the system choose one.
+pub fn open_door(host: str, port: i32) -> (i32, i32) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let door = std.sys.Net.listen(parse_bind_addr(host, port)?, std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move door)
+    std.sys.Net.set_nonblocking(door, true)?
+    let got = std.sys.Net.local_port(door)?
+    (std.os.into_raw(move door), got.to_i32())
+}
+
+/// Serves for good. `config` says where to listen, `cluster` is this server's part of one, and `bucket`
+/// is where it keeps everything if not on disk.
+pub fn serve_state(config: tailbird_types.ClusterConfig, move state: ServerState, move cluster: Option<Cluster>, move bucket: Option<BucketLog>, ports: Ports, server: std.sync.Shared<std.sync.Mutex<Option<tls.TlsServer>>>) -> () needs { Cpu, std.sys.Clock, std.sys.TlsRoots, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let options = std.sys.ListenOptions {}
     let others: Vec<ClusterNode> = []
     let craw: i32 = -1
     if cluster is .Some(c) {
@@ -342,24 +382,49 @@ pub fn serve_state(config: tailbird_types.ClusterConfig, move state: ServerState
     let wakers = Vec.new_linear<std.sys.Waker>()
     defer wakers.drain_with({ move k => std.sys.Waker.release(move k) })
     let waiting: Vec<Vec<Accepted>> = []
+    let pipes: Vec<Vec<PipeReady>> = []
     for n in 0..count {
         let poller = std.sys.Poll.open()?
         wakers.push_linear(poller.waker(std.sys.Token { raw: WAKE_TOKEN })?)
-        workers.push(.Some(Worker.new(n, move poller, require_auth, state.log.durable)))
+        let w = Worker.new(n, move poller, require_auth, state.log.durable)
+        w.in_bucket = bucket is .Some(_)
+        workers.push(.Some(move w))
         waiting.push([])
+        pipes.push([])
     }
     let durable = state.log.durable
+    let in_bucket = bucket is .Some(_)
+    let places: Vec<tailbird_storage.BucketPlace> = []
+    let me = ClusterNode { id: config.node_id, host: config.host.clone(), kafka_port: config.kafka_port, cluster_port: 0 }
+    if bucket is .Some(b) {
+        for _ in 0..LOADERS { places.push(b.options.place.clone()) }
+        me.host = b.options.host.clone()
+        me.cluster_port = b.options.cluster_port
+        me.zone = b.options.zone.clone()
+    }
+    let cache = std.sync.Shared.new_mutex(SegmentCache.new(count, CACHE_BYTES))
+    defer std.sync.Shared.release_mutex(move cache)
+    let asked = std.sync.Shared.new(std.sync.Semaphore.new(0))
+    defer std.sync.Shared.release(move asked)
+    let desk = std.sync.Shared.new_mutex(SnapshotDesk {})
+    defer std.sync.Shared.release_mutex(move desk)
+    let ready = std.sync.Shared.new(std.sync.Semaphore.new(0))
+    defer std.sync.Shared.release(move ready)
+    let switch = std.sync.Shared.new_mutex(Switchboard { me: me })
+    defer std.sync.Shared.release_mutex(move switch)
+    let called = std.sync.Shared.new(std.sync.Semaphore.new(0))
+    defer std.sync.Shared.release(move called)
     let save_poller = std.sys.Poll.open()?
     wakers.push_linear(save_poller.waker(std.sys.Token { raw: WAKE_TOKEN })?)
-    let kraw = std.os.into_raw(move klistener)
-    let hraw = std.os.into_raw(move hlistener)
     let shared = std.sync.Shared.new_mutex(move state)
     defer std.sync.Shared.release_mutex(move shared)
     let writer = std.sync.Shared.new_mutex(take_writer(shared))
     defer std.sync.Shared.release_mutex(move writer)
-    let inboxes = std.sync.Shared.new_mutex(Inboxes { waiting: waiting, workers: workers, saver: .Some(move save_poller), cluster: move cluster })
+    let inboxes = std.sync.Shared.new_mutex(Inboxes { waiting: waiting, workers: workers, saver: .Some(move save_poller), cluster: move cluster, bucket: move bucket, pipes: pipes })
     defer std.sync.Shared.release_mutex(move inboxes)
-    let board = std.sync.Shared.new_mutex(SaveBoard.new(count))
+    let first_board = SaveBoard.new(count)
+    for _ in 0..count { first_board.watching.push(false) }
+    let board = std.sync.Shared.new_mutex(first_board)
     defer std.sync.Shared.release_mutex(move board)
     let dials = std.sync.Shared.new_mutex(Dials.new(others.len()))
     defer std.sync.Shared.release_mutex(move dials)
@@ -370,21 +435,32 @@ pub fn serve_state(config: tailbird_types.ClusterConfig, move state: ServerState
         }
         for n in 0..count {
             tasks.push_linear(fork {
-                run_worker(n, Links { shared: shared.share(), writer: writer.share(), inboxes: inboxes.share(), board: board.share() }, wakers)
+                run_worker(n, Links { shared: shared.share(), writer: writer.share(), inboxes: inboxes.share(), board: board.share(), cache: cache.share(), asked: asked.share(), switch: switch.share(), called: called.share() }, wakers)
             })
+        }
+        for n in 0..places.len() {
+            tasks.push_linear(fork { run_loader(shared.share(), cache.share(), asked.share(), places[n], wakers) })
+        }
+        if in_bucket {
+            tasks.push_linear(fork { run_bucket_threads(BucketLinks { shared: shared.share(), board: board.share(), cache: cache.share(), desk: desk.share(), ready: ready.share(), switch: switch.share(), parts: Uploads.new(), entries: Uploads.new() }, inboxes.share(), called.share(), writer.share(), wakers) })
         }
         if craw >= 0 { tasks.push_linear(fork {
             let part = std.sync.Shared.with_mutex(inboxes, { mut b => (std.mem.take(mut b.cluster), std.mem.take(mut b.saver)) })
             if part.0 is .Some(c) && part.1 is .Some(poller) {
                 run_cluster(move c, ClusterLinks { shared: shared.share(), board: board.share(), dials: dials.share() }, move poller, craw, wakers)
             }
-        }) } else if durable { tasks.push_linear(fork {
+        }) } else if durable && !in_bucket { tasks.push_linear(fork {
             if std.sync.Shared.with_mutex(inboxes, { mut b => std.mem.take(mut b.saver) }) is .Some(poller) {
                 run_saver(shared.share(), writer.share(), board.share(), move poller, wakers)
             }
         }) }
-        tasks.push_linear(fork { http_accept_loop(shared.share(), writer.share(), board.share(), hraw, server.share()) })
-        kafka_accept_loop(shared, inboxes, wakers, kraw, server)
+        // nobody can be served before it is clear who leads
+        while in_bucket && !std.sync.Shared.with_mutex(shared, { mut st => st.serves() || st.up_to_date() }) {
+            let slept = try { std.tasks.sleep(std.time.millis(1))?; true } catch { std.tasks.Cancelled { .. } => false }
+            if !slept { break }
+        }
+        tasks.push_linear(fork { http_accept_loop(shared.share(), writer.share(), board.share(), ports.http, server.share()) })
+        kafka_accept_loop(shared, inboxes, wakers, ports.kafka, server)
         tasks.drain_with({ move t => std.tasks.Task.cancel(move t) })
     }
 }
