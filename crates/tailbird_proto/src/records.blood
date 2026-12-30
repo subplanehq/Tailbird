@@ -891,6 +891,70 @@ pub fn build_compressed_record_batch(base_offset: i64, base_timestamp: i64, max_
     encode_record_batch_fields(base_offset, -1, codec, 0, base_timestamp, max_timestamp, producer_id, producer_epoch, base_sequence, records.len().to_i32(), records, b"")
 }
 
+/// Where a message is in the unpacked part of its batch.
+pub struct RecordSpan {
+    pub at: u64
+    pub end: u64
+    pub offset_delta: i32
+    /// Where its key is. None if it has none.
+    pub key: Option<(u64, u64)>
+    /// Whether it has no value, which says that its key is deleted.
+    pub deletes: bool
+}
+
+/// The messages of a batch, unpacked, and where each of them is. Unlike in a batch from a client, some may
+/// be missing.
+@overflow(wrap)
+pub fn unpack_records(data: [u8]) -> (Vec<u8>, Vec<RecordSpan>) fails { ProtoError } {
+    if data.len() < RECORD_BATCH_HEADER_LEN { fail ProtoError { kind: .BatchTooShort, offset: data.len() } }
+    if crc32c(data[21..]) != std.bytes.load_u32_be(data, 17) { fail ProtoError { kind: .CrcMismatch, offset: 17 } }
+    let codec = compression_codec(std.bytes.load_u16_be(data, 21).to_i16())
+    let count = std.bytes.load_u32_be(data, 57).to_u64()
+    let plain: Vec<u8> = if codec == 0 { std.slice.to_vec(data[RECORD_BATCH_HEADER_LEN..]) } else {
+        decompress_records(codec, data[RECORD_BATCH_HEADER_LEN..], MAX_DECOMPRESSED_BYTES)?
+    }
+    let total = plain.len()
+    let out: Vec<RecordSpan> = Vec.with_capacity(std.num.min(count, total))
+    let pos: u64 = 0
+    for _ in 0..count {
+        let at = pos
+        let len = read_zigzag_i32_at(plain, mut pos, total)?
+        if len <= 0 || len.to_u64() > total - pos { fail ProtoError { kind: .Truncated, offset: at } }
+        let end = pos + len.to_u64()
+        pos += 1
+        let _ = read_zigzag_i64_at(plain, mut pos, end)?
+        let delta = read_zigzag_i32_at(plain, mut pos, end)?
+        let key: Option<(u64, u64)> = .None
+        let key_len = read_zigzag_i32_at(plain, mut pos, end)?
+        if key_len >= 0 {
+            if key_len.to_u64() > end - pos { fail ProtoError { kind: .Truncated, offset: pos } }
+            key = .Some((pos, pos + key_len.to_u64()))
+            pos += key_len.to_u64()
+        }
+        let deletes = read_zigzag_i32_at(plain, mut pos, end)? < 0
+        out.push(RecordSpan { at: at, end: end, offset_delta: delta, key: key, deletes: deletes })
+        pos = end
+    }
+    if pos != total { fail ProtoError { kind: .TrailingBytes, offset: pos } }
+    (plain, out)
+}
+
+/// Batch `data` with only these of its messages, which keep their offsets.
+pub fn keep_records(data: [u8], plain: [u8], kept: Vec<RecordSpan>) -> Vec<u8> fails { ProtoError } {
+    let body: Vec<u8> = Vec.with_capacity(plain.len())
+    for s in kept { body.push_bytes(plain[s.at..s.end]) }
+    let out: Vec<u8> = Vec.with_capacity(RECORD_BATCH_HEADER_LEN + body.len())
+    out.push_bytes(data[0..RECORD_BATCH_HEADER_LEN])
+    let codec = compression_codec(std.bytes.load_u16_be(data, 21).to_i16())
+    if codec == 0 { out.push_bytes(body) } else { compress_records_append(codec, body.view_of(), mut out)? }
+    let len = out.len() - 12
+    std.bytes.store_u32_be_slice(mut out, 8, len.to_u32())
+    std.bytes.store_u32_be_slice(mut out, 57, kept.len().to_u32())
+    let crc = crc32c(out[21..])
+    std.bytes.store_u32_be_slice(mut out, 17, crc)
+    out
+}
+
 pub fn patch_base_offset(mut raw: Vec<u8>, base_offset: i64) {
     if raw.len() >= 8 {
         std.bytes.store_u64_be_slice(mut raw, 0, base_offset.to_u64())

@@ -374,6 +374,10 @@ priv struct PartitionState {
     /// transactions. Only kept if the broker holds back the rest.
     confirmed_end: i64 = 0,
     confirmed_lso: i64 = 0,
+    /// Before this offset, a key is there only once.
+    compacted: i64 = 0,
+    /// Up to where that was the case when, for finding out how long a deleted key has been gone.
+    passes: Vec<(i64, i64)> = [],
 }
 
 /// How far a partition is once everything that has happened to it is saved.

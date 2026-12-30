@@ -21,7 +21,7 @@ TESTS = {  # name: server flags (None: the script starts its own), script, its f
         "readers_never_wait_and_see_only_what_is_confirmed", "a_server_without_its_port_leaves_the_bucket_alone", "damage_in_the_bucket_is_refused",
         "a_long_log_is_not_read_twice", "old_messages_expire"]),
     "without a disk, clean-ups": (None, "diskless_test.py", ["{kafka}", "{http}", "{folder}"], [
-        "the_bucket_stays_small", "an_old_server_cannot_go_on", "a_server_that_slept_through_everything_confirms_nothing"]),
+        "the_bucket_stays_small", "compacted_topics_keep_the_last_of_every_key", "an_old_server_cannot_go_on", "a_server_that_slept_through_everything_confirms_nothing"]),
     "one bucket, many servers": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], [
         "every_server_takes_everything", "waiting_fetches_hear_at_once_everywhere", "partitions_are_spread_over_the_servers", "answers_keep_their_order", "the_web_side_is_the_same_everywhere", "schemas_and_shares_are_everywhere",
         "many_start_at_once_and_one_leads", "logins_and_rights_hold_on_every_server", "strangers_get_nothing", "two_servers_with_one_number_are_refused",

@@ -2,7 +2,8 @@ namespace tailbird_server
 
 // Keeps the bucket small. In every round this thread
 //
-//   1. forgets messages that are older than their topic keeps them,
+//   1. forgets messages that are older than their topic keeps them, and in compacted topics those that
+//      have a newer one with the same key,
 //   2. copies what is left in many small or mostly forgotten segments into one large segment,
 //   3. drops segments that nobody needs any more, and
 //   4. deletes objects that the state doesn't mention.
@@ -73,6 +74,7 @@ fn run_janitor(
         })
         if changed { save_soon(board, wakers) }
         try {
+            compact_topics(mut j, mut c, shared, board, wakers, now_ms)?
             while true {
                 let plan = std.sync.Shared.with_mutex(shared, { mut st => if st.log.lead == lead { st.plan_merge() } else { MergePlan { pieces: [], from: Map.new() } } })
                 if plan.pieces.len() == 0 { break }

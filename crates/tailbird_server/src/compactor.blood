@@ -1,0 +1,212 @@
+namespace tailbird_server
+
+// Compacts topics in a bucket, as part of cleaning up. See the broker for what that means.
+
+/// So many bytes of new messages are looked at together, and so many different keys.
+const COMPACT_FRESH: u64 = 33554432
+const COMPACT_KEYS: u64 = 1000000
+
+/// The last offset of every key in what is new. Keys are told apart by 128 bits of their hash.
+priv struct LastOffsets { of: Map<(u64, u64), i64> }
+
+priv fn key_id(key: [u8]) -> (u64, u64) {
+    let h = std.hash.blake3(key)
+    (std.bytes.load_u64_be(h, 0), std.bytes.load_u64_be(h, 8))
+}
+
+priv fn LastOffsets.note(mut last: LastOffsets, base_offset: i64, batch: [u8]) fails { tailbird_proto.ProtoError } {
+    let (plain, spans) = tailbird_proto.unpack_records(batch)?
+    for s in spans { if s.key is .Some(k) { last.of.insert(key_id(plain[k.0..k.1]), base_offset + s.offset_delta.to_i64()) } }
+}
+
+/// What is left of a batch: nothing new if all of it, and an empty list if it is gone.
+priv fn LastOffsets.filter(last: LastOffsets, base_offset: i64, settled: i64, batch: [u8]) -> Option<Vec<u8>> fails { tailbird_proto.ProtoError } {
+    let (plain, spans) = tailbird_proto.unpack_records(batch)?
+    let count = spans.len()
+    let kept: Vec<tailbird_proto.RecordSpan> = []
+    for s in move spans {
+        let offset = base_offset + s.offset_delta.to_i64()
+        let old = s.key is .Some(k) && last.of.get_cloned(key_id(plain[k.0..k.1])) is .Some(newest) && newest > offset
+        if !old && !(s.deletes && s.key is .Some(_) && offset < settled) { kept.push(move s) }
+    }
+    if kept.len() == count { return .None }
+    if kept.len() == 0 { return .Some([]) }
+    .Some(tailbird_proto.keep_records(batch, plain, kept)?)
+}
+
+/// Compacts what is worth it. Everything it does is right by itself, so it may stop at any time.
+fn compact_topics(mut j: Janitor, mut c: tailbird_storage.S3Client, shared: std.sync.Shared<std.sync.Mutex<ServerState>>, board: std.sync.Shared<std.sync.Mutex<SaveBoard>>, wakers: Vec<std.sys.Waker>, now_ms: i64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { tailbird_storage.S3Error }
+{
+    let term = j.author.term
+    let all = std.sync.Shared.with_mutex(shared, { mut st => if st.log.lead == term { st.broker.worth_compacting() } else { [] } })
+    for one in all {
+        let look = std.sync.Shared.with_mutex(shared, {
+            mut st => {
+                let plan: Option<tailbird_broker.CompactionPlan> = if st.log.lead == term { st.broker.plan_compaction(one.0, one.1, COMPACT_FRESH, now_ms) } else { .None }
+                let homes: Map<u32, SegmentHome> = Map.new()
+                if plan is .Some(p) { for x in p.pieces { if x.place.len > 0 && !homes.contains(x.place.file) && st.log.segments.get_cloned(x.place.file) is .Some(h) { homes.insert(x.place.file, h) } } }
+                (move plan, move homes)
+            }
+        })
+        let .Some(plan) = look.0 else { continue }
+        let damaged = try { compact_one(mut j, mut c, shared, board, wakers, plan, look.1, now_ms)?; false } catch {
+            tailbird_proto.ProtoError { .. } => true
+            e => { fail e }
+        }
+        if damaged { std.sys.Stdio.eprintln("a partition can't be compacted, as a batch in it is damaged") }
+    }
+}
+
+priv fn compact_one(
+    mut j: Janitor, mut c: tailbird_storage.S3Client, shared: std.sync.Shared<std.sync.Mutex<ServerState>>, board: std.sync.Shared<std.sync.Mutex<SaveBoard>>, wakers: Vec<std.sys.Waker>,
+    plan: tailbird_broker.CompactionPlan, homes: Map<u32, SegmentHome>, now_ms: i64,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { tailbird_storage.S3Error, tailbird_proto.ProtoError } {
+    let last = LastOffsets { of: Map.new() }
+    let end = plan.end
+    let count = plan.pieces.len()
+    let from = plan.fresh
+    while from < count {
+        let (to, body) = read_batches(mut c, plan, homes, from, count)?
+        let at: u64 = 0
+        for i in from..to {
+            let p = plan.pieces[i]
+            if p.useless || p.place.len == 0 { continue }
+            last.note(p.base_offset, body[at..at + p.place.len])?
+            at += p.place.len
+        }
+        from = to
+        if last.of.len() >= COMPACT_KEYS && from < count {
+            end = plan.pieces[from].base_offset
+            count = from
+        }
+    }
+    from = 0
+    while from < count {
+        let (to, body) = read_batches(mut c, plan, homes, from, count)?
+        let changes: Vec<tailbird_broker.CompactedBatch> = []
+        let out: Vec<u8> = []
+        let at: u64 = 0
+        for i in from..to {
+            let p = plan.pieces[i]
+            if p.useless {
+                changes.push(tailbird_broker.CompactedBatch { base_offset: p.base_offset, was: p.place, len: 0 })
+                continue
+            }
+            if p.place.len == 0 { continue }
+            if last.filter(p.base_offset, plan.settled, body[at..at + p.place.len])? is .Some(rest) {
+                changes.push(tailbird_broker.CompactedBatch { base_offset: p.base_offset, was: p.place, len: rest.len() })
+                out.push_bytes(rest)
+            }
+            at += p.place.len
+        }
+        from = to
+        let done: Option<(i64, i64)> = if from == count { .Some((end, now_ms)) } else { .None }
+        if changes.len() == 0 && done is .None { continue }
+        let key = ""
+        let len = out.len()
+        if len > 0 {
+            j.copies += 1
+            key = "data/${tailbird_storage.hex(j.author.nonce)}-m${padded(j.copies)}"
+            let _ = c.put(key, out, [], false)?
+        }
+        let term = j.author.term
+        let going = std.sync.Shared.with_mutex(shared, { mut st => st.log.lead == term && { st.compact(key, len, plan.topic_id, plan.partition, changes, done); true } })
+        if !going { return }
+        save_soon(board, wakers)
+    }
+}
+
+/// Reads the batches from piece `from` up to `count` that someone may still need, one after the other. Returns the
+/// number of the first one that has to wait for the next time.
+priv fn read_batches(mut c: tailbird_storage.S3Client, plan: tailbird_broker.CompactionPlan, homes: Map<u32, SegmentHome>, from: u64, count: u64) -> (u64, Vec<u8>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { tailbird_storage.S3Error }
+{
+    let some = MergePlan { pieces: [], from: homes.clone() }
+    let len: u64 = 0
+    let to = from
+    while to < count && len < MERGE_BYTES {
+        let p = plan.pieces[to]
+        if !p.useless && p.place.len > 0 {
+            some.pieces.push(p.place)
+            len += p.place.len
+        }
+        to += 1
+    }
+    (to, collect(mut c, some)?)
+}
+
+/// Notes in the log what has become of these batches. Their new forms are all of object `key`.
+fn ServerState.compact(mut state: ServerState, key: str, len: u64, topic_id: u64, partition: i32, changes: Vec<tailbird_broker.CompactedBatch>, done: Option<(i64, i64)>) {
+    let out = std.bytes.Bytes.new()
+    tailbird_broker.put_u64(mut out, state.log.merged.to_u64())
+    tailbird_broker.put_str(mut out, key)
+    tailbird_broker.put_u64(mut out, len)
+    tailbird_broker.put_u64(mut out, topic_id)
+    tailbird_broker.put_u64(mut out, partition.to_u64())
+    tailbird_broker.put_u64(mut out, changes.len())
+    let before: u64 = 0
+    for c in changes {
+        tailbird_broker.put_u64(mut out, c.base_offset.to_u64() - before)
+        tailbird_broker.put_u64(mut out, c.was.file.to_u64())
+        tailbird_broker.put_u64(mut out, c.was.at)
+        tailbird_broker.put_u64(mut out, c.was.len)
+        tailbird_broker.put_u64(mut out, c.len)
+        before = c.base_offset.to_u64()
+    }
+    tailbird_broker.put_u64(mut out, if done is .Some(_) { 1 } else { 0 })
+    if done is .Some(d) {
+        tailbird_broker.put_u64(mut out, d.0.to_u64())
+        tailbird_broker.put_u64(mut out, d.1.to_u64())
+    }
+    let w = journal_header(32, 16 + out.len())
+    w.write_bytes(out.view_of())
+    state.apply_and_persist(w.into_vec())
+}
+
+fn ServerState.apply_compaction(mut state: ServerState, data: Vec<u8>) fails { std.Malformed } {
+    let r = tailbird_broker.StateReader.new(data.clone())
+    let number = r.u64()?.to_u32()
+    let key = r.str()?
+    let len = r.u64()?
+    let topic_id = r.u64()?
+    let partition = r.u64()?.to_i32()
+    let changes: Vec<tailbird_broker.CompactedBatch> = []
+    let before: u64 = 0
+    for _ in 0..r.count()? {
+        before += r.u64()?
+        let was = tailbird_types.BatchPlace { file: r.u64()?.to_u32(), at: r.u64()?, len: r.u64()? }
+        changes.push(tailbird_broker.CompactedBatch { base_offset: before.to_i64(), was: was, len: r.u64()? })
+    }
+    let done: Option<(i64, i64)> = if r.u64()? == 1 { .Some((r.u64()?.to_i64(), r.u64()?.to_i64())) } else { .None }
+    if len > 0 {
+        state.log.merged = number + 1
+        state.log.segments.insert(MERGED + number, SegmentHome { key: key, at: 0, len: len })
+    }
+    state.broker.compact(topic_id, partition, changes, MERGED + number, done)
+}
+
+priv fn t_words(words: Vec<(str, str)>) -> Vec<u8> {
+    let records: Vec<tailbird_proto.Record> = []
+    for w in words {
+        let value: Option<Vec<u8>> = if w.1 == "" { .None } else { .Some(std.slice.to_vec(std.bytes.of_str(w.1))) }
+        records.push(tailbird_proto.Record.new(if w.0 == "" { .None } else { .Some(std.slice.to_vec(std.bytes.of_str(w.0))) }, value, 0, records.len().to_i32()))
+    }
+    tailbird_proto.build_record_batch(0, 1, 1, -1, -1, -1, records)
+}
+
+test "only the last message of a key stays, and a deleted key for a while" {
+    let a = t_words([("a", "1"), ("b", "1"), ("", "no key")])
+    let b = t_words([("a", "2"), ("b", "")])
+    let last = LastOffsets { of: Map.new() }
+    last.note(10, a)?
+    last.note(20, b)?
+    let .Some(rest) = last.filter(10, 0, a)? else { return assert false }
+    let left = tailbird_proto.unpack_records(rest)?.1
+    assert left.len() == 1 && left[0].offset_delta == 2
+    assert last.filter(20, 21, b)? is .None
+    let .Some(later) = last.filter(20, 22, b)? else { return assert false }
+    assert tailbird_proto.unpack_records(later)?.1.len() == 1
+    let c = t_words([("a", "0")])
+    assert last.filter(5, 0, c)? is .Some(none) && none.len() == 0
+}

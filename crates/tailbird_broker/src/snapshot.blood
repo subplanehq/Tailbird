@@ -105,6 +105,7 @@ priv fn put_config(mut out: std.bytes.Bytes, c: tailbird_types.TopicConfig) {
     put_i64(mut out, c.retention_ms)
     put_i64(mut out, c.retention_bytes)
     put_i64(mut out, c.max_message_bytes.to_i64())
+    put_i64(mut out, c.delete_retention_ms)
 }
 
 priv fn StateReader.config(mut r: StateReader) -> tailbird_types.TopicConfig fails { std.Malformed } {
@@ -123,6 +124,7 @@ priv fn StateReader.config(mut r: StateReader) -> tailbird_types.TopicConfig fai
         retention_ms: r.i64()?
         retention_bytes: r.i64()?
         max_message_bytes: r.i32()?
+        delete_retention_ms: r.i64()?
     }
 }
 
@@ -229,6 +231,12 @@ priv fn put_partition(mut out: std.bytes.Bytes, p: PartitionState) {
         for o in offsets[n] { put_i64(mut out, o) }
         n += 1
     }
+    put_i64(mut out, p.compacted)
+    put_u64(mut out, p.passes.len())
+    for x in p.passes {
+        put_i64(mut out, x.0)
+        put_i64(mut out, x.1)
+    }
 }
 
 priv fn StateReader.partition(mut r: StateReader) -> PartitionState fails { std.Malformed } {
@@ -253,6 +261,8 @@ priv fn StateReader.partition(mut r: StateReader) -> PartitionState fails { std.
         for _ in 0..r.count()? { offsets.push(r.i64()?) }
         p.batch_txn_offsets.insert(id, offsets)
     }
+    p.compacted = r.i64()?
+    for _ in 0..r.count()? { p.passes.push((r.i64()?, r.i64()?)) }
     p
 }
 

@@ -83,6 +83,7 @@ priv fn journal_write_topic_config(mut w: tailbird_proto.WireWriter, cfg: tailbi
     w.write_i64(cfg.retention_ms)
     w.write_i64(cfg.retention_bytes)
     w.write_i32(cfg.max_message_bytes)
+    w.write_i64(cfg.delete_retention_ms)
 }
 
 priv fn journal_read_topic_config(mut r: tailbird_proto.WireReader) -> tailbird_types.TopicConfig fails { tailbird_proto.ProtoError } {
@@ -102,6 +103,8 @@ priv fn journal_read_topic_config(mut r: tailbird_proto.WireReader) -> tailbird_
     let retention_ms = r.read_i64()?
     let retention_bytes = r.read_i64()?
     let max_message_bytes = r.read_i32()?
+    // older logs end here
+    let delete_retention_ms = if r.remaining() == 0 { 86400000i64 } else { r.read_i64()? }
     tailbird_types.TopicConfig {
         name: name
         kind: kind
@@ -111,6 +114,7 @@ priv fn journal_read_topic_config(mut r: tailbird_proto.WireReader) -> tailbird_
         retention_ms: retention_ms
         retention_bytes: retention_bytes
         max_message_bytes: max_message_bytes
+        delete_retention_ms: delete_retention_ms
     }
 }
 
@@ -738,6 +742,11 @@ fn replay_journal_payload(mut state: ServerState, payload: [u8], at: u64) -> boo
         let body_bytes = r.read_bytes()?
         let body = try { std.text.from_utf8_slice(body_bytes)? } catch { std.Malformed => { return false } }
         let _ = state.admin.schemas.handle_http(method, path, body)
+    } else if tag == 32 {
+        try { state.apply_compaction(r.read_bytes()?)? } catch {
+            std.Malformed { .. } => { return false }
+            e => { fail e }
+        }
     } else if tag == 27 {
         let number = r.read_u32()?
         let key = r.read_string()?
@@ -843,10 +852,19 @@ pub fn cleanup_policy_name(policy: tailbird_types.CleanupPolicy) -> str {
     }
 }
 
+/// The name in Kafka, whose clients compare it.
+fn kafka_policy_name(policy: tailbird_types.CleanupPolicy) -> str {
+    match policy {
+        .Delete => "delete"
+        .Compact => "compact"
+        .CompactDelete => "compact,delete"
+    }
+}
+
 pub fn cleanup_policy_from_str(s: str) -> tailbird_types.CleanupPolicy {
     let lower = std.text.ascii_lower_str(s.trim())
     if lower == "compact" { return .Compact }
-    if lower == "compactdelete" || lower == "compact_delete" || lower == "compact,delete" { return .CompactDelete }
+    if lower == "compactdelete" || lower == "compact_delete" || lower == "compact,delete" || lower == "delete,compact" { return .CompactDelete }
     .Delete
 }
 

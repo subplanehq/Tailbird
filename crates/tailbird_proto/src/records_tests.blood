@@ -1570,3 +1570,28 @@ test "record validate wire varint overflow header bounds and utf8" {
     assert patched.base_offset == -42
     assert patched.records.len() == 1
 }
+
+test "a batch can lose some of its messages, and the others stay as they are" {
+    for codec in [0i16, 1, 2, 3, 4] {
+        let records: Vec<Record> = []
+        for i in 0i32..5 {
+            let value: Option<Vec<u8>> = if i == 3 { .None } else { .Some(std.slice.to_vec(b"some value")) }
+            records.push(Record.new(if i == 0 { .None } else { .Some([i.to_u8()]) }, value, i.to_i64() * 10, i))
+        }
+        let whole = build_compressed_record_batch(7, 1000, 1040, 5, 6, 8, codec, records)?
+        let (plain, spans) = unpack_records(whole)?
+        assert spans.len() == 5 && spans[0].key is .None && spans[3].deletes && !spans[4].deletes
+        let .Some(key) = spans[4].key else { return assert false }
+        assert std.bytes.eq(plain[key.0..key.1], [4u8])
+        let kept: Vec<RecordSpan> = []
+        for s in move spans { if s.offset_delta == 1 || s.offset_delta == 3 { kept.push(move s) } }
+        let less = keep_records(whole, plain, kept)?
+        let (plain2, spans2) = unpack_records(less)?
+        assert spans2.len() == 2 && spans2[0].offset_delta == 1 && spans2[1].offset_delta == 3 && spans2[1].deletes && plain2.len() < plain.len()
+        // everything else is as before, also how many offsets it covers
+        assert std.bytes.eq(less[0..8], whole[0..8]) && std.bytes.eq(less[21..57], whole[21..57])
+        less[70] = less[70] ^ 1
+        let refused = try { let _ = unpack_records(less)?; false } catch { ProtoError { .. } => true }
+        assert refused
+    }
+}

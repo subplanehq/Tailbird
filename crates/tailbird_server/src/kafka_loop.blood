@@ -452,7 +452,13 @@ priv fn run_jobs(mut st: ServerState, mut w: Worker, move jobs: Vec<Job>, now: u
             let f = Forward { frame: [], answered: !wants_no_answer(job.prepared) }
             if is_parcel(job.prepared) {
                 w.came += job.end - job.start
-                if w.ships { f.parcel = pack(move job.prepared) }
+                if w.ships {
+                    f.parcel = pack(move job.prepared)
+                    // the leader has to see whether everything has a key
+                    let keyed = false
+                    if f.parcel is .Some(p) { for t in p.request.topics { keyed = keyed || st.broker.is_compacted(t.name) } }
+                    if keyed { f.parcel = .None }
+                }
             }
             if f.parcel is .None { f.frame = std.slice.to_vec(w.conns[i].rx.view_range(job.start - 4, job.end)) }
             answers.push(Answer { conn: i, resp: no_response(), forward: .Some(move f) })

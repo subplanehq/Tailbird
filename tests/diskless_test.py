@@ -260,6 +260,96 @@ def old_messages_expire():
     s.stop()
 
 
+def keyed(s, topic, start=0):
+    """Every (offset, key, value) that is left, with gaps, as Kafka's clients read them."""
+    out, at = [], start
+    while True:
+        body = encode_fetch_request(topic, 0, at, max_wait_ms=0, max_bytes=8 << 20, partition_max_bytes=8 << 20)
+        body = body[:17] + b"\1" + body[18:]
+        (part,) = s.ask(API_FETCH, 12, body, parse_fetch_response)["responses"][0]["partitions"]
+        assert part["error_code"] == 0, part
+        data, after = part["records"] or b"", at
+        cancelled = {(a["producer_id"], a["first_offset"]) for a in part["aborted_transactions"] or []}
+        while data:
+            size = 12 + int.from_bytes(data[8:12], "big")
+            base, delta, producer = int.from_bytes(data[:8], "big"), int.from_bytes(data[23:27], "big"), int.from_bytes(data[43:51], "big")
+            if not data[22] & 0x20 and not any(p == producer and base >= first for p, first in cancelled):
+                out += [r for r in decode_record_batches(data[:size]) if r[0] >= at]
+            data, after = data[size:], base + delta + 1
+        if after == at:
+            return out, at
+        at = after
+
+
+def compacted_topics_keep_the_last_of_every_key():
+    store = Bucket()
+    s = start(store, "keys", "--cleanup-ms", "50", flush=0)
+    s.create("t", **{"cleanup.policy": "compact", "delete.retention.ms": "2500"})
+    s.create("all")
+    config = {c["name"]: c["value"] for c in s.create("both", **{"cleanup.policy": "compact,delete"})["configs"]}
+    assert config["cleanup.policy"] == "compact,delete" and config["delete.retention.ms"] == "86400000"
+
+    def send(topic, *records, **batch):
+        (part,) = s.ask(API_PRODUCE, 9, encode_produce_request(topic, 0, build_record_batch(records, **batch)), parse_produce_response)[0]
+        return part["error_code"], part["base_offset"]
+
+    assert send("t", (None, b"no key"))[0] == 87 and send("all", (None, b"no key"))[0] == 0
+    newest, end = {}, 0
+    for n in range(300):
+        records = [(b"key %d" % (n * i % 40), b"%d-%d " % (n, i) + b"v" * 3000) for i in range(1, 6)]
+        assert send("t", *records) == (0, end)
+        for i, (k, v) in enumerate(records):
+            newest[k] = (end + i, v)
+        end += len(records)
+        if n == 150:
+            s.transaction("all", b"x", "other", True)
+            p = s.producer("txn")
+            for commit in False, True:  # a cancelled one, and one that counts
+                assert s.ask(API_ADD_PARTITIONS_TO_TXN, 3, encode_add_partitions_to_txn_v3_request("txn", *p.values(), [("t", [0])]), parse_add_partitions_to_txn_v3_response)["results_by_topic"][0]["results"][0]["error_code"] == 0
+                assert send("t", (b"key 1" if commit else b"key 0", b"txn %d" % commit), base_sequence=commit + 0, attributes=0x10, **p) == (0, end)
+                assert s.ask(API_END_TXN, 3, encode_end_txn_v3_request("txn", *p.values(), commit), parse_end_txn_v3_response)["error_code"] == 0
+                if commit:
+                    newest[b"key 1"] = (end, b"txn 1")
+                end += 2
+    assert send("t", (b"key 7", None), (b"key 8", None)) == (0, end)
+    deleted = time.monotonic()
+    newest[b"key 7"], newest[b"key 8"] = (end, None), (end + 1, None)
+    end += 2
+    assert send("t", (b"last", b"")) == (0, end)  # the last batch is never touched
+    newest[b"last"], end = (end, b""), end + 1
+
+    def last_of_each():
+        rows, at = keyed(s, "t")
+        assert at == end, f"reading ends at {at} and not at {end}"
+        assert {k: (o, v) for o, k, v in rows} == newest, "a key has another value"
+        return len(rows) <= 2 * len(newest) + 10  # less than half of a partition may be new
+
+    wait_for(last_of_each, "old values stay for ever")
+    assert time.monotonic() - deleted < 2.5, "too slow to tell what happens to deleted keys"
+    assert keyed(s, "t", end - 1)[0] == [(end - 1, b"last", b"")] and len(keyed(s, "all")[0]) == 2
+    s.stop()
+    no_files("keys")
+    s = start(store, "keys2", "--cleanup-ms", "50", flush=0)
+    assert last_of_each(), "another server knows less"
+    # after a while, deleted keys are gone too, once there is enough new to compact again
+    def more():
+        nonlocal end
+        for n in range(20):
+            assert send("t", (b"last", b"%d" % n + b"w" * 9000)) == (0, end)
+            newest[b"last"], end = (end, b"%d" % n + b"w" * 9000), end + 1
+        time.sleep(0.1)
+        return not {b"key 7", b"key 8"} & {k for _, k, _ in keyed(s, "t")[0]}
+
+    wait_for(more, "deleted keys stay for ever")
+    assert time.monotonic() - deleted > 2.5, "deleted keys are gone too early"
+    del newest[b"key 7"], newest[b"key 8"]
+    wait_for(last_of_each, "old values stay for ever")
+    wait_for(lambda: sum(len(store.objects[k]) for k in store.keys("here/data/")) < 2_000_000, "the bucket stays large")
+    rows, at = keyed(s, "t")
+    assert at == end and {k: (o, v) for o, k, v in rows} == newest
+    s.stop()
+
+
 def a_server_that_slept_through_everything_confirms_nothing():
     """Its next log object was written by another server, and deleted again."""
     store = Bucket()
@@ -354,7 +444,7 @@ if __name__ == "__main__":
     failed = run_tests(a_new_server_finds_everything_in_the_bucket, a_lost_answer_neither_loses_nor_repeats, nothing_is_confirmed_while_the_bucket_is_down,
                        readers_never_wait_and_see_only_what_is_confirmed,
                        an_old_server_cannot_go_on, a_server_without_its_port_leaves_the_bucket_alone, damage_in_the_bucket_is_refused,
-                       a_long_log_is_not_read_twice, the_bucket_stays_small, old_messages_expire,
+                       a_long_log_is_not_read_twice, the_bucket_stays_small, old_messages_expire, compacted_topics_keep_the_last_of_every_key,
                        a_server_that_slept_through_everything_confirms_nothing)
     for process in started:
         if process.poll() is None:
