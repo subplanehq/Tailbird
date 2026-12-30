@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """chaos.py SECONDS SERVERS FOLDER SERVER [S0]: servers on one bucket are killed, stopped and started while clients write and read.
 
-With the program S0 the bucket is a real s0, which is killed and started too. Afterwards nothing that was
+With the program S0 the bucket is a real s0, or with MACHINES=3 a cluster of them, which are killed and started too. Afterwards nothing that was
 confirmed may be missing, changed or there twice."""
-import collections, os, random, signal, sys
+import collections, os, random, signal, sys, types
 
 seconds, count, place, program, *s0 = sys.argv[1:]
 sys.argv = [sys.argv[0], "1", "2", place, program]
@@ -12,27 +12,46 @@ from many_servers_test import *
 random.seed(int(os.environ.get("SEED", "1")))
 
 
+machines = int(os.environ.get("MACHINES", "1"))
+
+
 class RealBucket:
-    """The same as Bucket, as far as these tests need it, but in a real s0."""
+    """A bucket in a real s0. With MACHINES=3 it is a cluster of them, and each server uses the s0 of its own machine."""
 
     def __init__(self):
         os.environ.update(AWS_ACCESS_KEY_ID="admin", AWS_SECRET_ACCESS_KEY="change-this")
-        self.port = free_ports(1)[0]
-        self.url = f"http://127.0.0.1:{self.port}"
-        self.run()
-        subprocess.run(["curl", "-sf", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", "admin:change-this", "-X", "PUT", self.url + "/box"], check=True)
+        self.ports, self.inside = free_ports(machines), free_ports(machines)
+        self.processes = [self.run(i) for i in range(machines)]
+        for port in self.ports:
+            wait_for(lambda: listens(port), "s0 doesn't start", 30)
+        wait_for(lambda: subprocess.run(["curl", "-sf", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", "admin:change-this", "-X", "PUT", self.at(0).url + "/box"]).returncode == 0,
+                 "s0 doesn't make a bucket", 30)
 
-    def run(self):
-        (folder / "s0").mkdir(exist_ok=True)
-        self.process = subprocess.Popen([s0[0], "server", "--data", str(folder / "s0"), "--listen", f"127.0.0.1:{self.port}"], stdout=(folder / "s0.log").open("a"), stderr=subprocess.STDOUT,
-                                        env={**os.environ, "MINIO_ROOT_USER": "admin", "MINIO_ROOT_PASSWORD": "change-this"})
-        started.append(self.process)
-        wait_for(lambda: listens(self.port), "s0 doesn't start", 30)
+    def at(self, i):
+        return types.SimpleNamespace(url=f"http://127.0.0.1:{self.ports[i % machines]}")
+
+    def run(self, i):
+        data = folder / f"s0-{i}"
+        data.mkdir(exist_ok=True)
+        names = ",".join(f"m{k}=127.0.0.1:{p}" for k, p in enumerate(self.inside))
+        inside = ["--internal", f"127.0.0.1:{self.inside[i]}", "--name", f"m{i}", "--bootstrap", names] if machines > 1 else []
+        process = subprocess.Popen([s0[0], "server", "--data", str(data), "--listen", f"127.0.0.1:{self.ports[i]}", *inside], stdout=(folder / f"s0-{i}.log").open("a"), stderr=subprocess.STDOUT,
+                                   env={**os.environ, "MINIO_ROOT_USER": "admin", "MINIO_ROOT_PASSWORD": "change-this", "S0_BOOTSTRAP_SECRET": "a secret only for these tests"})
+        started.append(process)
+        return process
+
+    def kill(self, i):
+        self.processes[i].kill()
+        self.processes[i].wait()
+
+    def start(self, i):
+        self.processes[i] = self.run(i)
 
 
 store = RealBucket() if s0 else Bucket()
+near = store.at if s0 else lambda i: store
 flags = ["--cleanup-ms", "300"]
-nodes = [Node(store, f"n{i}-0", *flags) for i in range(int(count))]
+nodes = [Node(near(i), f"n{i}-0", *flags) for i in range(int(count))]
 nodes[0].ask(API_CREATE_TOPICS, 5, encode_create_topics_request([("t", 4, 1), ("once", 1, 1)]), parse_create_topics_response)
 end, lock = threading.Event(), threading.Lock()
 confirmed, seen, waits, problems = [{} for _ in range(4)], [{} for _ in range(4)], [], []
@@ -118,7 +137,7 @@ events, until, births = collections.Counter(), time.monotonic() + float(seconds)
 while time.monotonic() < until and not end.is_set():
     time.sleep(random.uniform(0.2, 1.5))
     i = random.randrange(len(nodes))
-    what = random.choice(["kill", "kill the leader", "stop", "stop the leader", "store"])
+    what = random.choice(["kill", "kill the leader", "stop", "stop the leader", "store"] + (["machine", "freeze a store"] if machines > 1 else []))
     if "leader" in what:
         i = next((k for k, n in enumerate(nodes) if n.leads()), i)
     n = nodes[i]
@@ -128,16 +147,28 @@ while time.monotonic() < until and not end.is_set():
         n.process.wait()
         births += 1
         time.sleep(random.uniform(0, 0.5))
-        nodes[i] = Node(store, f"n{i}-{births}", *flags, wait=False)
+        nodes[i] = Node(near(i), f"n{i}-{births}", *flags, wait=False)
     elif what.startswith("stop"):
         n.process.send_signal(signal.SIGSTOP)
         time.sleep(random.uniform(0.1, 6))
         n.process.send_signal(signal.SIGCONT)
+    elif what == "machine":  # the server and its store
+        store.kill(i % machines)
+        n.process.kill()
+        n.process.wait()
+        time.sleep(random.uniform(0, 4))
+        store.start(i % machines)
+        births += 1
+        nodes[i] = Node(near(i), f"n{i}-{births}", *flags, wait=False)
+    elif what == "freeze a store":
+        process = store.processes[i % machines]
+        process.send_signal(signal.SIGSTOP)
+        time.sleep(random.uniform(0.1, 6))
+        process.send_signal(signal.SIGCONT)
     elif s0:
-        store.process.kill()
-        store.process.wait()
-        time.sleep(random.uniform(0, 2))
-        store.run()
+        store.kill(i % machines)
+        time.sleep(random.uniform(0, 3))
+        store.start(i % machines)
     else:
         store.lose = 3
         store.down = random.random() < 0.5
