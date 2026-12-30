@@ -929,6 +929,7 @@ fn produce_and_persist_batch(
             )
         }
         state.broker.next_place = state.log.next_place(head.len(), len)
+        if state.log.in_bucket { add_place(mut head, state.broker.next_place) }
     }
     let r = state.broker.produce(
         topic,

@@ -171,6 +171,15 @@ fn journal_produce_head(
     w.into_vec()
 }
 
+/// Turns the entry of a batch into one that says where the batch is, instead of coming before it.
+fn add_place(mut head: Vec<u8>, place: tailbird_types.BatchPlace) {
+    let w = tailbird_proto.WireWriter.with_capacity(12)
+    w.write_u32(place.file)
+    w.write_u64(place.at)
+    head[4] = 24
+    head.push_bytes(w.into_vec())
+}
+
 fn journal_offset_commit_payload(
     group_id: str,
     topic: str,
@@ -450,7 +459,7 @@ priv fn replay_journal_payload(mut state: ServerState, payload: [u8], at: u64) -
         if err == tailbird_types.ERR_NONE {
             refresh_admin_topic(mut state, name)
         }
-    } else if tag == 5 {
+    } else if tag == 5 || tag == 24 {
         let topic = r.read_string()?
         let partition = r.read_i32()?
         let is_txn = r.read_bool()?
@@ -460,12 +469,18 @@ priv fn replay_journal_payload(mut state: ServerState, payload: [u8], at: u64) -
         let base_sequence = r.read_i32()?
         let base_timestamp = r.read_i64()?
         let max_timestamp = r.read_i64()?
-        let records_data = r.read_bytes()?
-        state.broker.next_place = tailbird_types.BatchPlace {
-            file: 0
-            at: at + payload.len() - records_data.len()
-            len: records_data.len()
-            base_offset: if records_data.len() >= 8 { std.bytes.load_u64_be(records_data, 0).to_i64() } else { 0 }
+        let records_data: Vec<u8> = []
+        if tag == 24 {
+            let len = r.read_i32()?.to_u64()
+            state.broker.next_place = tailbird_types.BatchPlace { file: r.read_u32()?, at: r.read_u64()?, len: len }
+        } else {
+            records_data = r.read_bytes()?
+            state.broker.next_place = tailbird_types.BatchPlace {
+                file: 0
+                at: at + payload.len() - records_data.len()
+                len: records_data.len()
+                base_offset: if records_data.len() >= 8 { std.bytes.load_u64_be(records_data, 0).to_i64() } else { 0 }
+            }
         }
         let res = state.broker.produce(
             topic,

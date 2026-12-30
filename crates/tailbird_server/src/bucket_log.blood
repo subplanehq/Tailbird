@@ -126,7 +126,132 @@ fn decode_log_object(number: u64, data: [u8]) -> Option<LogObject> {
     } catch { tailbird_proto.ProtoError { .. } => .None }
 }
 
-priv fn t_author() -> LogAuthor {
+/// Where a segment is: `len` bytes of object `key` from `at`.
+@derive(Eq, Show)
+pub struct SegmentHome {
+    pub key: str
+    pub at: u64
+    pub len: u64
+}
+
+/// What is saved together: the log object, and before it the messages if they have their own.
+pub struct Flight {
+    pub number: u64
+    pub object: Vec<u8>
+    pub data_key: str
+    pub data: Vec<u8>
+    /// How many entries were ever queued up to and with this flight.
+    pub queued: u64
+}
+
+pub fn MessageLog.in_bucket() -> MessageLog {
+    MessageLog { on: true, durable: true, dir: "", fds: [], retired: [], readers: 0, at: 0, queued: 0, pending: [], in_bucket: true }
+}
+
+/// Takes everything queued as log object `number`. Nothing if nothing is.
+fn MessageLog.take_flight(mut log: MessageLog, number: u64, author: LogAuthor) -> Option<Flight> {
+    if log.pending.len() == 0 { return .None }
+    let entries: Vec<Vec<u8>> = Vec.with_capacity(log.pending.len())
+    let body: Vec<u8> = Vec.with_capacity(log.at)
+    for q in move std.mem.take(mut log.pending) {
+        let frame = move q.entry
+        body.push_bytes(frame.body)
+        entries.push(move frame.head)
+    }
+    let segment: Option<Segment> = .None
+    let apart = body.len() > INLINE_BYTES
+    if body.len() > 0 {
+        let key = if apart { "data/${tailbird_storage.hex(author.nonce)}-${padded(log.segment.to_u64())}" } else { "" }
+        segment = .Some(Segment { id: log.segment, key: key, len: body.len(), crc: std.hash.crc32c(body) })
+    }
+    let object = encode_log_head(number, author, segment, entries)
+    log.note_segment(number, segment, object.len())
+    let out = Flight { number: number, object: object, data_key: "", data: [], queued: log.queued }
+    if apart {
+        if segment is .Some(s) { out.data_key = s.key.clone() }
+        out.data = body
+    } else {
+        out.object.push_bytes(body)
+    }
+    .Some(out)
+}
+
+/// Remembers where a segment is. The next messages go to the one after it.
+priv fn MessageLog.note_segment(mut log: MessageLog, number: u64, segment: Option<Segment>, body_at: u64) {
+    let .Some(s) = segment else { return }
+    log.segments.insert(s.id, if s.key.is_empty() {
+        SegmentHome { key: log_key(number), at: body_at, len: s.len }
+    } else {
+        SegmentHome { key: s.key.clone(), at: 0, len: s.len }
+    })
+    log.segment = s.id + 1
+    log.at = 0
+}
+
+/// Brings the state up to what log object `o` says. False if it holds something that can't be read.
+fn ServerState.apply_log_object(mut state: ServerState, o: LogObject) -> bool {
+    state.log.note_segment(o.number, o.segment, o.body_at)
+    for e in o.entries {
+        let known = try { replay_journal_payload(mut state, e, 0)? } catch { tailbird_proto.ProtoError { .. } => false }
+        if !known { return false }
+    }
+    true
+}
+
+priv fn t_bucket_state() -> ServerState {
+    let st = ServerState.new(tailbird_types.ClusterConfig {})
+    st.log = MessageLog.in_bucket()
+    st
+}
+
+priv fn t_fill(mut st: ServerState, topic: str, len: u64, count: i32, fill: u8) -> i64 {
+    let records: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len { records.push(fill) }
+    let batch = BatchInfo {
+        attributes: 0, base_timestamp: 5, max_timestamp: 6
+        producer_id: -1, producer_epoch: -1, base_sequence: -1, records_count: count
+    }
+    produce_and_persist_batch(mut st, topic, 0, records, batch, false).base_offset
+}
+
+test "a server that replays the log ends up with the partitions of the one that wrote it" {
+    let leader = t_bucket_state()
+    let follower = t_bucket_state()
+    assert leader.log.take_flight(1, t_log_author()) is .None
+    assert t_fill(mut leader, "a", 100, 3, 1) == 0
+    assert t_fill(mut leader, "b", 50, 1, 2) == 0
+    assert t_fill(mut leader, "a", 70, 2, 3) == 3
+    let .Some(one) = leader.log.take_flight(1, t_log_author()) else { return assert false }
+    assert one.data.len() == 0 && one.queued == 3
+    // a large flush goes to an object of its own
+    assert t_fill(mut leader, "a", INLINE_BYTES + 1, 4, 4) == 5
+    journal_persist(mut leader, journal_offset_commit_payload("g", "a", 0, 5, "note"))
+    let .Some(two) = leader.log.take_flight(2, t_log_author()) else { return assert false }
+    assert two.data.len() == INLINE_BYTES + 1 && two.queued == 5 && two.data_key.starts_with("data/")
+    let object = one.object.clone()
+    for f in [one, two] {
+        let .Some(o) = decode_log_object(f.number, f.object) else { return assert false }
+        assert follower.apply_log_object(o)
+    }
+    for name in ["a", "b"] {
+        let .Some(x) = leader.broker.topics.get_view_str(name) else { return assert false }
+        let .Some(y) = follower.broker.topics.get_view_str(name) else { return assert false }
+        assert x.partitions[0].batches == y.partitions[0].batches
+        assert x.partitions[0].next_offset == y.partitions[0].next_offset
+        assert x.partitions[0].total_bytes == y.partitions[0].total_bytes
+    }
+    assert follower.broker.offset_fetch("g", "a", 0).offset == 5
+    // and it finds the bytes: the third batch comes after 100 and 50 others, and starts with its offset
+    let .Some(a) = follower.broker.topics.get_view_str("a") else { return assert false }
+    let place = a.partitions[0].batches[1].place
+    let .Some(home) = follower.log.segments.get_cloned(place.file) else { return assert false }
+    assert home.key == log_key(1) && place.at == 150 && place.len == 70 && place.base_offset == 3
+    let bytes = object[home.at + place.at..home.at + place.at + place.len]
+    assert std.bytes.load_u64_be(bytes, 0) == 3 && bytes[8] == 3 && bytes[69] == 3
+    assert follower.log.segment == leader.log.segment && follower.log.segments == leader.log.segments
+}
+
+priv fn t_log_author() -> LogAuthor {
     LogAuthor { node_id: 3, term: 7, nonce: std.slice.to_vec(b"0123456789abcdef"), host: "a.example", kafka_port: 9092, cluster_port: 9192 }
 }
 
@@ -141,25 +266,25 @@ test "a log object comes back as it was written, with its messages behind it or 
     let body = b"some messages"
     let entries: Vec<Vec<u8>> = [std.slice.to_vec(b"first"), [], std.slice.to_vec(b"third")]
     let inline = Segment { id: 5, key: "", len: body.len(), crc: std.hash.crc32c(body) }
-    let data = encode_log_head(42, t_author(), .Some(inline.clone()), entries)
+    let data = encode_log_head(42, t_log_author(), .Some(inline.clone()), entries)
     let head_len = data.len()
     data.push_bytes(body)
     let .Some(o) = decode_log_object(42, data) else { return assert false }
-    assert o.number == 42 && o.author == t_author() && o.entries == entries && o.segment == .Some(inline)
+    assert o.number == 42 && o.author == t_log_author() && o.entries == entries && o.segment == .Some(inline)
     assert o.body_at == head_len && std.bytes.eq(data[o.body_at..data.len()], body)
     // another number means that the store gave back the wrong object
     assert decode_log_object(43, data) is .None
 
     let apart = Segment { id: 6, key: "data/x", len: 9000000, crc: 1 }
-    let .Some(p) = decode_log_object(1, encode_log_head(1, t_author(), .Some(apart.clone()), entries)) else { return assert false }
+    let .Some(p) = decode_log_object(1, encode_log_head(1, t_log_author(), .Some(apart.clone()), entries)) else { return assert false }
     assert p.segment == .Some(apart)
-    let .Some(q) = decode_log_object(2, encode_log_head(2, t_author(), .None, [])) else { return assert false }
+    let .Some(q) = decode_log_object(2, encode_log_head(2, t_log_author(), .None, [])) else { return assert false }
     assert q.segment is .None && q.entries.len() == 0
 }
 
 test "a log object with any byte changed or missing is refused" {
     let body = b"messages"
-    let data = encode_log_head(1, t_author(), .Some(Segment { id: 1, key: "", len: body.len(), crc: std.hash.crc32c(body) }), [std.slice.to_vec(b"entry")])
+    let data = encode_log_head(1, t_log_author(), .Some(Segment { id: 1, key: "", len: body.len(), crc: std.hash.crc32c(body) }), [std.slice.to_vec(b"entry")])
     data.push_bytes(body)
     assert decode_log_object(1, data) is .Some(_)
     for n in 0..data.len() {

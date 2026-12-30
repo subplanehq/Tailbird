@@ -21,6 +21,11 @@ pub struct MessageLog {
     /// In a cluster, the term in which this server leads and serves clients, or 0.
     pub lead: u64 = 0
     pending: Vec<QueuedEntry>
+    /// Whether everything is kept in a bucket. Then a place names a segment and not a file.
+    pub in_bucket: bool = false
+    /// The segment that the next messages go to, and `at` is the offset in it.
+    segment: u32 = 0
+    segments: Map<u32, SegmentHome> = Map.new()
 }
 
 priv struct QueuedEntry {
@@ -103,13 +108,14 @@ fn MessageLog.open(durable: bool, dir: str, fd: i32, at: u64) -> MessageLog {
 
 /// Where a body of `len` bytes goes if it is queued next, after a head of `head_len`.
 fn MessageLog.next_place(log: MessageLog, head_len: u64, len: u64) -> tailbird_types.BatchPlace {
+    if log.in_bucket { return tailbird_types.BatchPlace { file: log.segment, at: log.at, len: len } }
     let before = if log.durable { tailbird_wal.HDR_LEN + head_len } else { 0 }
     tailbird_types.BatchPlace { file: (log.fds.len() - 1).to_u32(), at: log.at + before, len: len }
 }
 
 fn MessageLog.queue(mut log: MessageLog, move head: Vec<u8>, move body: Vec<u8>) {
-    let len = body.len() + if log.durable { tailbird_wal.HDR_LEN + head.len() } else { 0 }
-    let fd = log.fds[log.fds.len() - 1]
+    let len = body.len() + if log.durable && !log.in_bucket { tailbird_wal.HDR_LEN + head.len() } else { 0 }
+    let fd = if log.in_bucket { -1 } else { log.fds[log.fds.len() - 1] }
     log.pending.push(QueuedEntry { fd: fd, at: log.at, entry: tailbird_wal.JournalEntry { head: move head, body: move body } })
     log.at += len
     log.queued += 1
@@ -241,7 +247,7 @@ fn batch_records(mut state: ServerState, batches: Vec<tailbird_types.StoredBatch
 }
 
 fn ServerState.file_fd(state: ServerState, file: u32) -> i32 {
-    if state.log.on { state.log.fds[file.to_u64()] } else { -1 }
+    if state.log.on && !state.log.in_bucket { state.log.fds[file.to_u64()] } else { -1 }
 }
 
 /// Reads batches from disk. They were saved before their offset was known, so it is put in here.
