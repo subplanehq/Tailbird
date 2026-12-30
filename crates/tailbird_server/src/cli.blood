@@ -10,12 +10,12 @@ fn say(s: str) -> () needs { std.sys.Stdio } {
 }
 
 pub fn usage_text() -> str {
-    "tailbird - Blood Kafka-compatible broker\n\nusage:\n  tailbird start [--host HOST] [--port 9092] [--http-port 8080] [--data-dir DIR] [--node-id 1] [--durable] [--sasl-user USER:PASS] [--require-auth] [--admin USER] [--tls-cert FILE --tls-key FILE] [--cluster NODES --cluster-secret-file FILE] [--bucket s3://NAME/FOLDER --s3-endpoint URL --flush-ms 100 --cleanup-ms 60000 --cluster-port PORT --advertise HOST --zone ZONE --encrypt]\n  tailbird storage check --bucket s3://NAME/FOLDER [--s3-endpoint URL] [--encrypt]\n  tailbird sim [--seeds 100] [--ops 200] [--bug none|ack-before-flush|commit-old-term|drop-idempotence|premature-object-delete|allow-split-brain-commit]\n  tailbird version\n  tailbird help | --help | -h\n\nflags:\n  --sasl-user     a login for Kafka clients, and for the console and its API; repeat it for more\n  --require-auth  refuse Kafka clients and HTTP requests without a login\n  --admin         a user who may do everything; repeat it for more. Once one is named, or a rule (ACL)\n                  exists, other users may only do what a rule allows\n  --tls-cert      certificate chain in PEM; with it, both ports accept only TLS 1.3\n  --tls-key       the key of the certificate in PEM, without a password\n  --cluster       every server as ID=HOST:PORT:CLUSTER_PORT, with commas between them: the servers\n                  keep one log together, and clients and servers reach them at these places\n  --cluster-secret-file\n                  a file with the same secret on every server, at least 16 characters\n  --bucket        keep everything in this bucket of S3 or a store like it, and nothing on disk. The\n                  keys come from AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, the region from AWS_REGION\n  --s3-endpoint   where the store is, if it isn't Amazon's\n  --flush-ms      how long a write to the bucket waits for more messages\n  --own-uploads-kb\n                  a server that isn't the leader sends it what clients write, or uploads that itself from this\n                  much in the time of a flush on, 4096 if not given. Less spares the leader and takes more requests\n  --cleanup-ms    how often old messages are deleted and small objects put together, 60000 if not given.\n                  An object stays for ten times that after its last use, so that a server which is just\n                  starting can read it. It has to be the same for all servers of a bucket\n  --cluster-port  where other servers of the same bucket reach this one. The system chooses if not given.\n                  Any number of servers may share a bucket, and they find each other through it\n  --advertise     the name under which clients and those servers reach this one, --host if not given\n  --zone          where this server is. Clients with zone=ZONE in their client.id use the servers there\n  --encrypt       have the store encrypt every object, and refuse one that doesn't. s0 needs --keys for it\n"
+    "tailbird - Blood Kafka-compatible broker\n\nusage:\n  tailbird start [--host HOST] [--port 9092] [--http-port 8080] [--data-dir DIR] [--node-id 1] [--durable] [--sasl-user USER:PASS] [--require-auth] [--admin USER] [--tls-cert FILE --tls-key FILE [--tls-client-ca FILE]] [--cluster NODES --cluster-secret-file FILE] [--bucket s3://NAME/FOLDER --s3-endpoint URL --flush-ms 100 --cleanup-ms 60000 --cluster-port PORT --advertise HOST --zone ZONE --encrypt]\n  tailbird storage check --bucket s3://NAME/FOLDER [--s3-endpoint URL] [--encrypt]\n  tailbird sim [--seeds 100] [--ops 200] [--bug none|ack-before-flush|commit-old-term|drop-idempotence|premature-object-delete|allow-split-brain-commit]\n  tailbird version\n  tailbird help | --help | -h\n\nflags:\n  --sasl-user     a login for Kafka clients, and for the console and its API; repeat it for more\n  --require-auth  refuse Kafka clients and HTTP requests without a login\n  --admin         a user who may do everything; repeat it for more. Once one is named, or a rule (ACL)\n                  exists, other users may only do what a rule allows\n  --tls-cert      certificate chain in PEM; with it, both ports accept only TLS 1.3. A new one in the same file\n                  is used within seconds\n  --tls-key       the key of the certificate in PEM, without a password\n  --tls-client-ca authorities in PEM. Clients of both ports then need a certificate from one of them. Without\n                  --require-auth it is their login: the user in rules is its subject, like CN=ada,O=Example\n  --cluster       every server as ID=HOST:PORT:CLUSTER_PORT, with commas between them: the servers\n                  keep one log together, and clients and servers reach them at these places\n  --cluster-secret-file\n                  a file with the same secret on every server, at least 16 characters\n  --bucket        keep everything in this bucket of S3 or a store like it, and nothing on disk. The\n                  keys come from AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, the region from AWS_REGION\n  --s3-endpoint   where the store is, if it isn't Amazon's\n  --flush-ms      how long a write to the bucket waits for more messages\n  --own-uploads-kb\n                  a server that isn't the leader sends it what clients write, or uploads that itself from this\n                  much in the time of a flush on, 4096 if not given. Less spares the leader and takes more requests\n  --cleanup-ms    how often old messages are deleted and small objects put together, 60000 if not given.\n                  Also works with --durable. In a bucket, an object stays for ten times that after its last use, so that a server which is just\n                  starting can read it. It has to be the same for all servers of a bucket\n  --cluster-port  where other servers of the same bucket reach this one. The system chooses if not given.\n                  Any number of servers may share a bucket, and they find each other through it\n  --advertise     the name under which clients and other servers reach this one, --host if not given\n  --zone          where this server is. Clients with zone=ZONE in their client.id use the servers there\n  --encrypt       have the store encrypt every object, and refuse one that doesn't. s0 needs --keys for it\n"
 }
 
 const START_SWITCHES: Vec<str> = ["--durable", "--require-auth", "--encrypt"]
 const START_VALUES: Vec<str> = [
-    "--host", "--port", "--kafka-port", "--http-port", "--data-dir", "--node-id", "--sasl-user", "--admin", "--tls-cert", "--tls-key"
+    "--host", "--port", "--kafka-port", "--http-port", "--data-dir", "--node-id", "--sasl-user", "--admin", "--tls-cert", "--tls-key", "--tls-client-ca"
     "--cluster", "--cluster-secret-file", "--bucket", "--s3-endpoint", "--flush-ms", "--own-uploads-kb", "--cleanup-ms", "--cluster-port", "--advertise", "--zone"
 ]
 
@@ -186,6 +186,7 @@ fn cmd_start(args: Vec<str>) -> u8 needs { Kernel, std.sys.Stdio, std.sys.Env, s
             return 2
         }
     }
+    advertised = flag_str(args, 1, "--advertise", "", advertised)
     let kafka_port = flag_u64(args, 1, "--port", "--kafka-port", own_port.to_u64()).to_i32()
     let secret: Vec<u8> = []
     if nodes.len() > 0 {
@@ -198,6 +199,7 @@ fn cmd_start(args: Vec<str>) -> u8 needs { Kernel, std.sys.Stdio, std.sys.Env, s
         }
     }
     let durable = flag_present(args, 1, "--durable")
+    let cleanup_ns = std.num.max(flag_u64(args, 1, "--cleanup-ms", "", 60000), 1) * 1000000
     let options: Option<BucketOptions> = .None
     if !flag_str(args, 1, "--bucket", "", "").is_empty() {
         if durable || nodes.len() > 0 {
@@ -205,20 +207,22 @@ fn cmd_start(args: Vec<str>) -> u8 needs { Kernel, std.sys.Stdio, std.sys.Env, s
             return 2
         }
         let .Some(place) = read_bucket(args) else { return 2 }
-        advertised = flag_str(args, 1, "--advertise", "", host)
         if !flag_present(args, 1, "--node-id") {
             // servers of one bucket need different numbers
             let some: Vec<u8> = try { std.sys.Random.bytes(4)? } catch { std.os.Errno { .. } => [0, 0, 0, 1] }
             node_id = (std.bytes.load_u32_be(some, 0) % 2147483646).to_i32() + 1
         }
-        options = .Some(BucketOptions { place: place, zone: flag_str(args, 1, "--zone", "", ""), door: -1, cluster_port: flag_u64(args, 1, "--cluster-port", "", 0).to_i32(), flush_ns: flag_u64(args, 1, "--flush-ms", "", 100) * 1000000, own_uploads: flag_u64(args, 1, "--own-uploads-kb", "", 4096) * 1024, cleanup_ns: std.num.max(flag_u64(args, 1, "--cleanup-ms", "", 60000), 1) * 1000000, host: advertised.clone() })
+        options = .Some(BucketOptions { place: place, zone: flag_str(args, 1, "--zone", "", ""), door: -1, cluster_port: flag_u64(args, 1, "--cluster-port", "", 0).to_i32(), flush_ns: flag_u64(args, 1, "--flush-ms", "", 100) * 1000000, own_uploads: flag_u64(args, 1, "--own-uploads-kb", "", 4096) * 1024, cleanup_ns: cleanup_ns, host: advertised.clone() })
     }
-    let require_auth = flag_present(args, 1, "--require-auth")
+    let logins = flag_present(args, 1, "--require-auth")
+    let client_ca = flag_str(args, 1, "--tls-client-ca", "", "")
+    // a certificate says who a client is, too
+    let require_auth = logins || !client_ca.is_empty()
     let sasl_users = parse_sasl_users(args, 1)
     let admins: Vec<str> = []
     for i in 1..args.len() { if args[i - 1] == "--admin" { admins.push(args[i].clone()) } }
     if admins.len() > 0 && !require_auth {
-        say("tailbird server failed: --admin only means something with --require-auth\n")
+        say("tailbird server failed: --admin only means something with --require-auth or --tls-client-ca\n")
         return 2
     }
     let config = tailbird_types.ClusterConfig {
@@ -235,28 +239,33 @@ fn cmd_start(args: Vec<str>) -> u8 needs { Kernel, std.sys.Stdio, std.sys.Env, s
         say("tailbird server failed: --tls-cert and --tls-key need each other\n")
         return 2
     }
-    let loaded: Option<tls.TlsServer> = if cert_path.is_empty() { .None } else {
-        try { .Some(load_tls(cert_path, key_path)?) } catch {
-            std.sys.IoError { kind, path } => { say("tailbird server failed: $path: ${kind}\n"); .None }
-            err => { say("tailbird server failed: the certificate or its key can't be used: ${err}\n"); .None }
+    if !client_ca.is_empty() && cert_path.is_empty() {
+        say("tailbird server failed: --tls-client-ca needs --tls-cert and --tls-key\n")
+        return 2
+    }
+    let loaded: Option<TlsDoor> = if cert_path.is_empty() { .None } else {
+        // with --require-auth, a client needs both, and is who it logs in as
+        try { .Some(open_tls(TlsFiles { cert: cert_path.clone(), key: key_path.clone(), client_ca: client_ca.clone(), names: !client_ca.is_empty() && !logins })?) } catch {
+            TlsTrouble { why } => { say("tailbird server failed: $why\n"); .None }
         }
     }
     let refused = loaded is .None && !cert_path.is_empty()
-    let server = std.sync.Shared.new_mutex<Option<tls.TlsServer>>(move loaded)
+    let server = std.sync.Shared.new_mutex<Option<TlsDoor>>(move loaded)
     defer release_tls(move server)
     if refused { return 1 }
     let scheme = if !cert_path.is_empty() { "https" } else { "http" }
     say("tailbird server listening on kafka=${host}:${kafka_port} $scheme=${host}:${http_port}\n")
-    if require_auth && scheme == "http" && host != "127.0.0.1" && host != "localhost" && host != "::1" {
+    if logins && scheme == "http" && host != "127.0.0.1" && host != "localhost" && host != "::1" {
         say("warning: without --tls-cert, others on the network can read the passwords\n")
     }
     let ok: bool = try {
         let part: Option<Cluster> = .None
         let bucket: Option<BucketLog> = .None
         let ports: Option<Ports> = .None
+        // clients are told this place, which may differ from the one to listen at
+        let known = config.clone()
+        known.host = advertised
         let state = if nodes.len() > 0 {
-            let known = config.clone()
-            known.host = advertised
             known.kafka_port = own_port
             let opened = open_cluster(known, ClusterOptions { nodes: nodes, secret: secret })?
             part = .Some(move opened.1)
@@ -274,9 +283,11 @@ fn cmd_start(args: Vec<str>) -> u8 needs { Kernel, std.sys.Stdio, std.sys.Env, s
             bucket = .Some(move opened.1)
             move opened.0
         } else if durable {
-            ServerState.open_durable(config)?
+            let old = ServerState.open_durable(known)?
+            old.log.cleanup_ns = cleanup_ns
+            old
         } else {
-            let fresh = ServerState.new(config)
+            let fresh = ServerState.new(known)
             fresh.broker.token_secret = std.sys.Random.bytes(32)?
             fresh.open_message_files()?
             fresh

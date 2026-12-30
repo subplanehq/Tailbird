@@ -28,6 +28,7 @@ const (
 
 var (
 	broker = flag.String("broker", "127.0.0.1:9092", "")
+	id     = flag.String("client-id", "loadgen", "with ,zone=NAME, the servers of that zone serve stream")
 	acks   = flag.String("acks", "leader", "leader or all")
 )
 

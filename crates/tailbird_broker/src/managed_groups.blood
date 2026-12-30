@@ -1,0 +1,445 @@
+namespace tailbird_broker
+
+// Groups in which the server decides who reads what: consumers with `group.protocol=consumer`, and Kafka
+// Streams with `group.protocol=streams`, whose tasks are treated as if they were partitions of a topic
+// with the name of their subtopology.
+//
+// Every change to a group raises its epoch and gives each member a new target. With its heartbeats, a
+// member moves there: it first gives away what it shall no longer have, and only once it says that this
+// is done, the next one gets it. So no partition ever has two readers.
+
+const ERR_UNRELEASED_INSTANCE_ID: i16 = 111
+const ERR_STALE_MEMBER_EPOCH: i16 = 113
+const MANAGED_SESSION_MS: u64 = 45000
+const MANAGED_HEARTBEAT_MS: i32 = 5000
+/// Kafka's own code for a pattern the server can't use.
+pub const ERR_INVALID_REGULAR_EXPRESSION: i16 = 128
+/// Two versions of a Streams application in one group.
+pub const ERR_STREAMS_INVALID_TOPOLOGY: i16 = 130
+const LEAVES: i32 = -1
+/// The epoch of a member with an instance name that will be back soon.
+const AWAY: i32 = -2
+
+@derive(Eq, Show)
+pub struct TopicSubscription {
+    pub topic: str
+    pub partitions: i32
+}
+
+@derive(Eq, Show)
+pub struct ConsumerGroupHeartbeatResult {
+    pub error_code: i16
+    pub member_id: str
+    pub member_epoch: i32
+    pub assignment: Vec<tailbird_types.TopicPartition>
+    pub heartbeat_interval_ms: i32
+    /// Whether the member needs to hear about its assignment.
+    pub news: bool = false
+}
+
+pub struct ManagedBeat {
+    pub group_id: str
+    pub member_id: str
+    /// 0 to join, -1 to leave, -2 to come back later
+    pub epoch: i32
+    pub instance: Option<str> = .None
+    pub client_id: str = ""
+    pub client_host: str = ""
+    pub strategy: str = ""
+    /// What it wants to read. Nothing for "as before".
+    pub subscriptions: Option<Vec<TopicSubscription>> = .None
+    /// What it reads now. Nothing for "as before".
+    pub owned: Option<Vec<tailbird_types.TopicPartition>> = .None
+    pub rebalance_timeout_ms: i32 = -1
+    /// Set for Kafka Streams.
+    pub streams: Option<StreamsBeat> = .None
+}
+
+pub struct StreamsBeat {
+    /// Comes with the first heartbeat.
+    pub topology: Option<StreamsTopology> = .None
+    /// How many tasks each subtopology has.
+    pub tasks: Vec<TopicSubscription> = []
+    pub process_id: Option<str> = .None
+    pub endpoint: Option<(str, i32)> = .None
+    pub shutdown: bool = false
+}
+
+pub struct KipMember {
+    member_id: str
+    client_id: str
+    client_host: str
+    instance: Option<str>
+    epoch: i32
+    /// The epoch before that. A member that missed an answer still uses it.
+    prev_epoch: i32 = -1
+    subscriptions: Vec<TopicSubscription>
+    /// What it was told to read.
+    assignment: Vec<tailbird_types.TopicPartition> = []
+    target: Vec<tailbird_types.TopicPartition> = []
+    /// What it was told to stop reading, but may still read.
+    revoking: Vec<tailbird_types.TopicPartition> = []
+    revoke_by: u64 = 0
+    rebalance_timeout_ms: i32
+    seen: u64
+    process_id: str = ""
+    endpoint: Option<(str, i32)> = .None
+    topology_epoch: i32 = 0
+}
+
+pub struct KipGroup {
+    group_id: str
+    strategy: str
+    epoch: i32 = 0
+    next_member_seq: u64 = 0
+    members: Vec<KipMember> = []
+    streams: bool = false
+    topology: Option<StreamsTopology> = .None
+    tasks: Vec<TopicSubscription> = []
+    /// Raised whenever who reads what changes.
+    pub endpoint_epoch: i32 = 0
+    pub shutdown: bool = false
+}
+
+priv fn unit_key(u: tailbird_types.TopicPartition) -> str { "${u.partition} ${u.topic}" }
+
+priv fn units(of: Vec<tailbird_types.TopicPartition>) -> Map<str, bool> {
+    let out: Map<str, bool> = Map.new()
+    for u in of { out.insert(unit_key(u), true) }
+    out
+}
+
+priv fn same_units(a: Vec<tailbird_types.TopicPartition>, b: Vec<tailbird_types.TopicPartition>) -> bool {
+    if a.len() != b.len() { return false }
+    let all = units(b)
+    for u in a { if !all.contains_str(unit_key(u)) { return false } }
+    true
+}
+
+priv fn hb_error(code: i16) -> ConsumerGroupHeartbeatResult {
+    ConsumerGroupHeartbeatResult { error_code: code, member_id: "", member_epoch: 0, assignment: [], heartbeat_interval_ms: MANAGED_HEARTBEAT_MS }
+}
+
+/// Without repetitions, as clients may name a topic twice.
+priv fn tidy(subscriptions: Vec<TopicSubscription>) -> Vec<TopicSubscription> {
+    let out: Vec<TopicSubscription> = []
+    for s in subscriptions {
+        let known = false
+        for o in out { known = known || o.topic == s.topic }
+        if !known { out.push(s.clone()) }
+    }
+    out
+}
+
+priv fn same_subscriptions(a: Vec<TopicSubscription>, b: Vec<TopicSubscription>) -> bool {
+    if a.len() != b.len() { return false }
+    for s in a { if !b.contains(s) { return false } }
+    true
+}
+
+priv fn KipGroup.place(g: KipGroup, member_id: str) -> Option<u64> {
+    for i in 0..g.members.len() { if g.members[i].member_id == member_id { return .Some(i) } }
+    .None
+}
+
+priv fn KipGroup.wants(g: KipGroup, member: u64, topic: str) -> bool {
+    if g.streams { return true }
+    for s in g.members[member].subscriptions { if s.topic == topic { return s.partitions > 0 } }
+    false
+}
+
+/// Gives everybody a new target.
+priv fn KipGroup.retarget(mut g: KipGroup) {
+    g.epoch += 1
+    let topics: Vec<TopicSubscription> = []
+    if g.streams { topics = g.tasks.clone() } else {
+        for m in g.members {
+            for s in m.subscriptions {
+                let at: Option<u64> = .None
+                for i in 0..topics.len() { if topics[i].topic == s.topic { at = .Some(i) } }
+                // one member may already know of new partitions
+                if at is .Some(i) { topics[i].partitions = std.num.max(topics[i].partitions, s.partitions) } else { topics.push(s.clone()) }
+            }
+        }
+    }
+    let n = g.members.len()
+    let next: Vec<Vec<tailbird_types.TopicPartition>> = []
+    for _ in 0..n { next.push([]) }
+    if g.strategy == "range" && !g.streams {
+        for t in topics {
+            let who: Vec<u64> = []
+            for i in 0..n { if g.wants(i, t.topic) { who.push(i) } }
+            let total = std.num.max(t.partitions, 0).to_u64()
+            for k in 0..who.len() {
+                for p in total * k / who.len()..total * (k + 1) / who.len() { next[who[k]].push(tailbird_types.TopicPartition { topic: t.topic.clone(), partition: p.to_i32() }) }
+            }
+        }
+    } else if n > 0 {
+        // evenly, and as much as possible stays where it is
+        let before: Map<str, u64> = Map.new()
+        for i in 0..n { for u in g.members[i].target { before.insert(unit_key(u), i) } }
+        let total: u64 = 0
+        for t in topics { total += std.num.max(t.partitions, 0).to_u64() }
+        let extra = total % n
+        let left: Vec<tailbird_types.TopicPartition> = []
+        for t in topics {
+            for p in 0i32..std.num.max(t.partitions, 0) {
+                let u = tailbird_types.TopicPartition { topic: t.topic.clone(), partition: p }
+                if before.get_cloned_str(unit_key(u)) is .Some(i) && g.wants(i, t.topic) && (next[i].len() < total / n || (next[i].len() == total / n && extra > 0)) {
+                    if next[i].len() == total / n { extra -= 1 }
+                    next[i].push(u)
+                } else { left.push(u) }
+            }
+        }
+        for u in left {
+            let best: Option<u64> = .None
+            for i in 0..n { if g.wants(i, u.topic) && (best is .None || next[i].len() < next[best ?? 0].len()) { best = .Some(i) } }
+            if best is .Some(i) { next[i].push(u.clone()) }
+        }
+    }
+    for i in 0..n { g.members[i].target = std.mem.take(mut next[i]) }
+}
+
+/// Moves a member towards its target. Returns whether what it reads has changed.
+priv fn KipGroup.reconcile(mut g: KipGroup, i: u64, owned: Option<Vec<tailbird_types.TopicPartition>>, now: u64) -> bool {
+    if g.members[i].revoking.len() > 0 {
+        let .Some(has) = owned else { return false }
+        let still = units(has)
+        for u in g.members[i].revoking { if still.contains_str(unit_key(u)) { return false } }
+        g.members[i].revoking = []
+        g.endpoint_epoch += 1
+    }
+    if g.members[i].epoch == g.epoch && same_units(g.members[i].assignment, g.members[i].target) { return false }
+    let target = units(g.members[i].target)
+    let keep: Vec<tailbird_types.TopicPartition> = []
+    let lose: Vec<tailbird_types.TopicPartition> = []
+    for u in g.members[i].assignment { if target.contains_str(unit_key(u)) { keep.push(u.clone()) } else { lose.push(u.clone()) } }
+    if lose.len() > 0 {
+        g.members[i].assignment = keep
+        g.members[i].revoking = lose
+        g.members[i].revoke_by = now + std.num.max(g.members[i].rebalance_timeout_ms, 1).to_u64()
+        return true
+    }
+    let taken: Map<str, bool> = Map.new()
+    for k in 0..g.members.len() {
+        if k == i { continue }
+        for u in g.members[k].assignment { taken.insert(unit_key(u), true) }
+        for u in g.members[k].revoking { taken.insert(unit_key(u), true) }
+    }
+    let next: Vec<tailbird_types.TopicPartition> = []
+    for u in g.members[i].target { if !taken.contains_str(unit_key(u)) { next.push(u.clone()) } }
+    let changed = !same_units(next, g.members[i].assignment)
+    g.members[i].assignment = next
+    if g.members[i].epoch != g.epoch {
+        g.members[i].prev_epoch = g.members[i].epoch
+        g.members[i].epoch = g.epoch
+    }
+    if changed { g.endpoint_epoch += 1 }
+    changed
+}
+
+/// A heartbeat of a consumer that does at once what it is told.
+pub fn BrokerEngine.consumer_group_heartbeat(
+    mut e: BrokerEngine, group_id: str, member_id: str, member_epoch: i32, client_id: str, strategy: str, subscriptions: Vec<TopicSubscription>,
+) -> ConsumerGroupHeartbeatResult {
+    let owned: Vec<tailbird_types.TopicPartition> = []
+    if e.kip_groups.get_view_str(group_id) is .Some(g) && g.place(member_id) is .Some(i) { owned = g.members[i].assignment.clone() }
+    e.managed_heartbeat(ManagedBeat {
+        group_id: group_id.clone(), member_id: member_id.clone(), epoch: member_epoch, client_id: client_id.clone(), strategy: strategy.clone()
+        subscriptions: .Some(subscriptions.clone()), owned: .Some(owned)
+    })
+}
+
+pub fn BrokerEngine.consumer_group_leave(mut e: BrokerEngine, group_id: str, member_id: str) -> i16 {
+    e.managed_heartbeat(ManagedBeat { group_id: group_id.clone(), member_id: member_id.clone(), epoch: LEAVES }).error_code
+}
+
+/// What a member said it wants to read, or nothing if nobody knows it.
+pub fn BrokerEngine.subscribed_topics(e: BrokerEngine, group_id: str, member_id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if e.kip_groups.get_view_str(group_id) is .Some(g) && g.place(member_id) is .Some(i) {
+        for s in g.members[i].subscriptions { out.push(s.topic.clone()) }
+    }
+    out
+}
+
+/// What the members of a Streams group run.
+pub fn BrokerEngine.streams_topology(e: BrokerEngine, group_id: str) -> Option<StreamsTopology> {
+    if e.kip_groups.get_view_str(group_id) is .Some(g) { g.topology.clone() } else { .None }
+}
+
+pub fn BrokerEngine.managed_heartbeat(mut e: BrokerEngine, move b: ManagedBeat) -> ConsumerGroupHeartbeatResult {
+    if b.group_id.len() == 0 { return hb_error(tailbird_types.ERR_INVALID_GROUP_ID) }
+    let now = e.clock_ms
+    let streams = b.streams is .Some(_)
+    if e.classic_groups.get_view_str(b.group_id) is .Some(c) {
+        // both kinds at once would read everything twice
+        if c.members.len() > 0 { return hb_error(tailbird_types.ERR_GROUP_ID_NOT_FOUND) }
+    }
+    if e.kip_groups.index_of_str_opt(b.group_id) is .Some(gi) {
+        let g = e.kip_groups.values_view()[gi]
+        if g.members.len() > 0 && g.streams != streams { return hb_error(tailbird_types.ERR_GROUP_ID_NOT_FOUND) }
+    } else {
+        if b.epoch != 0 { return hb_error(tailbird_types.ERR_UNKNOWN_MEMBER_ID) }
+        e.kip_groups.insert(b.group_id.clone(), KipGroup { group_id: b.group_id.clone(), strategy: "uniform" })
+    }
+    if b.epoch == 0 { let _ = e.classic_groups.remove(b.group_id) }
+    let .Some(gi) = e.kip_groups.index_of_str_opt(b.group_id) else { return hb_error(tailbird_types.ERR_UNKNOWN_MEMBER_ID) }
+    let groups = e.kip_groups.values_view_mut()
+    groups[gi].beat(move b, now)
+}
+
+priv fn KipGroup.beat(mut g: KipGroup, move b: ManagedBeat, now: u64) -> ConsumerGroupHeartbeatResult {
+    let at: Option<u64> = if b.member_id.len() > 0 { g.place(b.member_id) } else { .None }
+    if b.epoch == LEAVES || b.epoch == AWAY {
+        let .Some(i) = at else { return hb_error(tailbird_types.ERR_UNKNOWN_MEMBER_ID) }
+        if b.streams is .Some(s) && s.shutdown { g.shutdown = true }
+        if b.epoch == AWAY && g.members[i].instance is .Some(_) {
+            g.members[i].epoch = AWAY
+            g.members[i].seen = now
+        } else { g.drop_members([b.member_id.clone()]) }
+        return ConsumerGroupHeartbeatResult { member_epoch: b.epoch, member_id: b.member_id.clone(), ..hb_error(tailbird_types.ERR_NONE) }
+    }
+    let changed = false
+    let id = b.member_id.clone()
+    if b.epoch == 0 {
+        if b.streams is .Some(s) && s.topology is .Some(t) && g.topology is .Some(old) && t.epoch == old.epoch && t != old {
+            // the others would get tasks they don't know
+            for m in g.members { if m.member_id != b.member_id { return hb_error(ERR_STREAMS_INVALID_TOPOLOGY) } }
+            g.topology = .None
+        }
+        if g.members.len() == 0 {
+            g.streams = b.streams is .Some(_)
+            g.topology = .None
+            g.shutdown = false
+            if g.streams || b.strategy.len() == 0 { g.strategy = "uniform" }
+        }
+        if at is .None && b.instance is .Some(name) {
+            for i in 0..g.members.len() {
+                if g.members[i].instance is .Some(other) && other == name {
+                    if g.members[i].epoch != AWAY { return hb_error(ERR_UNRELEASED_INSTANCE_ID) }
+                    at = .Some(i)
+                }
+            }
+        }
+        if id.len() == 0 {
+            g.next_member_seq += 1
+            id = "cg-${g.group_id}-${g.next_member_seq}"
+        }
+        if at is .Some(i) {
+            // it starts anew, and reads nothing yet
+            g.members[i].member_id = id.clone()
+            g.members[i].epoch = 0
+            g.members[i].prev_epoch = -1
+            g.members[i].revoking = []
+            g.members[i].assignment = []
+        } else {
+            at = .Some(g.members.len())
+            g.members.push(KipMember {
+                member_id: id.clone(), client_id: b.client_id.clone(), client_host: b.client_host.clone(), instance: b.instance.clone()
+                epoch: 0, subscriptions: [], rebalance_timeout_ms: 300000, seen: now
+            })
+            changed = true
+        }
+    }
+    let .Some(i) = at else { return hb_error(tailbird_types.ERR_UNKNOWN_MEMBER_ID) }
+    if b.epoch != g.members[i].epoch {
+        // the answer to its last heartbeat may have been lost
+        let lost = b.epoch > 0 && b.epoch == g.members[i].prev_epoch
+        if lost && b.owned is .Some(has) {
+            let allowed = units(g.members[i].assignment)
+            for u in has { lost = lost && allowed.contains_str(unit_key(u)) }
+        } else { lost = false }
+        if !lost { return hb_error(tailbird_types.ERR_FENCED_MEMBER_EPOCH) }
+    }
+    g.members[i].seen = now
+    if b.client_id.len() > 0 { g.members[i].client_id = b.client_id.clone() }
+    if b.client_host.len() > 0 { g.members[i].client_host = b.client_host.clone() }
+    if b.rebalance_timeout_ms > 0 { g.members[i].rebalance_timeout_ms = b.rebalance_timeout_ms }
+    if b.strategy.len() > 0 && b.strategy != g.strategy {
+        g.strategy = b.strategy.clone()
+        changed = true
+    }
+    if b.subscriptions is .Some(s) {
+        let wanted = tidy(s)
+        if !same_subscriptions(wanted, g.members[i].subscriptions) {
+            g.members[i].subscriptions = wanted
+            changed = true
+        }
+    }
+    if b.streams is .Some(s) {
+        if s.topology is .Some(t) {
+            g.members[i].topology_epoch = t.epoch
+            let newer = if g.topology is .Some(old) { t.epoch > old.epoch } else { true }
+            if newer { g.topology = .Some(t.clone()) }
+        }
+        if s.process_id is .Some(p) { g.members[i].process_id = p.clone() }
+        if s.endpoint is .Some(p) { g.members[i].endpoint = .Some(p.clone()) }
+        g.shutdown = g.shutdown || s.shutdown
+        if !same_subscriptions(s.tasks, g.tasks) {
+            g.tasks = s.tasks.clone()
+            changed = true
+        }
+    }
+    if changed { g.retarget() }
+    let news = g.reconcile(i, b.owned, now)
+    // a member that repeats everything about itself wants to hear everything
+    let full = b.epoch == 0 || (b.owned is .Some(_) && (b.subscriptions is .Some(_) || b.streams is .Some(_)))
+    ConsumerGroupHeartbeatResult {
+        error_code: tailbird_types.ERR_NONE, member_id: id, member_epoch: g.members[i].epoch
+        assignment: g.members[i].assignment.clone(), heartbeat_interval_ms: MANAGED_HEARTBEAT_MS, news: news || full
+    }
+}
+
+priv fn KipGroup.drop_members(mut g: KipGroup, gone: Vec<str>) {
+    if gone.len() == 0 { return }
+    g.members.retain(|m| !gone.contains(m.member_id))
+    g.endpoint_epoch += 1
+    g.retarget()
+}
+
+/// Returns whether members had to go.
+fn KipGroup.expire(mut g: KipGroup, now: u64, stalled: u64) -> bool {
+    if g.members.len() == 0 { return false }
+    if stalled > 0 {
+        for i in 0..g.members.len() {
+            g.members[i].seen += stalled
+            g.members[i].revoke_by += stalled
+        }
+        return false
+    }
+    let gone: Vec<str> = []
+    for m in g.members { if now >= m.seen + MANAGED_SESSION_MS || (m.revoking.len() > 0 && now >= m.revoke_by) { gone.push(m.member_id.clone()) } }
+    g.drop_members(gone)
+    gone.len() > 0
+}
+
+fn KipGroup.commit_error(mut g: KipGroup, member_id: str, epoch: i32, in_transaction: bool) -> i16 {
+    if member_id.len() == 0 { return if in_transaction { tailbird_types.ERR_NONE } else { tailbird_types.ERR_UNKNOWN_MEMBER_ID } }
+    let .Some(i) = g.place(member_id) else { return tailbird_types.ERR_UNKNOWN_MEMBER_ID }
+    // the epoch may just have changed. What the member had to give away, it gave away before that.
+    if epoch == g.members[i].epoch || epoch == g.members[i].prev_epoch || g.members[i].epoch == AWAY { return tailbird_types.ERR_NONE }
+    if in_transaction { tailbird_types.ERR_ILLEGAL_GENERATION } else { ERR_STALE_MEMBER_EPOCH }
+}
+
+pub fn KipGroup.state_name(g: KipGroup) -> str {
+    if g.members.len() == 0 { return "Empty" }
+    if g.streams && g.tasks.len() == 0 { return "NotReady" }
+    for m in g.members { if m.epoch != g.epoch || m.revoking.len() > 0 || !same_units(m.assignment, m.target) { return "Reconciling" } }
+    "Stable"
+}
+
+fn KipGroup.describe(g: KipGroup) -> GroupDescription {
+    let members: Vec<GroupMemberDescription> = Vec.with_capacity(g.members.len())
+    for m in g.members {
+        let reads: Vec<tailbird_types.TopicPartition> = if g.streams { g.task_partitions(m.assignment) } else { m.assignment.clone() }
+        members.push(GroupMemberDescription {
+            member_id: m.member_id.clone(), client_id: m.client_id.clone(), client_host: m.client_host.clone(), instance: m.instance.clone(), assignment: reads
+        })
+    }
+    GroupDescription {
+        error_code: tailbird_types.ERR_NONE, group_id: g.group_id.clone(), state: g.state_name(), generation_id: g.epoch
+        protocol_type: if g.streams { "streams" } else { "consumer" }, protocol: g.strategy.clone(), member_count: members.len().to_u32(), members: members
+        kind: if g.streams { "streams" } else { "consumer" }
+    }
+}

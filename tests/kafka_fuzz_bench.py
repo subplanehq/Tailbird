@@ -3219,6 +3219,20 @@ class InteropSuite:
         if not join["member_id"]:
             raise CheckError(f"JoinGroup '{stable_group_id}' returned empty member_id")
         self.stable_member_id = join["member_id"]
+        sync = self.kafka.request(
+            API_SYNC_GROUP,
+            1,
+            Writer()
+            .string(stable_group_id)
+            .i32(join["generation_id"])
+            .string(join["member_id"])
+            .i32(1)
+            .string(join["member_id"])
+            .nullable_bytes(b"part")
+            .to_bytes(),
+        )
+        sync.read_i32()
+        _expect_ok(sync.read_i16(), f"SyncGroup '{stable_group_id}'")
 
         def list_groups(states_filter: Sequence[str]) -> List[Dict[str, Any]]:
             response = parse_list_groups_response(

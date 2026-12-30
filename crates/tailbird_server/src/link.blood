@@ -1,8 +1,8 @@
 namespace tailbird_server
 
-// Connections between the servers of one bucket. The server that calls sends 32 random bytes, the other
-// one too, and from then on everything is encrypted with a key that only those know who can read the
-// bucket: it comes from a secret in the log.
+// Connections between the servers of one bucket. The server that calls sends its half of a key, the other
+// one too, and from then on everything is encrypted with keys that only those know who can read the
+// bucket: they also come from a secret in the log.
 //
 // The first frame says what the connection is for. As a pipe, it stands for one connection of a client:
 // it carries the requests that only the leader can answer. As a feed, it brings what the leader writes.
@@ -11,6 +11,8 @@ namespace tailbird_server
 const LINK_FRAME: u64 = 1048576
 const MAX_LINK_FRAME: u64 = 134217728
 const LINK_WAIT_NS: u64 = 1500000000
+/// How long to call again while a server hangs up at once.
+const CROWD_NS: u64 = 500000000
 /// How long the leader may take to answer an HTTP request.
 const WEB_WAIT_NS: u64 = 30000000000
 const HELLO_BYTES: u64 = 4096
@@ -24,8 +26,12 @@ pub struct LinkKeys {
     received: u64 = 0
 }
 
-fn LinkKeys.new(secret: [u8], mine: [u8], theirs: [u8]) -> LinkKeys {
-    LinkKeys { send: session_key(secret, mine, theirs), receive: session_key(secret, theirs, mine) }
+/// `calling` is whether this is the end that called. Both ends have to know who is who: else somebody
+/// between them could join two calls, and each would take the requests of the other for answers.
+fn LinkKeys.new(secret: [u8], mine: KeyHalf, theirs: [u8], calling: bool) -> Option<LinkKeys> {
+    let .Some(send) = session_key(secret, mine, theirs, calling, true) else { return .None }
+    let .Some(receive) = session_key(secret, mine, theirs, calling, false) else { return .None }
+    .Some(LinkKeys { send: send, receive: receive })
 }
 
 /// Appends `plain` to `out` as frames. Each starts with `number`.
@@ -67,8 +73,8 @@ pub enum LinkHello {
     /// A connection of a client, who logged in on it, and its address.
     Pipe { user: Option<str>, host: str }
     Feed { node: ClusterNode }
-    /// One HTTP request.
-    Web
+    /// One HTTP request, and the user if a certificate said it.
+    Web { user: Option<str> }
 }
 
 fn LinkHello.encode(h: LinkHello) -> Vec<u8> {
@@ -84,7 +90,10 @@ fn LinkHello.encode(h: LinkHello) -> Vec<u8> {
             w.write_u8(2)
             write_node(mut w, node)
         }
-        .Web => w.write_u8(3)
+        .Web { user } => {
+            w.write_u8(3)
+            if user is .Some(_) { w.write_nullable_string(user) }
+        }
     }
     w.into_vec()
 }
@@ -96,7 +105,7 @@ fn LinkHello.decode(body: [u8]) -> Option<LinkHello> {
         let kind = r.read_u8()?
         if kind == 1 { return .Some(.Pipe { user: r.read_nullable_string()?, host: r.read_string()? }) }
         if kind == 2 { return .Some(.Feed { node: read_node(mut r)? }) }
-        if kind == 3 { return .Some(.Web) }
+        if kind == 3 { return .Some(.Web { user: if body.len > 2 { r.read_nullable_string()? } else { .None } }) }
         .None
     } catch { tailbird_proto.ProtoError { .. } => .None }
 }
@@ -190,24 +199,22 @@ pub struct LinkSeat {
     arrived: std.bytes.Bytes
 }
 
-/// Exchanges the random bytes, and the first frame. A server that calls passes its hello, one that was
+/// Exchanges the halves of the keys, and the first frame. A server that calls passes its hello, one that was
 /// called gets it. The socket must not block, and closing it is up to the caller.
 fn greet_link(raw: i32, secret: [u8], calling: Option<LinkHello>) -> Option<(LinkSeat, Option<LinkHello>)> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     if secret.len() == 0 { return .None }
     let until = std.perf.now_ns() + LINK_WAIT_NS
     let fd = std.os.from_raw(raw)
     defer { let _ = std.os.into_raw(move fd) }
-    let mine: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => { return .None } }
+    let mine = try { new_half()? } catch { std.os.Errno { .. } => { return .None } }
     let rx = std.bytes.Bytes.with_capacity(256)
     let got = try {
         let poller = std.sys.Poll.open()?
         defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
         std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
-        std.sys.Net.send(fd, mine)?
+        std.sys.Net.send(fd, mine.public)?
         if !read_until(fd, mut poller, mut rx, 32, 0, until) { return .None }
-        // with the same bytes both ways, frames could be sent back as answers
-        if std.bytes.eq(rx.view_range(0, 32), mine) { return .None }
-        let keys = LinkKeys.new(secret, mine, rx.view_range(0, 32))
+        let .Some(keys) = LinkKeys.new(secret, mine, rx.view_range(0, 32), calling is .Some(_)) else { return .None }
         rx.clear()
         if calling is .Some(hello) {
             let out = std.bytes.Bytes.with_capacity(256)
@@ -239,10 +246,23 @@ fn call_server(node: ClusterNode, secret: [u8], hello: LinkHello) -> CallTurn ne
     .Silent
 }
 
+/// Calls another server again if it hung up at once: strangers may have crowded its port.
+fn reach_server(node: ClusterNode, secret: [u8], hello: LinkHello) -> CallTurn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random } {
+    let until = std.perf.now_ns() + CROWD_NS
+    for _ in 0..5 {
+        match call_server(node, secret, hello) {
+            .Open(seat) => { return .Open(move seat) }
+            .Refused => { return .Refused }
+            .Silent => { if std.perf.now_ns() >= until { return .Silent } }
+        }
+    }
+    .Silent
+}
+
 /// Has the leader answer an HTTP request. Without a result it couldn't be reached, or nobody knows what
 /// became of it.
-fn ask_web(leader: ClusterNode, secret: [u8], request: [u8]) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random } {
-    let .Open(seat) = call_server(leader, secret, .Web) else { return .None }
+fn ask_web(leader: ClusterNode, secret: [u8], user: Option<str>, request: [u8]) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random } {
+    let .Open(seat) = reach_server(leader, secret, .Web { user: user.clone() }) else { return .None }
     let fd = std.os.from_raw(seat.fd)
     defer std.sys.Net.close_quiet(move fd)
     let out = std.bytes.Bytes.with_capacity(request.len() + 64)
@@ -267,12 +287,15 @@ fn ask_web(leader: ClusterNode, secret: [u8], request: [u8]) -> Option<Vec<u8>> 
             }
         }
     } catch { std.sys.IoError { .. } => { return .None } }
-    if answer.len() == 0 { .None } else { .Some(answer) }
+    // whoever is between the servers can end the connection early
+    if is_whole_answer(request, answer) { .Some(answer) } else { .None }
 }
 
 test "frames of a link open once, in order, and only for the other side" {
-    let a = LinkKeys.new(b"secret", b"one", b"two")
-    let b = LinkKeys.new(b"secret", b"two", b"one")
+    let one = KeyHalf { private: [1; 32], public: std.crypto.x25519_public([1; 32]) }
+    let two = KeyHalf { private: [2; 32], public: std.crypto.x25519_public([2; 32]) }
+    let .Some(a) = LinkKeys.new(b"secret", one, two.public, true) else { return assert false }
+    let .Some(b) = LinkKeys.new(b"secret", two, one.public, false) else { return assert false }
     let wire = std.bytes.Bytes.new()
     let large: Vec<u8> = []
     for i in 0u64..LINK_FRAME + 5 { large.push((i % 251).to_u8()) }
@@ -288,10 +311,15 @@ test "frames of a link open once, in order, and only for the other side" {
     assert b.open(mut copy) is .Broken
     let echo = std.bytes.Bytes.new()
     assert a.seal(1, b"x", mut echo) && a.open(mut echo) is .Broken
-    let other = LinkKeys.new(b"Secret", b"one", b"two")
+    let .Some(other) = LinkKeys.new(b"Secret", one, two.public, true) else { return assert false }
     let foreign = std.bytes.Bytes.new()
-    let fresh = LinkKeys.new(b"secret", b"two", b"one")
+    let .Some(fresh) = LinkKeys.new(b"secret", two, one.public, false) else { return assert false }
     assert other.seal(1, b"x", mut foreign) && fresh.open(mut foreign) is .Broken
+    // two servers that both called don't understand each other
+    let .Some(caller) = LinkKeys.new(b"secret", two, one.public, true) else { return assert false }
+    let crossed = std.bytes.Bytes.new()
+    let .Some(first) = LinkKeys.new(b"secret", one, two.public, true) else { return assert false }
+    assert first.seal(1, b"x", mut crossed) && caller.open(mut crossed) is .Broken
 }
 
 test "what servers tell each other comes back as it was" {
@@ -300,6 +328,10 @@ test "what servers tell each other comes back as it was" {
     assert n.id == 7 && n.host == "h" && n.kafka_port == 1 && n.cluster_port == 2 && n.zone == "z"
     let .Some(.Pipe { user, host }) = LinkHello.decode((LinkHello.Pipe { user: .Some("ada"), host: "10.0.0.7" }).encode()) else { return assert false }
     assert user == .Some("ada") && host == "10.0.0.7"
+    for asker in [Option.None<str>, .Some("CN=ada")] {
+        let .Some(.Web { user: told }) = LinkHello.decode((LinkHello.Web { user: asker.clone() }).encode()) else { return assert false }
+        assert told == asker
+    }
     let .Some(.Object { number, data }) = FeedWord.decode((FeedWord.Object { number: 9, data: [1, 2, 3] }).encode()) else { return assert false }
     assert number == 9 && data == [1u8, 2, 3]
     let .Some(.Beat { number: at, nodes }) = FeedWord.decode((FeedWord.Beat { number: 5, nodes: [node.clone(), node] }).encode()) else { return assert false }

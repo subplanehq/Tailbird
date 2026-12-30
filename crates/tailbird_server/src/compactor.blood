@@ -1,6 +1,6 @@
 namespace tailbird_server
 
-// Compacts topics in a bucket, as part of cleaning up. See the broker for what that means.
+// Compacts topics in a bucket or on a disk, as part of cleaning up. See the broker for what that means.
 
 /// So many bytes of new messages are looked at together, and so many different keys.
 const COMPACT_FRESH: u64 = 33554432
@@ -65,9 +65,35 @@ priv fn LastOffsets.filter(last: LastOffsets, base_offset: i64, settled: i64, ba
     .Some(tailbird_proto.keep_records(batch, plain, kept)?)
 }
 
+/// Where messages are read from and written to: a bucket, or else the disk.
+pub linear struct Keeper {
+    client: Option<tailbird_storage.S3Client>
+    writer: Option<std.sync.Shared<std.sync.Mutex<LogWriter>>>
+}
+
+fn keeper_release(move k: Keeper) needs { std.sys.Net, std.sys.Poll } {
+    let Keeper { client, writer } = move k
+    if move client is .Some(c) { c.close() }
+    if move writer is .Some(w) { std.sync.Shared.release_mutex(move w) }
+}
+
+fn Keeper.give_back(mut k: Keeper, move client: tailbird_storage.S3Client) needs { std.sys.Net, std.sys.Poll } {
+    if std.mem.replace(mut k.client, .Some(move client)) is .Some(old) { old.close() }
+}
+
+/// The bytes of all pieces of a plan, one after the other.
+priv fn Keeper.collect(mut k: Keeper, shared: std.sync.Shared<std.sync.Mutex<ServerState>>, plan: MergePlan) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { tailbird_storage.S3Error }
+{
+    if k.writer is .Some(w) { return read_saved(shared, w, plan.pieces)? }
+    let .Some(c) = std.mem.take(mut k.client) else { return [] }
+    defer k.give_back(move c)
+    collect(mut c, plan)?
+}
+
 /// Compacts what is worth it. Everything it does is right by itself, so it may stop at any time.
-fn compact_topics(mut j: Janitor, mut c: tailbird_storage.S3Client, shared: std.sync.Shared<std.sync.Mutex<ServerState>>, board: std.sync.Shared<std.sync.Mutex<SaveBoard>>, wakers: Vec<std.sys.Waker>, now_ms: i64)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { tailbird_storage.S3Error }
+fn compact_topics(mut j: Janitor, mut c: Keeper, shared: std.sync.Shared<std.sync.Mutex<ServerState>>, board: std.sync.Shared<std.sync.Mutex<SaveBoard>>, wakers: Vec<std.sys.Waker>, now_ms: i64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { tailbird_storage.S3Error }
 {
     let term = j.author.term
     let all = std.sync.Shared.with_mutex(shared, { mut st => if st.log.lead == term { st.broker.worth_compacting() } else { [] } })
@@ -90,15 +116,15 @@ fn compact_topics(mut j: Janitor, mut c: tailbird_storage.S3Client, shared: std.
 }
 
 priv fn compact_one(
-    mut j: Janitor, mut c: tailbird_storage.S3Client, shared: std.sync.Shared<std.sync.Mutex<ServerState>>, board: std.sync.Shared<std.sync.Mutex<SaveBoard>>, wakers: Vec<std.sys.Waker>,
+    mut j: Janitor, mut c: Keeper, shared: std.sync.Shared<std.sync.Mutex<ServerState>>, board: std.sync.Shared<std.sync.Mutex<SaveBoard>>, wakers: Vec<std.sys.Waker>,
     plan: tailbird_broker.CompactionPlan, homes: Map<u32, SegmentHome>, now_ms: i64,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { tailbird_storage.S3Error, tailbird_proto.ProtoError } {
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { tailbird_storage.S3Error, tailbird_proto.ProtoError } {
     let last = LastOffsets { of: Map.new() }
     let end = plan.end
     let count = plan.pieces.len()
     let from = plan.fresh
     while from < count {
-        let (to, body) = read_batches(mut c, plan, homes, from, count)?
+        let (to, body) = read_batches(mut c, shared, plan, homes, from, count)?
         let at: u64 = 0
         for i in from..to {
             let p = plan.pieces[i]
@@ -115,7 +141,7 @@ priv fn compact_one(
     }
     from = 0
     while from < count {
-        let (to, body) = read_batches(mut c, plan, homes, from, count)?
+        let (to, body) = read_batches(mut c, shared, plan, homes, from, count)?
         let changes: Vec<tailbird_broker.CompactedBatch> = []
         let out: Vec<u8> = []
         let at: u64 = 0
@@ -135,12 +161,20 @@ priv fn compact_one(
         from = to
         let done: Option<(i64, i64)> = if from == count { .Some((end, now_ms)) } else { .None }
         if changes.len() == 0 && done is .None { continue }
+        if c.writer is .Some(w) {
+            std.sync.Shared.with_mutex(shared, { mut st => st.compact_on_disk(move out, plan.topic_id, plan.partition, changes, done) })
+            let _ = save_up_to(shared, w, std.u64.MAX)
+            continue
+        }
         let key = ""
         let len = out.len()
         if len > 0 {
             j.copies += 1
             key = "data/${tailbird_storage.hex(j.author.nonce)}-m${padded(j.copies)}"
-            let _ = c.put(key, out, [], false)?
+            if std.mem.take(mut c.client) is .Some(client) {
+                defer c.give_back(move client)
+                let _ = client.put(key, out, [], false)?
+            }
         }
         let term = j.author.term
         let going = std.sync.Shared.with_mutex(shared, { mut st => st.log.lead == term && { st.compact(key, len, plan.topic_id, plan.partition, changes, done); true } })
@@ -151,13 +185,14 @@ priv fn compact_one(
 
 /// Reads the batches from piece `from` up to `count` that someone may still need, one after the other. Returns the
 /// number of the first one that has to wait for the next time.
-priv fn read_batches(mut c: tailbird_storage.S3Client, plan: tailbird_broker.CompactionPlan, homes: Map<u32, SegmentHome>, from: u64, count: u64) -> (u64, Vec<u8>)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { tailbird_storage.S3Error }
+priv fn read_batches(mut c: Keeper, shared: std.sync.Shared<std.sync.Mutex<ServerState>>, plan: tailbird_broker.CompactionPlan, homes: Map<u32, SegmentHome>, from: u64, count: u64) -> (u64, Vec<u8>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { tailbird_storage.S3Error }
 {
     let some = MergePlan { pieces: [], from: homes.clone() }
     let len: u64 = 0
     let to = from
-    while to < count && len < MERGE_BYTES {
+    let most = if c.writer is .Some(_) { MOVE_BYTES } else { MERGE_BYTES }
+    while to < count && len < most {
         let p = plan.pieces[to]
         if !p.useless && p.place.len > 0 {
             some.pieces.push(tailbird_types.BatchPlace { base_offset: p.base_offset, ..p.place })
@@ -165,13 +200,29 @@ priv fn read_batches(mut c: tailbird_storage.S3Client, plan: tailbird_broker.Com
         }
         to += 1
     }
-    (to, collect(mut c, some)?)
+    (to, c.collect(shared, some)?)
 }
 
 /// Notes in the log what has become of these batches. Their new forms are all of object `key`.
 fn ServerState.compact(mut state: ServerState, key: str, len: u64, topic_id: u64, partition: i32, changes: Vec<tailbird_broker.CompactedBatch>, done: Option<(i64, i64)>) {
+    let w = journal_header(32, 64 + changes.len() * 32)
+    w.write_bytes(compaction_note(state.log.merged, key, len, topic_id, partition, changes, done))
+    state.apply_and_persist(w.into_vec())
+}
+
+/// The same on a disk, where the new forms of the batches follow in the log.
+priv fn ServerState.compact_on_disk(mut state: ServerState, move body: Vec<u8>, topic_id: u64, partition: i32, changes: Vec<tailbird_broker.CompactedBatch>, done: Option<(i64, i64)>) {
+    let w = journal_header(35, 64 + changes.len() * 32)
+    w.write_bytes(compaction_note(0, "", body.len(), topic_id, partition, changes, done))
+    let head = w.into_vec()
+    let place = state.log.next_place(head.len(), body.len())
+    state.broker.compact(topic_id, partition, changes, place.file, place.at, done)
+    state.log.queue(move head, move body)
+}
+
+priv fn compaction_note(number: u32, key: str, len: u64, topic_id: u64, partition: i32, changes: Vec<tailbird_broker.CompactedBatch>, done: Option<(i64, i64)>) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
-    tailbird_broker.put_u64(mut out, state.log.merged.to_u64())
+    tailbird_broker.put_u64(mut out, number.to_u64())
     tailbird_broker.put_str(mut out, key)
     tailbird_broker.put_u64(mut out, len)
     tailbird_broker.put_u64(mut out, topic_id)
@@ -195,12 +246,11 @@ fn ServerState.compact(mut state: ServerState, key: str, len: u64, topic_id: u64
         tailbird_broker.put_u64(mut out, d.0.to_u64())
         tailbird_broker.put_u64(mut out, d.1.to_u64())
     }
-    let w = journal_header(32, 16 + out.len())
-    w.write_bytes(out.view_of())
-    state.apply_and_persist(w.into_vec())
+    std.bytes.Bytes.into_vec(move out)
 }
 
-fn ServerState.apply_compaction(mut state: ServerState, data: Vec<u8>) fails { std.Malformed } {
+/// `on_disk` is where the new forms of the batches start, unless they are in a bucket.
+fn ServerState.apply_compaction(mut state: ServerState, data: Vec<u8>, on_disk: Option<(u32, u64)>) fails { std.Malformed } {
     let r = tailbird_broker.StateReader.new(data.clone())
     let number = r.u64()?.to_u32()
     let key = r.str()?
@@ -222,11 +272,15 @@ fn ServerState.apply_compaction(mut state: ServerState, data: Vec<u8>) fails { s
         changes.push(tailbird_broker.CompactedBatch { base_offset: before.to_i64(), was: was, len: left, first: first.to_i64(), count: count })
     }
     let done: Option<(i64, i64)> = if r.u64()? == 1 { .Some((r.u64()?.to_i64(), r.u64()?.to_i64())) } else { .None }
+    if on_disk is .Some(place) {
+        state.broker.compact(topic_id, partition, changes, place.0, place.1, done)
+        return
+    }
     if len > 0 {
         state.log.merged = number + 1
         state.log.segments.insert(MERGED + number, SegmentHome { key: key, at: 0, len: len })
     }
-    state.broker.compact(topic_id, partition, changes, MERGED + number, done)
+    state.broker.compact(topic_id, partition, changes, MERGED + number, 0, done)
 }
 
 priv fn t_words(words: Vec<(str, str)>) -> Vec<u8> {

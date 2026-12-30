@@ -83,6 +83,7 @@ fn ServerState.refusal(state: ServerState, body: tailbird_proto.RequestBody) -> 
         .Heartbeat(r) => state.group_error(r.group_id, "READ")
         .LeaveGroup(r) => state.group_error(r.group_id, "READ")
         .ConsumerGroupHeartbeat(r) => first_error(state.group_error(r.group_id, "READ"), state.topics_error(r.subscribed_topic_names))
+        .StreamsGroupHeartbeat(r) => state.group_error(r.group_id, "READ")
         .ShareGroupHeartbeat(r) => first_error(state.group_error(r.group_id, "READ"), state.topics_error(r.subscribed_topic_names))
         .ShareFetch(r) => state.group_error(r.group_id ?? "", "READ")
         .ShareAcknowledge(r) => state.group_error(r.group_id ?? "", "READ")
@@ -115,6 +116,7 @@ fn ServerState.refusal(state: ServerState, body: tailbird_proto.RequestBody) -> 
         .Heartbeat(_) => .Heartbeat(tailbird_proto.HeartbeatResponse { error_code: e })
         .LeaveGroup(_) => .LeaveGroup(tailbird_proto.LeaveGroupResponse { error_code: e })
         .ConsumerGroupHeartbeat(_) => .ConsumerGroupHeartbeat(tailbird_proto.ConsumerGroupHeartbeatResponse { error_code: e })
+        .StreamsGroupHeartbeat(_) => .StreamsGroupHeartbeat(tailbird_proto.StreamsGroupHeartbeatResponse { error_code: e })
         .ShareGroupHeartbeat(_) => .ShareGroupHeartbeat(tailbird_proto.ShareGroupHeartbeatResponse { error_code: e })
         .ShareFetch(_) => .ShareFetch(tailbird_proto.ShareFetchResponse { error_code: e, responses: [] })
         .ShareAcknowledge(_) => .ShareAcknowledge(tailbird_proto.ShareAcknowledgeResponse { error_code: e, responses: [] })
@@ -160,7 +162,7 @@ fn ServerState.refusal(state: ServerState, body: tailbird_proto.RequestBody) -> 
 }
 
 /// The error if they may not even know one of these topics.
-priv fn ServerState.topics_error(state: ServerState, topics: Option<Vec<str>>) -> i16 {
+fn ServerState.topics_error(state: ServerState, topics: Option<Vec<str>>) -> i16 {
     if topics is .Some(list) { for t in list { if !state.may("TOPIC", t, "DESCRIBE") { return ERR_TOPIC_AUTHORIZATION_FAILED } } }
     0
 }

@@ -278,15 +278,9 @@ def keyed(s, topic, start=0):
         body = body[:17] + b"\1" + body[18:]
         (part,) = s.ask(API_FETCH, 12, body, parse_fetch_response)["responses"][0]["partitions"]
         assert part["error_code"] == 0, part
-        data, after = part["records"] or b"", at
-        cancelled = {(a["producer_id"], a["first_offset"]) for a in part["aborted_transactions"] or []}
-        while data:
-            size = 12 + int.from_bytes(data[8:12], "big")
-            base, delta, producer = int.from_bytes(data[:8], "big"), int.from_bytes(data[23:27], "big"), int.from_bytes(data[43:51], "big")
-            if not data[22] & 0x20 and not any(p == producer and base >= first for p, first in cancelled):
-                out += [r for r in decode_record_batches(data[:size]) if r[0] >= at]
-            data, after = data[size:], base + delta + 1
-        if after == at:
+        records, after = committed_records(part["records"] or b"", [(a["producer_id"], a["first_offset"]) for a in part["aborted_transactions"] or []])
+        out += [r for r in records if r[0] >= at]
+        if after is None or after <= at:
             return out, at
         at = after
 

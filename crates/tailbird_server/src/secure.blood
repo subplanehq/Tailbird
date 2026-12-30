@@ -4,7 +4,8 @@ namespace tailbird_server
 // only holds a number: the thread that accepts it starts the handshake and any other can go on.
 
 priv enum TlsState {
-    Handshaking { hs: tls.ServerHandshake }
+    /// `names` says whether the certificate of the client tells which user it is.
+    Handshaking { hs: tls.ServerHandshake, names: bool }
     Open { session: tls.Session }
 }
 
@@ -22,36 +23,126 @@ pub struct Secure {
     sent: u64
     /// The keys of a pipe from another server, which has no TLS.
     link: Option<LinkKeys> = .None
+    /// The user, if the certificate of the client says it.
+    pub user: Option<str> = .None
+    /// Whether the client has done its part of the handshake.
+    pub ready: bool = false
     /// What the frames of a pipe say about how far the log is written.
     number: u64 = 0
 }
 
-/// Reads the certificate chain and the key that `--tls-cert` and `--tls-key` name.
-pub fn load_tls(cert_path: str, key_path: str) -> tls.TlsServer needs { std.sys.Fs } fails { std.sys.IoError, tls.ServerConfigError } {
-    let chain = std.sys.Fs.read(cert_path)?
-    let key = std.sys.Fs.read(key_path)?
-    let identity = tls.ServerIdentity.from_pem(chain, key, [])?
-    let identities = Vec.new_linear<tls.ServerIdentity>()
-    identities.push_linear(move identity)
-    tls.TlsServer.from_config(tls.ServerConfig { identities: move identities, fallback: .Some(0) })?
+/// What a server with a certificate starts connections with, and the files it is from.
+pub linear struct TlsDoor {
+    server: tls.TlsServer
+    files: TlsFiles
+    /// What is in them.
+    texts: Vec<Vec<u8>>
 }
 
-fn release_tls(move server: std.sync.Shared<std.sync.Mutex<Option<tls.TlsServer>>>) {
-    std.sync.Shared.release_mutex_with(move server) { move s =>
-        match move s {
-            .Some(t) => t.close()
-            .None => {}
+pub struct TlsFiles {
+    pub cert: str
+    pub key: str
+    /// The authorities for the certificates of clients. If it isn't empty, a client needs such a certificate.
+    pub client_ca: str
+    /// Whether the certificate of a client says which user it is.
+    pub names: bool
+}
+
+pub struct TlsTrouble { pub why: str }
+
+priv fn TlsFiles.read(f: TlsFiles) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { TlsTrouble } {
+    let texts: Vec<Vec<u8>> = []
+    for path in [f.cert.clone(), f.key.clone(), f.client_ca.clone()] {
+        if path.is_empty() { continue }
+        texts.push(try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => { fail TlsTrouble { why: "$path: ${kind}" } } })
+    }
+    texts
+}
+
+/// Reads the certificate chain, the key and the authorities for clients.
+pub fn open_tls(files: TlsFiles) -> TlsDoor needs { std.sys.Fs } fails { TlsTrouble } {
+    let texts = files.read()?
+    TlsDoor { server: make_tls(texts)?, files: files.clone(), texts: texts }
+}
+
+priv fn make_tls(texts: Vec<Vec<u8>>) -> tls.TlsServer fails { TlsTrouble } {
+    let roots: Option<tls.TrustStore> = .None
+    if texts.len() > 2 {
+        let store = try { tls.TrustStore.from_pem(texts[2])? } catch { err => { fail TlsTrouble { why: "the certificates to trust clients by can't be used: ${err}" } } }
+        if store.len() == 0 { fail TlsTrouble { why: "there is no certificate to trust clients by" } }
+        roots = .Some(store)
+    }
+    try {
+        let identity = tls.ServerIdentity.from_pem(texts[0], texts[1], [])?
+        let identities = Vec.new_linear<tls.ServerIdentity>()
+        identities.push_linear(move identity)
+        tls.TlsServer.from_config(tls.ServerConfig { identities: move identities, fallback: .Some(0), client_roots: roots })?
+    } catch { err => { fail TlsTrouble { why: "the certificate or its key can't be used: ${err}" } } }
+}
+
+fn close_door(move door: Option<TlsDoor>) {
+    match move door {
+        .Some(d) => {
+            let TlsDoor { server, .. } = d
+            server.close()
+        }
+        .None => {}
+    }
+}
+
+fn release_tls(move server: std.sync.Shared<std.sync.Mutex<Option<TlsDoor>>>) {
+    std.sync.Shared.release_mutex_with(move server) { move s => close_door(move s) }
+}
+
+/// How often the files are looked at. They are used once they stayed the same for that long, since the
+/// certificate and its key can't change at once.
+priv const TLS_LOOK_MS: i64 = 2000
+
+/// Takes a new certificate for new connections once it is in the files. Until one can be used, the
+/// old one stays.
+fn run_certificates(move door: std.sync.Shared<std.sync.Mutex<Option<TlsDoor>>>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    defer release_tls(move door)
+    let known = std.sync.Shared.with_mutex(door, { mut s => known_files(s) })
+    let .Some((files, used)) = known else { return }
+    let before = used.clone()
+    let told = false
+    while true {
+        let slept = try { std.tasks.sleep(std.time.millis(TLS_LOOK_MS))?; true } catch { std.tasks.Cancelled { .. } => false }
+        if !slept { return }
+        let now: Vec<Vec<u8>> = try { files.read()? } catch {
+            TlsTrouble { why } => {
+                if !told { std.sys.Stdio.eprintln("the old certificate stays in use: $why") }
+                told = true
+                continue
+            }
+        }
+        told = false
+        let settled = now == before
+        before = now.clone()
+        if !settled || now == used { continue }
+        used = now.clone()
+        match try { make_tls(now)? } {
+            .Ok(server) => {
+                let old = std.sync.Shared.with_mutex(door, { mut s => std.mem.replace<Option<TlsDoor>>(mut s, .Some(TlsDoor { server: move server, files: files.clone(), texts: now.clone() })) })
+                close_door(move old)
+                std.sys.Stdio.eprintln("new connections use the new certificate")
+            }
+            .Err(TlsTrouble { why }) => std.sys.Stdio.eprintln("the old certificate stays in use: $why")
         }
     }
 }
 
+priv fn known_files(door: Option<TlsDoor>) -> Option<(TlsFiles, Vec<Vec<u8>>)> {
+    if door is .Some(d) { .Some((d.files.clone(), d.texts.clone())) } else { .None }
+}
+
 /// Starts to wait for a client's hello. The result is the handle for `Secure.new`, 0 if it failed.
-fn begin_tls(server: tls.TlsServer) -> u64 needs { std.sys.Random } {
+fn begin_tls(door: TlsDoor) -> u64 needs { std.sys.Random, std.sys.Clock } {
     let random: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => [] }
     if random.len() != 32 { return 0 }
     let seed: [u8; 32] = [0; 32]
     for i in 0..32 { seed[i] = random[i] }
-    match std.hot.try_box_new_shared_with_key<TlsState>(.Handshaking { hs: server.handshake(seed) }, TLS_KEY) {
+    match std.hot.try_box_new_shared_with_key<TlsState>(.Handshaking { hs: door.server.handshake(seed, std.sys.Clock.wall()), names: door.files.names }, TLS_KEY) {
         .Ok(handle) => handle
         .Err(back) => {
             end_tls(move back)
@@ -62,7 +153,7 @@ fn begin_tls(server: tls.TlsServer) -> u64 needs { std.sys.Random } {
 
 priv fn end_tls(move state: TlsState) {
     match move state {
-        .Handshaking { hs } => { let _ = hs.abort() }
+        .Handshaking { hs, .. } => { let _ = hs.abort() }
         .Open { session } => session.abort()
     }
 }
@@ -117,11 +208,13 @@ priv fn Secure.read_records(mut s: Secure, move session: tls.Session, mut plain:
 }
 
 /// The leader's end of a link.
-fn Secure.of_link(move seat: LinkSeat) -> Secure {
+fn Secure.of_link(move seat: LinkSeat, user: Option<str>) -> Secure {
     let s = Secure.new(0)
     s.on = true
+    s.ready = true
     s.link = .Some(seat.keys)
     s.arrived = seat.arrived
+    s.user = user.clone()
     s
 }
 
@@ -142,12 +235,16 @@ fn Secure.receive(mut s: Secure, mut plain: std.bytes.Bytes) -> bool {
     let (lease, state) = move held
     let next: Option<TlsState> = match move state {
         .Open { session } => s.read_records(move session, mut plain)
-        .Handshaking { hs } => {
+        .Handshaking { hs, names } => {
             let step: Option<tls.ServerProgress> = try { .Some(hs.step(mut s.arrived, mut s.out)?) } catch { _ => .None }
             match move step {
                 .None => .None
-                .Some(.NeedMore { hs: waiting }) => .Some(.Handshaking { hs: move waiting })
-                .Some(.Established { session, .. }) => s.read_records(move session, mut plain)
+                .Some(.NeedMore { hs: waiting }) => .Some(.Handshaking { hs: move waiting, names: names })
+                .Some(.Established { session, peer }) => {
+                    s.ready = true
+                    if names { s.user = peer.subject }
+                    s.read_records(move session, mut plain)
+                }
             }
         }
     }
@@ -163,7 +260,7 @@ fn Secure.seal(mut s: Secure, plain: [u8]) -> bool {
     let .Some(held) = claim(s.handle) else { return false }
     let (lease, state) = move held
     let next: Option<TlsState> = match move state {
-        .Handshaking { hs } => {
+        .Handshaking { hs, .. } => {
             let _ = hs.abort()
             .None
         }
@@ -186,10 +283,15 @@ fn Secure.close(mut s: Secure) {
     let .Some(held) = claim(s.handle) else { return }
     let (lease, state) = move held
     match move state {
-        .Handshaking { hs } => { let _ = hs.abort() }
+        .Handshaking { hs, .. } => { let _ = hs.abort() }
         .Open { session } => session.close_notify(mut s.out)
     }
     let _ = s.keep(move lease, .None)
+}
+
+fn Secure.forget_unsent(mut s: Secure) {
+    s.out.clear()
+    s.sent = 0
 }
 
 fn Secure.unsent(s: Secure) -> u64 { s.out.len() - s.sent }

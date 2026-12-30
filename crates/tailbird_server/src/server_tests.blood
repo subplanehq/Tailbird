@@ -373,6 +373,7 @@ priv fn t_sasl_plain(user: str, pass: str) -> Vec<u8> {
 }
 
 priv fn t_sasl_auth(mut state: ServerState, data: Vec<u8>) -> tailbird_proto.SaslAuthenticateResponse needs { std.sys.Fs } fails { tailbird_proto.ProtoError } {
+    state.login.seed = .Some([7; 32])
     let resp = t_send(mut state, tailbird_proto.API_SASL_AUTHENTICATE, 0, .SaslAuthenticate(tailbird_proto.SaslAuthenticateRequest {
         auth_bytes: data.clone()
     }))?
@@ -512,7 +513,7 @@ test "kafka api versions metadata create and delete topics" {
     }))? {
         .ApiVersions(r) => {
             assert r.error_code == tailbird_types.ERR_NONE
-            assert r.api_keys.len() == 66
+            assert r.api_keys.len() == 68
         }
         _ => { assert false }
     }
@@ -1029,7 +1030,7 @@ test "KIP-35 api versions unsupported version falls back to v0 with full api key
             assert r.error_code == 35
             assert r.throttle_time_ms == 0
             assert r.api_keys == tailbird_proto.supported_api_versions()
-            assert r.api_keys.len() == 66
+            assert r.api_keys.len() == 68
         }
         _ => { assert false }
     }
@@ -1039,7 +1040,7 @@ test "KIP-35 api versions unsupported version falls back to v0 with full api key
     match framed_decoded {
         .ApiVersions(r) => {
             assert r.error_code == tailbird_types.ERR_UNSUPPORTED_VERSION
-            assert r.api_keys.len() == 66
+            assert r.api_keys.len() == 68
         }
         _ => { assert false }
     }
@@ -1403,6 +1404,19 @@ test "SASL SCRAM-SHA-256 two step authentication over Kafka wire" {
     let expected_sig = std.crypto.hmac_sha256(server_key, std.bytes.of_str(auth_message))
     let expected_final = "v=${std.enc.base64_str(expected_sig, .Standard)}"
     assert server_final == expected_final
+    assert state.login.user == .Some("scram-user")
+    // nothing of this can be used again
+    state.login.user = .None
+    assert t_sasl_auth(mut state, std.bytes.of_str(client_final))?.error_code == tailbird_types.ERR_SASL_AUTHENTICATION_FAILED
+    let again = t_sasl_auth(mut state, std.bytes.of_str(client_first))?
+    assert again.error_code == tailbird_types.ERR_NONE && again.auth_bytes != first.auth_bytes
+    assert t_sasl_auth(mut state, std.bytes.of_str(client_final))?.error_code == tailbird_types.ERR_SASL_AUTHENTICATION_FAILED
+    // a login that begins inside another one
+    assert t_sasl_auth(mut state, std.bytes.of_str(client_first))?.error_code == tailbird_types.ERR_NONE
+    assert t_sasl_auth(mut state, std.bytes.of_str(client_first))?.error_code == tailbird_types.ERR_SASL_AUTHENTICATION_FAILED
+    assert t_sasl_auth(mut state, std.bytes.of_str(client_first))?.error_code == tailbird_types.ERR_NONE
+    assert t_sasl_auth(mut state, t_sasl_plain("scram-user", "scram-pass"))?.error_code == tailbird_types.ERR_SASL_AUTHENTICATION_FAILED
+    assert state.login.user is .None
     }
 }
 
@@ -1659,7 +1673,7 @@ test "fetch long poll returns immediately on partition errors" {
     }
 }
 
-test "sync group follower waits with bounded retry attempts" {
+test "sync group follower waits for the leader" {
     provide { std.sys.Host } {
     let state = ServerState.new(tailbird_types.ClusterConfig {})
     t_create_topic(mut state, "sync-wait-topic", 1)?
@@ -1678,8 +1692,7 @@ test "sync group follower waits with bounded retry attempts" {
     }
     let follower_payload = tailbird_proto.encode_request_payload(follower_req)
     let follower_resp = execute_prepared_kafka_frame(mut state, prepare_kafka_frame(follower_payload))
-    assert follower_resp.fetch_retry_wait_ms == 10
-    assert follower_resp.retry_max_attempts == 150
+    assert follower_resp.fetch_retry_wait_ms == 300000
     match follower_resp.response {
         .Some(r) => match r {
             .SyncGroup(s) => { assert s.error_code == 27i16 }
@@ -1921,10 +1934,8 @@ test "delete groups wire success missing non-empty and metadata cleanup" {
         _ => { assert false }
     }
     assert state.admin.groups.contains_str("g-empty")
-    state.member_metadata.insert("g-empty:stale", std.bytes.of_str("meta"))
     let live = t_join_group(mut state, "g-live")?
     assert live.error_code == tailbird_types.ERR_NONE
-    assert state.member_metadata.get_cloned_str("g-live:${live.member_id}") is .Some(_)
 
     let names: Vec<str> = ["g-empty", "g-missing", "g-live"]
     match t_send(mut state, tailbird_proto.API_DELETE_GROUPS, 2, .DeleteGroups(tailbird_proto.DeleteGroupsRequest {
@@ -1944,8 +1955,6 @@ test "delete groups wire success missing non-empty and metadata cleanup" {
     }
     assert !state.admin.groups.contains_str("g-empty")
     assert state.admin.groups.contains_str("g-live")
-    assert state.member_metadata.get_cloned_str("g-empty:stale") is .None
-    assert state.member_metadata.get_cloned_str("g-live:${live.member_id}") is .Some(_)
     assert !state.broker.offset_fetch("g-empty", "dg-wire", 0).found
     assert state.broker.describe_groups(["g-empty"])[0].error_code == tailbird_types.ERR_UNKNOWN_MEMBER_ID
     assert state.broker.describe_groups(["g-live"])[0].error_code == tailbird_types.ERR_NONE
@@ -2387,7 +2396,7 @@ test "list groups states and types filters" {
         .LeaveGroup(r) => { assert r.error_code == tailbird_types.ERR_NONE }
         _ => { assert false }
     }
-    let stable_filter: Vec<str> = ["stable"]
+    let stable_filter: Vec<str> = ["completingrebalance"]
     match t_send(mut state, tailbird_proto.API_LIST_GROUPS, 4, .ListGroups(tailbird_proto.ListGroupsRequest {
         states_filter: stable_filter
     }))? {
@@ -2395,7 +2404,7 @@ test "list groups states and types filters" {
             assert r.error_code == tailbird_types.ERR_NONE
             assert r.groups.len() == 1
             assert r.groups[0].group_id == "lg-stable"
-            assert r.groups[0].group_state == "Stable"
+            assert r.groups[0].group_state == "CompletingRebalance"
         }
         _ => { assert false }
     }
@@ -2410,7 +2419,7 @@ test "list groups states and types filters" {
         }
         _ => { assert false }
     }
-    let both_filters: Vec<str> = ["stable", "empty"]
+    let both_filters: Vec<str> = ["CompletingRebalance", "empty"]
     match t_send(mut state, tailbird_proto.API_LIST_GROUPS, 5, .ListGroups(tailbird_proto.ListGroupsRequest {
         states_filter: both_filters
     }))? {
@@ -2442,7 +2451,7 @@ test "list groups states and types filters" {
         _ => { assert false }
     }
     let combined_types: Vec<str> = ["Classic"]
-    let combined_states: Vec<str> = ["STABLE"]
+    let combined_states: Vec<str> = ["COMPLETINGREBALANCE"]
     match t_send(mut state, tailbird_proto.API_LIST_GROUPS, 5, .ListGroups(tailbird_proto.ListGroupsRequest {
         states_filter: combined_states
         types_filter: combined_types
@@ -2545,7 +2554,7 @@ test "join group errors and leave group keep admin group state accurate" {
     let second = t_join_group(mut state, "leave-admin")?
     assert second.error_code == tailbird_types.ERR_NONE
     if state.admin.groups.get_cloned_str("leave-admin") is .Some(info) {
-        assert info.state == "Stable"
+        assert info.state == "PreparingRebalance"
         assert info.members == 2
     } else {
         assert false
@@ -2558,7 +2567,7 @@ test "join group errors and leave group keep admin group state accurate" {
         _ => { assert false }
     }
     if state.admin.groups.get_cloned_str("leave-admin") is .Some(info) {
-        assert info.state == "Stable"
+        assert info.state == "PreparingRebalance"
         assert info.members == 1
     } else {
         assert false
@@ -3936,6 +3945,7 @@ test "DescribeTransactions and ListTransactions wire lifecycle" {
     let (pid_c, epoch_c) = t_init_producer(mut state, .Some("tid-wire-c"), 45000)?
     assert t_add_partitions_to_txn(mut state, "tid-wire-a", pid_a, epoch_a, "txn-wire", [0, 1])? == tailbird_types.ERR_NONE
     assert t_add_partitions_to_txn(mut state, "tid-wire-a", pid_a, epoch_a, "txn-other", [0])? == tailbird_types.ERR_NONE
+    for x in [("tid-wire-b", pid_b, epoch_b), ("tid-wire-c", pid_c, epoch_c)] { assert state.broker.add_offsets_to_txn(x.0, x.1, x.2, "g", "", 0, -1) == tailbird_types.ERR_NONE }
     assert t_end_txn(mut state, "tid-wire-c", pid_c, epoch_c, true)? == tailbird_types.ERR_NONE
     let ids: Vec<str> = ["tid-wire-a", "tid-wire-b", "tid-wire-c", "missing-tid"]
     match t_send(mut state, tailbird_proto.API_DESCRIBE_TRANSACTIONS, 0, .DescribeTransactions(tailbird_proto.DescribeTransactionsRequest {

@@ -108,6 +108,8 @@ pub struct ListOffsetResult {
     /// Set if the message is somewhere in these batches, the first of which starts at `first`.
     pub within: tailbird_types.BatchPlace = tailbird_types.BatchPlace {},
     pub first: i64 = 0,
+    /// Up to where no transaction is open.
+    pub stable: i64 = -1,
 }
 
 @derive(Copy, Eq, Show)
@@ -203,65 +205,6 @@ pub struct MemberAssignment {
     pub member_id: str,
     pub topic: str,
     pub partitions: Vec<i32>,
-}
-
-@derive(Eq, Show)
-pub struct GroupMemberSummary {
-    pub member_id: str,
-    pub client_id: str,
-    pub client_host: str,
-    pub protocols: Vec<str>,
-}
-
-@derive(Eq, Show)
-pub struct JoinGroupResult {
-    pub error_code: i16,
-    pub generation_id: i32,
-    pub protocol_name: str,
-    pub leader_id: str,
-    pub member_id: str,
-    pub members: Vec<GroupMemberSummary>,
-}
-
-@derive(Eq, Show)
-pub struct SyncGroupResult {
-    pub error_code: i16,
-    pub assignment: Vec<tailbird_types.TopicPartition>,
-}
-
-@derive(Eq, Show)
-pub struct GroupMemberDescription {
-    pub member_id: str,
-    pub client_id: str,
-    pub client_host: str,
-    pub assignment: Vec<tailbird_types.TopicPartition>,
-}
-
-@derive(Eq, Show)
-pub struct GroupDescription {
-    pub error_code: i16,
-    pub group_id: str,
-    pub state: str,
-    pub generation_id: i32,
-    pub protocol_type: str,
-    pub protocol: str,
-    pub member_count: u32,
-    pub members: Vec<GroupMemberDescription>,
-}
-
-@derive(Eq, Show)
-pub struct TopicSubscription {
-    pub topic: str,
-    pub partitions: i32,
-}
-
-@derive(Eq, Show)
-pub struct ConsumerGroupHeartbeatResult {
-    pub error_code: i16,
-    pub member_id: str,
-    pub member_epoch: i32,
-    pub assignment: Vec<tailbird_types.TopicPartition>,
-    pub heartbeat_interval_ms: i32,
 }
 
 @derive(Eq, Show)
@@ -411,55 +354,17 @@ priv struct TxnState {
     producer_epoch: i16,
     timeout_ms: i32,
     start_time_ms: i64,
+    /// Since when there is something in it, in the time of `look`, or 0 if it wasn't looked at since.
+    open_since: u64 = 0,
     active: bool,
     partitions: Vec<TxnPartition>,
     partition_index: Map<str, Map<i32, bool>>,
-    offsets: Map<str, Map<str, Map<i32, i64>>>,
+    offsets: Map<str, Map<str, Map<i32, OffsetValue>>>,
 }
 
 priv struct OffsetValue {
     offset: i64,
     metadata: str,
-}
-
-priv struct ClassicMember {
-    member_id: str,
-    client_id: str,
-    client_host: str,
-    session_timeout_ms: i32,
-    rebalance_timeout_ms: i32,
-    protocols: Vec<str>,
-    assignment: Vec<tailbird_types.TopicPartition>,
-}
-
-priv struct ClassicGroup {
-    group_id: str,
-    state: str,
-    generation_id: i32,
-    synced_generation: i32,
-    protocol_type: str,
-    protocol_name: str,
-    leader_id: str,
-    next_member_seq: u64,
-    members: Vec<ClassicMember>,
-    member_index: Map<str, u64>,
-    joined_in_gen: Vec<str> = [],
-}
-
-priv struct KipMember {
-    member_id: str,
-    client_id: str,
-    epoch: i32,
-    subscriptions: Vec<TopicSubscription>,
-    assignment: Vec<tailbird_types.TopicPartition>,
-}
-
-priv struct KipGroup {
-    group_id: str,
-    strategy: str,
-    next_member_seq: u64,
-    members: Vec<KipMember>,
-    member_index: Map<str, u64>,
 }
 
 priv struct ShareRecordState {
@@ -872,7 +777,6 @@ priv fn acl_rule_matches_filters(
 
 pub struct SaslAuth {
     credentials: Map<str, SaslCredential>,
-    nonce_counter: u64,
     /// Saved logins that one from the command line stands in for.
     hidden: Map<str, SaslCredential> = Map.new(),
 }
@@ -889,7 +793,7 @@ pub fn SaslAuth.add_given_user(mut a: SaslAuth, username: str, password: str, sa
 }
 
 pub fn SaslAuth.new() -> SaslAuth {
-    SaslAuth { credentials: Map.new(), nonce_counter: 0 }
+    SaslAuth { credentials: Map.new() }
 }
 
 pub fn SaslAuth.add_user(mut a: SaslAuth, username: str, password: str) -> bool {
@@ -947,11 +851,12 @@ pub fn SaslAuth.authenticate_plain(a: SaslAuth, username: str, password: str) ->
     tailbird_types.ERR_SASL_AUTHENTICATION_FAILED
 }
 
-@overflow(wrap)
+/// `server_nonce` has to be one that nobody can guess and that never comes again.
 pub fn SaslAuth.scram_server_first(
-    mut a: SaslAuth,
+    a: SaslAuth,
     username: str,
     client_nonce: str,
+    server_nonce: str,
 ) -> ScramServerFirstResult {
     let found = false
     let salt: Vec<u8> = []
@@ -970,17 +875,12 @@ pub fn SaslAuth.scram_server_first(
             iterations: 0,
         }
     }
-    a.nonce_counter += 1
-    let nonce_text = "$client_nonce:${a.nonce_counter}"
-    let nonce_bytes: [u8] = nonce_text
-    let nonce_hash = std.crypto.sha256(nonce_bytes)
-    let server_nonce = std.enc.hex_str(nonce_hash)
     let salt_b64 = std.enc.base64_str(salt, .Standard)
     let server_first = "r=$client_nonce$server_nonce,s=$salt_b64,i=${iterations}"
     ScramServerFirstResult {
         error_code: tailbird_types.ERR_NONE,
         server_first,
-        server_nonce,
+        server_nonce: server_nonce.clone(),
         salt,
         iterations,
     }
@@ -1231,6 +1131,11 @@ pub struct BrokerEngine {
     classic_groups: Map<str, ClassicGroup>,
     kip_groups: Map<str, KipGroup>,
     share_groups: Map<str, ShareGroup>,
+    /// The time in milliseconds, as `look_at_groups` was last told.
+    clock_ms: u64 = 0,
+    groups_seen_ms: u64 = 0,
+    /// Part of the names of new members, so that a server that starts anew gives nobody an old name.
+    pub member_salt: str = "",
     delegation_tokens: Vec<DelegationToken> = [],
     /// Where the next batch passed to `produce` is on disk. The broker then keeps no copy of it.
     pub next_place: tailbird_types.BatchPlace = tailbird_types.BatchPlace {},
@@ -1498,6 +1403,7 @@ pub fn BrokerEngine.delete_topic(mut e: BrokerEngine, name: str) -> i16 {
             for j in 0..kips[i].members.len() {
                 kips[i].members[j].subscriptions.retain(|s| s.topic != name)
                 kips[i].members[j].assignment.retain(|tp| tp.topic != name)
+                kips[i].members[j].target.retain(|tp| tp.topic != name)
             }
         }
         let share_groups = e.share_groups.values_view_mut()
@@ -2811,9 +2717,7 @@ priv fn fetch_isolated(
             if b.base_offset >= lso || b.base_offset + b.record_count.to_i64() > lso {
                 break
             }
-            if b.is_control || b.is_aborted {
-                continue
-            }
+            // clients need the ends of transactions, too: to know which messages count, and where they are
             let blen = b.size()
             if blen > remaining && out.len() > 0 {
                 break
@@ -2968,11 +2872,13 @@ pub fn BrokerEngine.list_offsets(
             }
         }
         if timestamp == -1 {
+            let seen = e.visible(p)
             return ListOffsetResult {
                 error_code: tailbird_types.ERR_NONE,
                 timestamp: -1,
-                offset: p.next_offset,
+                offset: seen.0,
                 log_start_offset: p.log_start_offset,
+                stable: seen.1,
             }
         }
         let found: i64 = -1
@@ -3253,7 +3159,7 @@ pub fn BrokerEngine.init_producer_id(
             producer_epoch: ep,
             timeout_ms: txn_timeout_ms,
             start_time_ms: current_time_ms(),
-            active: true,
+            active: false,
             partitions: [],
             partition_index: Map.new(),
             offsets: Map.new(),
@@ -3311,6 +3217,16 @@ pub fn BrokerEngine.init_producer_id(
     }
 }
 
+/// The first thing added to a transaction starts it.
+priv fn TxnState.begin(mut txn: TxnState) {
+    if txn.active { return }
+    txn.active = true
+    txn.start_time_ms = current_time_ms()
+    txn.partitions = []
+    txn.partition_index = Map.new()
+    txn.offsets = Map.new()
+}
+
 pub fn BrokerEngine.add_partitions_to_txn(
     mut e: BrokerEngine,
     transactional_id: str,
@@ -3336,13 +3252,7 @@ pub fn BrokerEngine.add_partitions_to_txn(
         return tailbird_types.ERR_INVALID_PRODUCER_ID_MAPPING
     }
     e.txn_by_id.with_value_mut(txn_idx, |mut txn| {
-        if !txn.active {
-            txn.active = true
-            txn.start_time_ms = current_time_ms()
-            txn.partitions = []
-            txn.partition_index = Map.new()
-            txn.offsets = Map.new()
-        }
+        txn.begin()
         for i in 0..partitions.len() {
             let tp = partitions[i]
             let _ = txn_add_partition(mut txn, tp.topic, tp.partition)
@@ -3358,16 +3268,18 @@ priv fn txn_put_offset(
     topic: str,
     partition: i32,
     offset: i64,
+    metadata: str,
 ) -> i16 {
     let .Some(txn_idx) = txn_by_id.index_of_str_opt(transactional_id) else {
         return tailbird_types.ERR_INVALID_PRODUCER_ID_MAPPING
     }
     txn_by_id.with_value_mut(txn_idx, |mut txn| {
+        txn.begin()
         let gi = txn.offsets.ensure_str(group_id, Map.new())
         txn.offsets.with_value_mut(gi, |mut topics| {
             let ti = topics.ensure_str(topic, Map.new())
             topics.with_value_mut(ti, |mut parts| {
-                parts.insert(partition, offset)
+                parts.insert(partition, OffsetValue { offset, metadata: metadata.clone() })
             })
         })
     })
@@ -3384,7 +3296,7 @@ pub fn BrokerEngine.add_offsets_to_txn(
     partition: i32,
     offset: i64,
 ) -> i16 {
-    let err = validate_txn(e.txn_by_id, transactional_id, producer_id, producer_epoch, true)
+    let err = validate_txn(e.txn_by_id, transactional_id, producer_id, producer_epoch, false)
     if err != tailbird_types.ERR_NONE {
         return err
     }
@@ -3398,6 +3310,7 @@ pub fn BrokerEngine.add_offsets_to_txn(
         topic,
         partition,
         offset,
+        "",
     )
 }
 
@@ -3410,6 +3323,7 @@ pub fn BrokerEngine.txn_offset_commit(
     topic: str,
     partition: i32,
     offset: i64,
+    metadata: str,
 ) -> i16 {
     let err = validate_txn(e.txn_by_id, transactional_id, producer_id, producer_epoch, true)
     if err != tailbird_types.ERR_NONE {
@@ -3435,6 +3349,7 @@ pub fn BrokerEngine.txn_offset_commit(
         topic,
         partition,
         offset,
+        metadata,
     )
 }
 
@@ -3500,14 +3415,14 @@ pub fn BrokerEngine.end_txn(
                         let pvals = pmap.values_view()
                         for pi in 0..pkeys.len() {
                             let off = pvals[pi]
-                            if off >= 0 {
+                            if off.offset >= 0 {
                                 group_offset_put(
                                     mut group_offsets,
                                     gid,
                                     topic_name,
                                     pkeys[pi],
-                                    off,
-                                    "",
+                                    off.offset,
+                                    off.metadata,
                                 )
                                 group_committed = true
                             }
@@ -3520,6 +3435,7 @@ pub fn BrokerEngine.end_txn(
             }
         }
         txn.active = false
+        txn.open_since = 0
         txn.partitions = []
         txn.partition_index = Map.new()
         txn.offsets = Map.new()
@@ -3937,706 +3853,6 @@ pub fn BrokerEngine.delete_offset(
         }
     }
     tailbird_types.ERR_NONE
-}
-
-priv fn member_supports_protocol(protocols: Vec<str>, name: str) -> bool {
-    for i in 0..protocols.len() {
-        if protocols[i] == name {
-            return true
-        }
-    }
-    false
-}
-
-priv fn choose_join_protocol(g: ClassicGroup) -> str {
-    if g.members.len() == 0 {
-        if g.protocol_name.len() > 0 {
-            return g.protocol_name.clone()
-        }
-        return "range"
-    }
-    let candidates: Vec<str> = []
-    if g.member_index.get_cloned_str(g.leader_id) is .Some(li) {
-        let lp = g.members[li].protocols
-        for i in 0..lp.len() {
-            candidates.push(lp[i].clone())
-        }
-    }
-    if candidates.len() == 0 {
-        if g.protocol_name.len() > 0 {
-            candidates.push(g.protocol_name.clone())
-        } else {
-            candidates.push("range")
-        }
-    }
-    for c in 0..candidates.len() {
-        let cand = candidates[c]
-        let ok_all = for m in 0..g.members.len() {
-            let mp = g.members[m].protocols
-            if mp.len() > 0 && !member_supports_protocol(mp, cand) {
-                break false
-            }
-        } else {
-            true
-        }
-        if ok_all {
-            return cand.clone()
-        }
-    }
-    if g.protocol_name.len() > 0 {
-        return g.protocol_name.clone()
-    }
-    candidates[0].clone()
-}
-
-pub fn BrokerEngine.join_group(
-    mut e: BrokerEngine,
-    group_id: str,
-    member_id: Option<str>,
-    client_id: str,
-    client_host: str,
-    session_timeout_ms: i32,
-    rebalance_timeout_ms: i32,
-    protocol_type: str,
-    protocols: Vec<str>,
-) -> JoinGroupResult {
-    if group_id.len() == 0 {
-        return join_error(tailbird_types.ERR_INVALID_GROUP_ID)
-    }
-    let mid: str = ""
-    let has_mid = false
-    if member_id is .Some(m) {
-        if m.len() > 0 {
-            mid = m.clone()
-            has_mid = true
-        }
-    }
-    if has_mid {
-        if e.classic_groups.get_view_str(group_id) is .Some(existing_g) {
-            if existing_g.member_index.get_cloned_str(mid) is .None {
-                return join_error(tailbird_types.ERR_UNKNOWN_MEMBER_ID)
-            }
-        } else {
-            return join_error(tailbird_types.ERR_UNKNOWN_MEMBER_ID)
-        }
-    }
-    let g = e.classic_groups.remove(group_id) ?? ClassicGroup.empty(group_id)
-    if !has_mid {
-        g.next_member_seq += 1
-        mid = "$client_id-${g.next_member_seq}"
-    }
-    if g.member_index.get_cloned_str(mid) is .Some(idx) {
-        let u = idx
-        g.members[u].client_id = client_id.clone()
-        g.members[u].client_host = client_host.clone()
-        g.members[u].session_timeout_ms = session_timeout_ms
-        g.members[u].rebalance_timeout_ms = rebalance_timeout_ms
-        g.members[u].protocols = protocols.clone()
-    } else {
-        let new_idx = g.members.len()
-        g.member_index.insert(mid.clone(), new_idx)
-        g.members.push(ClassicMember {
-            member_id: mid.clone(),
-            client_id: client_id.clone(),
-            client_host: client_host.clone(),
-            session_timeout_ms,
-            rebalance_timeout_ms,
-            protocols: protocols.clone(),
-            assignment: [],
-        })
-    }
-    if g.state != "PreparingRebalance" {
-        for i in 0..g.members.len() {
-            g.members[i].assignment = []
-        }
-        g.generation_id += 1
-        g.state = "PreparingRebalance"
-        g.joined_in_gen = []
-        g.joined_in_gen.push(mid.clone())
-    } else {
-        let already = for i in 0..g.joined_in_gen.len() {
-            if g.joined_in_gen[i] == mid {
-                break true
-            }
-        } else {
-            false
-        }
-        if !already {
-            g.joined_in_gen.push(mid.clone())
-        }
-    }
-    if protocol_type.len() > 0 {
-        g.protocol_type = protocol_type.clone()
-    }
-    if g.protocol_type.len() == 0 {
-        g.protocol_type = "consumer"
-    }
-    if g.member_index.get_cloned_str(g.leader_id) is .None {
-        g.leader_id = if g.members.len() > 0 { g.members[0].member_id.clone() } else { "" }
-    }
-    g.protocol_name = choose_join_protocol(g)
-    if g.joined_in_gen.len() >= g.members.len() {
-        g.state = "CompletingRebalance"
-    }
-    let summaries = Vec.with_capacity<GroupMemberSummary>(g.members.len())
-    for i in 0..g.members.len() {
-        let m = g.members[i]
-        summaries.push(GroupMemberSummary {
-            member_id: m.member_id.clone(),
-            client_id: m.client_id.clone(),
-            client_host: m.client_host.clone(),
-            protocols: m.protocols.clone(),
-        })
-    }
-    let result = JoinGroupResult {
-        error_code: tailbird_types.ERR_NONE,
-        generation_id: g.generation_id,
-        protocol_name: g.protocol_name.clone(),
-        leader_id: g.leader_id.clone(),
-        member_id: mid,
-        members: summaries,
-    }
-    e.classic_groups.insert(group_id.clone(), g)
-    result
-}
-
-pub fn BrokerEngine.classic_group_join_complete(
-    e: BrokerEngine,
-    group_id: str,
-    generation_id: i32,
-) -> bool {
-    if e.classic_groups.get_view_str(group_id) is .Some(g) {
-        if g.generation_id != generation_id {
-            return true
-        }
-        if g.joined_in_gen.len() >= g.members.len() {
-            return true
-        }
-        if g.state != "PreparingRebalance" {
-            return true
-        }
-        return false
-    }
-    true
-}
-
-pub fn BrokerEngine.classic_group_join_snapshot(
-    mut e: BrokerEngine,
-    group_id: str,
-    member_id: str,
-    generation_id: i32,
-) -> JoinGroupResult {
-    let .Some(gi) = e.classic_groups.index_of_str_opt(group_id) else {
-        return join_error(tailbird_types.ERR_UNKNOWN_MEMBER_ID)
-    }
-    let res = join_error(tailbird_types.ERR_UNKNOWN_MEMBER_ID)
-    e.classic_groups.with_value_mut(gi, |mut g| {
-        if g.generation_id != generation_id {
-            res = join_error(tailbird_types.ERR_ILLEGAL_GENERATION)
-        } else if g.member_index.get_cloned_str(member_id) is .None {
-            res = join_error(tailbird_types.ERR_UNKNOWN_MEMBER_ID)
-        } else {
-            if g.state == "PreparingRebalance" {
-                g.state = "CompletingRebalance"
-            }
-            let summaries = Vec.with_capacity<GroupMemberSummary>(g.members.len())
-            for i in 0..g.members.len() {
-                let m = g.members[i]
-                summaries.push(GroupMemberSummary {
-                    member_id: m.member_id.clone(),
-                    client_id: m.client_id.clone(),
-                    client_host: m.client_host.clone(),
-                    protocols: m.protocols.clone(),
-                })
-            }
-            res = JoinGroupResult {
-                error_code: tailbird_types.ERR_NONE,
-                generation_id: g.generation_id,
-                protocol_name: g.protocol_name.clone(),
-                leader_id: g.leader_id.clone(),
-                member_id: member_id.clone(),
-                members: summaries,
-            }
-        }
-    })
-    res
-}
-
-pub fn BrokerEngine.sync_group(
-    mut e: BrokerEngine,
-    group_id: str,
-    member_id: str,
-    generation_id: i32,
-    assignments: Vec<MemberAssignment>,
-) -> SyncGroupResult {
-    let .Some(gi) = e.classic_groups.index_of_str_opt(group_id) else {
-        return sync_error(tailbird_types.ERR_UNKNOWN_MEMBER_ID)
-    }
-    let out_err: i16 = tailbird_types.ERR_NONE
-    let out_assignment: Vec<tailbird_types.TopicPartition> = []
-    e.classic_groups.with_value_mut(gi, |mut g| {
-        let midx_opt = g.member_index.get_cloned_str(member_id)
-        if generation_id != g.generation_id {
-            out_err = tailbird_types.ERR_ILLEGAL_GENERATION
-        } else if midx_opt is .None {
-            out_err = tailbird_types.ERR_UNKNOWN_MEMBER_ID
-        } else if member_id == g.leader_id {
-            for i in 0..g.members.len() {
-                g.members[i].assignment = []
-            }
-            for i in 0..assignments.len() {
-                let ma = assignments[i]
-                if g.member_index.get_cloned_str(ma.member_id) is .Some(mi) {
-                    let j = mi
-                    let topic = ma.topic.clone()
-                    for p in 0..ma.partitions.len() {
-                        let pnum = ma.partitions[p]
-                        let duplicate = false
-                        for m in 0..g.members.len() {
-                            let alen = g.members[m].assignment.len()
-                            for k in 0..alen {
-                                if g.members[m].assignment[k].topic == topic
-                                    && g.members[m].assignment[k].partition == pnum
-                                {
-                                    duplicate = true
-                                }
-                            }
-                        }
-                        if !duplicate {
-                            g.members[j].assignment.push(tailbird_types.TopicPartition {
-                                topic: topic.clone(),
-                                partition: pnum,
-                            })
-                        }
-                    }
-                }
-            }
-            g.synced_generation = g.generation_id
-            g.state = "Stable"
-            if g.member_index.get_cloned_str(member_id) is .Some(li) {
-                out_assignment = g.members[li].assignment.clone()
-            }
-        } else if g.synced_generation != g.generation_id && assignments.len() == 0 {
-            out_err = 27i16
-        } else {
-            let mi = midx_opt ?? 0
-            out_assignment = g.members[mi].assignment.clone()
-        }
-    })
-    if out_err != tailbird_types.ERR_NONE {
-        return sync_error(out_err)
-    }
-    SyncGroupResult {
-        error_code: tailbird_types.ERR_NONE,
-        assignment: out_assignment,
-    }
-}
-
-pub fn BrokerEngine.heartbeat(
-    mut e: BrokerEngine,
-    group_id: str,
-    member_id: str,
-    generation_id: i32,
-) -> i16 {
-    if e.classic_groups.get_view_str(group_id) is .Some(g) {
-        if g.member_index.get_cloned_str(member_id) is .None {
-            return tailbird_types.ERR_UNKNOWN_MEMBER_ID
-        }
-        if g.state == "PreparingRebalance" {
-            return 27i16
-        }
-        if generation_id != g.generation_id {
-            return tailbird_types.ERR_ILLEGAL_GENERATION
-        }
-        return tailbird_types.ERR_NONE
-    }
-    tailbird_types.ERR_UNKNOWN_MEMBER_ID
-}
-
-pub fn BrokerEngine.leave_group(mut e: BrokerEngine, group_id: str, member_id: str) -> i16 {
-    let .Some(gi) = e.classic_groups.index_of_str_opt(group_id) else {
-        return tailbird_types.ERR_UNKNOWN_MEMBER_ID
-    }
-    let out: i16 = tailbird_types.ERR_UNKNOWN_MEMBER_ID
-    e.classic_groups.with_value_mut(gi, |mut g| {
-        if g.member_index.get_cloned_str(member_id) is .Some(idx) {
-            let _ = g.members.try_remove(idx)
-            g.member_index = Map.new()
-            for i in 0..g.members.len() {
-                g.member_index.insert(g.members[i].member_id.clone(), i)
-                g.members[i].assignment = []
-            }
-            g.generation_id += 1
-            g.joined_in_gen = []
-            if g.members.len() == 0 {
-                g.state = "Empty"
-                g.leader_id = ""
-                g.protocol_name = ""
-            } else {
-                g.state = "PreparingRebalance"
-                if g.leader_id == member_id {
-                    g.leader_id = g.members[0].member_id.clone()
-                }
-            }
-            out = tailbird_types.ERR_NONE
-        }
-    })
-    out
-}
-
-pub fn BrokerEngine.describe_groups(
-    e: BrokerEngine,
-    group_ids: Vec<str>,
-) -> Vec<GroupDescription> {
-    let out: Vec<GroupDescription> = Vec.with_capacity(group_ids.len())
-    for i in 0..group_ids.len() {
-        let gid = group_ids[i]
-        if e.classic_groups.get_view_str(gid) is .Some(cg) {
-            out.push(classic_group_description(cg))
-            continue
-        }
-        if e.kip_groups.get_view_str(gid) is .Some(kg) {
-            out.push(kip_group_description(kg))
-            continue
-        }
-        out.push(GroupDescription {
-            error_code: tailbird_types.ERR_UNKNOWN_MEMBER_ID,
-            group_id: gid.clone(),
-            state: "",
-            generation_id: -1,
-            protocol_type: "",
-            protocol: "",
-            member_count: 0,
-            members: [],
-        })
-    }
-    out
-}
-
-pub fn BrokerEngine.list_groups(e: BrokerEngine) -> Vec<GroupDescription> {
-    let out: Vec<GroupDescription> = Vec.with_capacity(e.classic_groups.len() + e.kip_groups.len())
-    for cg in e.classic_groups.values_view() {
-        out.push(classic_group_description(cg))
-    }
-    for kg in e.kip_groups.values_view() {
-        out.push(kip_group_description(kg))
-    }
-    out
-}
-
-priv fn classic_group_description(g: ClassicGroup) -> GroupDescription {
-    let members: Vec<GroupMemberDescription> = Vec.with_capacity(g.members.len())
-    for i in 0..g.members.len() {
-        let m = g.members[i]
-        members.push(GroupMemberDescription {
-            member_id: m.member_id.clone(),
-            client_id: m.client_id.clone(),
-            client_host: m.client_host.clone(),
-            assignment: m.assignment.clone(),
-        })
-    }
-    GroupDescription {
-        error_code: tailbird_types.ERR_NONE,
-        group_id: g.group_id.clone(),
-        state: g.state.clone(),
-        generation_id: g.generation_id,
-        protocol_type: g.protocol_type.clone(),
-        protocol: g.protocol_name.clone(),
-        member_count: members.len().to_u32(),
-        members,
-    }
-}
-
-priv fn kip_group_description(g: KipGroup) -> GroupDescription {
-    let members: Vec<GroupMemberDescription> = Vec.with_capacity(g.members.len())
-    let max_epoch: i32 = 0
-    for i in 0..g.members.len() {
-        let m = g.members[i]
-        if m.epoch > max_epoch {
-            max_epoch = m.epoch
-        }
-        members.push(GroupMemberDescription {
-            member_id: m.member_id.clone(),
-            client_id: m.client_id.clone(),
-            client_host: "",
-            assignment: m.assignment.clone(),
-        })
-    }
-    GroupDescription {
-        error_code: tailbird_types.ERR_NONE,
-        group_id: g.group_id.clone(),
-        state: if members.len() == 0 { "Empty" } else { "Stable" },
-        generation_id: max_epoch,
-        protocol_type: "consumer",
-        protocol: g.strategy.clone(),
-        member_count: members.len().to_u32(),
-        members,
-    }
-}
-
-@inline(never)
-priv fn copy_subscriptions(subs: Vec<TopicSubscription>) -> Vec<TopicSubscription> {
-    subs.clone()
-}
-
-@inline(never)
-priv fn copy_assignments(a: Vec<tailbird_types.TopicPartition>) -> Vec<tailbird_types.TopicPartition> {
-    a.clone()
-}
-
-@inline(never)
-priv fn push_kip_member(mut members: Vec<KipMember>, move member: KipMember) {
-    members.push(move member)
-}
-
-priv fn kip_heartbeat_apply(
-    mut g: KipGroup,
-    group_id: str,
-    member_id: str,
-    member_epoch: i32,
-    client_id: str,
-    strategy: str,
-    subscriptions: Vec<TopicSubscription>,
-) -> ConsumerGroupHeartbeatResult {
-    if g.strategy.len() == 0 {
-        g.strategy = "range"
-    }
-    let mid = copy_str_owned(member_id)
-    if mid.len() == 0 {
-        g.next_member_seq += 1
-        mid = "cg-$group_id-${g.next_member_seq}"
-    }
-    let idx_opt = g.member_index.get_cloned_str(mid)
-    let changed = false
-    let member_idx: u64 = 0
-    if idx_opt is .Some(idx) {
-        member_idx = idx
-        if g.members[member_idx].epoch != member_epoch {
-            return hb_error(tailbird_types.ERR_FENCED_MEMBER_EPOCH)
-        }
-        if !subscriptions_equal(g.members[member_idx].subscriptions, subscriptions) {
-            g.members[member_idx].subscriptions = copy_subscriptions(subscriptions)
-            changed = true
-        }
-        if client_id.len() > 0 {
-            g.members[member_idx].client_id = copy_str_owned(client_id)
-        }
-        if strategy.len() > 0 && strategy != g.strategy {
-            g.strategy = copy_str_owned(strategy)
-            changed = true
-        }
-    } else {
-        if member_epoch != 0 {
-            return hb_error(tailbird_types.ERR_FENCED_MEMBER_EPOCH)
-        }
-        if strategy.len() > 0 {
-            g.strategy = copy_str_owned(strategy)
-        }
-        member_idx = g.members.len()
-        push_kip_member(mut g.members, KipMember {
-            member_id: copy_str_owned(mid),
-            client_id: copy_str_owned(client_id),
-            epoch: 0,
-            subscriptions: copy_subscriptions(subscriptions),
-            assignment: [],
-        })
-        g.member_index.insert_str_view(mid, member_idx)
-        changed = true
-    }
-    if changed {
-        recompute_kip_assignments(mut g)
-        for i in 0..g.members.len() {
-            g.members[i].epoch += 1
-        }
-    }
-    ConsumerGroupHeartbeatResult {
-        error_code: tailbird_types.ERR_NONE,
-        member_id: mid,
-        member_epoch: g.members[member_idx].epoch,
-        assignment: copy_assignments(g.members[member_idx].assignment),
-        heartbeat_interval_ms: 5000,
-    }
-}
-
-pub fn BrokerEngine.consumer_group_heartbeat(
-    mut e: BrokerEngine,
-    group_id: str,
-    member_id: str,
-    member_epoch: i32,
-    client_id: str,
-    strategy: str,
-    subscriptions: Vec<TopicSubscription>,
-) -> ConsumerGroupHeartbeatResult {
-    if group_id.len() == 0 {
-        return hb_error(tailbird_types.ERR_INVALID_GROUP_ID)
-    }
-    if e.kip_groups.index_of_str_opt(group_id) is .Some(gi) {
-        let res = hb_error(tailbird_types.ERR_FENCED_MEMBER_EPOCH)
-        e.kip_groups.with_value_mut(gi, |mut g| {
-            res = kip_heartbeat_apply(mut g, group_id, member_id, member_epoch, client_id, strategy, subscriptions)
-        })
-        return res
-    }
-    let g = KipGroup {
-        group_id: copy_str_owned(group_id),
-        strategy: if strategy.len() > 0 { copy_str_owned(strategy) } else { "range" },
-        next_member_seq: 0,
-        members: [],
-        member_index: Map.new(),
-    }
-    let res = kip_heartbeat_apply(mut g, group_id, member_id, member_epoch, client_id, strategy, subscriptions)
-    if res.error_code == tailbird_types.ERR_NONE {
-        e.kip_groups.insert_str_view(group_id, g)
-    }
-    res
-}
-
-pub fn BrokerEngine.consumer_group_leave(mut e: BrokerEngine, group_id: str, member_id: str) -> i16 {
-    let .Some(gi) = e.kip_groups.index_of_str_opt(group_id) else {
-        return tailbird_types.ERR_UNKNOWN_MEMBER_ID
-    }
-    let out: i16 = tailbird_types.ERR_UNKNOWN_MEMBER_ID
-    e.kip_groups.with_value_mut(gi, |mut g| {
-        if g.member_index.get_cloned_str(member_id) is .Some(idx) {
-            let _ = g.members.try_remove(idx)
-            g.member_index = Map.new()
-            for i in 0..g.members.len() {
-                g.member_index.insert(g.members[i].member_id.clone(), i)
-            }
-            if g.members.len() > 0 {
-                recompute_kip_assignments(mut g)
-                for i in 0..g.members.len() {
-                    g.members[i].epoch += 1
-                }
-            }
-            out = tailbird_types.ERR_NONE
-        }
-    })
-    out
-}
-
-@inline
-priv fn subscriptions_equal(a: Vec<TopicSubscription>, b: Vec<TopicSubscription>) -> bool {
-    if a.len() != b.len() {
-        return false
-    }
-    let exact = for i in 0..a.len() {
-        if a[i].topic != b[i].topic || a[i].partitions != b[i].partitions {
-            break false
-        }
-    } else {
-        true
-    }
-    if exact {
-        return true
-    }
-    for i in 0..a.len() {
-        let ca: u64 = 0
-        for j in 0..a.len() {
-            if a[j].topic == a[i].topic && a[j].partitions == a[i].partitions {
-                ca += 1
-            }
-        }
-        let cb: u64 = 0
-        for j in 0..b.len() {
-            if b[j].topic == a[i].topic && b[j].partitions == a[i].partitions {
-                cb += 1
-            }
-        }
-        if ca != cb {
-            return false
-        }
-    }
-    true
-}
-
-@inline(never)
-priv fn push_kip_assignment(mut out: Vec<tailbird_types.TopicPartition>, topic: str, partition: i32) {
-    out.push(tailbird_types.TopicPartition {
-        topic: copy_str_owned(topic),
-        partition,
-    })
-}
-
-@inline(never)
-priv fn member_has_topic(subs: Vec<TopicSubscription>, topic: str) -> bool {
-    for i in 0..subs.len() {
-        if subs[i].partitions > 0 && subs[i].topic == topic {
-            return true
-        }
-    }
-    false
-}
-
-@inline(never)
-priv fn recompute_kip_assignments(mut g: KipGroup) {
-    let n = g.members.len()
-    for i in 0..n {
-        g.members[i].assignment.clear()
-    }
-    if n == 0 {
-        return
-    }
-    let uniform = g.strategy == "uniform"
-    for m in 0..n {
-        let sub_count = g.members[m].subscriptions.len()
-        for j in 0..sub_count {
-            let parts = g.members[m].subscriptions[j].partitions
-            if parts <= 0 {
-                continue
-            }
-            let topic_name = copy_str_owned(g.members[m].subscriptions[j].topic)
-            let seen = false
-            for m2 in 0..=m {
-                let s2_count = g.members[m2].subscriptions.len()
-                let s2_end = if m2 == m { j } else { s2_count }
-                for j2 in 0..s2_end {
-                    if g.members[m2].subscriptions[j2].partitions > 0
-                        && g.members[m2].subscriptions[j2].topic == topic_name
-                    {
-                        seen = true
-                        break
-                    }
-                }
-                if seen {
-                    break
-                }
-            }
-            if seen {
-                continue
-            }
-            let count: u64 = 0
-            for m3 in 0..n {
-                if member_has_topic(g.members[m3].subscriptions, topic_name) {
-                    count += 1
-                }
-            }
-            if count == 0 {
-                continue
-            }
-            let total = parts.to_u64()
-            let pos: u64 = 0
-            for m4 in 0..n {
-                if !member_has_topic(g.members[m4].subscriptions, topic_name) {
-                    continue
-                }
-                if uniform {
-                    let p = pos
-                    while p < total {
-                        push_kip_assignment(mut g.members[m4].assignment, topic_name, p.to_i32())
-                        p += count
-                    }
-                } else {
-                    let start = total * pos / count
-                    let end = total * (pos + 1) / count
-                    for p in start..end {
-                        push_kip_assignment(mut g.members[m4].assignment, topic_name, p.to_i32())
-                    }
-                }
-                pos += 1
-            }
-        }
-    }
 }
 
 pub fn BrokerEngine.configure_share_group(
@@ -5419,31 +4635,6 @@ priv fn fetch_error(code: i16) -> FetchResult {
     }
 }
 
-priv fn join_error(code: i16) -> JoinGroupResult {
-    JoinGroupResult {
-        error_code: code,
-        generation_id: -1,
-        protocol_name: "",
-        leader_id: "",
-        member_id: "",
-        members: [],
-    }
-}
-
-priv fn sync_error(code: i16) -> SyncGroupResult {
-    SyncGroupResult { error_code: code, assignment: [] }
-}
-
-priv fn hb_error(code: i16) -> ConsumerGroupHeartbeatResult {
-    ConsumerGroupHeartbeatResult {
-        error_code: code,
-        member_id: "",
-        member_epoch: -1,
-        assignment: [],
-        heartbeat_interval_ms: 0,
-    }
-}
-
 @inline
 priv fn partition_lso(p: PartitionState) -> i64 {
     let min_off = p.next_offset
@@ -5468,22 +4659,6 @@ fn PartitionState.empty() -> PartitionState {
         ongoing: [],
         aborted_txns: [],
         batch_txn_offsets: Map.new(),
-    }
-}
-
-priv fn ClassicGroup.empty(group_id: str) -> ClassicGroup {
-    ClassicGroup {
-        group_id: group_id.clone(),
-        state: "Empty",
-        generation_id: 0,
-        synced_generation: -1,
-        protocol_type: "",
-        protocol_name: "",
-        leader_id: "",
-        next_member_seq: 0,
-        members: [],
-        member_index: Map.new(),
-        joined_in_gen: [],
     }
 }
 
@@ -5519,7 +4694,7 @@ test "readers see only what is confirmed, also in transactions" {
     assert e.end_txn("x", p.producer_id, p.producer_epoch, true).error_code == tailbird_types.ERR_NONE
     assert e.fetch("t", 0, 0, 1000, 1).batches.len() == 0
     e.confirm(e.unconfirmed())
-    assert e.fetch("t", 0, 0, 1000, 1).batches.len() == 1
+    assert e.fetch("t", 0, 0, 1000, 1).batches.len() == 2
     // marks of a topic that was deleted don't count for a new one with its name
     assert e.produce("t", 0, send, 1, -1, -1, -1, 1, 1, false).error_code == tailbird_types.ERR_NONE
     let old = e.unconfirmed()

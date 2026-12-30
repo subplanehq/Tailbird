@@ -79,7 +79,7 @@ test "SCRAM SHA256 test vector adapted from RFC 7677" {
 
     let auth = SaslAuth.new()
     assert auth.add_scram_user("user", "pencil", salt, 4096)
-    let first = auth.scram_server_first("user", "rOprNGfwEbeRWgbNEkqO")
+    let first = auth.scram_server_first("user", "rOprNGfwEbeRWgbNEkqO", "of the server")
     assert first.error_code == tailbird_types.ERR_NONE
     assert first.iterations == 4096
     assert rfc_hex(first.salt) == "5b6d99689d12358eeca04b141236fa81"
@@ -160,7 +160,6 @@ test "classic multi consumer rebalance two and three members converge" {
     assert c1.members.len() == 2
     assert e.describe_groups(["g"])[0].state == "PreparingRebalance"
     assert e.describe_groups(["g"])[0].generation_id == 2
-    assert !e.classic_group_join_complete("g", 2)
     assert e.heartbeat("g", "c0-1", 1) == 27i16
     assert e.heartbeat("g", "c0-1", 2) == 27i16
     assert e.heartbeat("g", "c1-2", 2) == 27i16
@@ -172,9 +171,6 @@ test "classic multi consumer rebalance two and three members converge" {
     assert c0j.generation_id == 2
     assert c0j.leader_id == "c0-1"
     assert c0j.members.len() == 2
-    assert e.classic_group_join_complete("g", 2)
-    assert e.classic_group_join_complete("g", 1)
-    assert e.classic_group_join_complete("missing", 2)
     assert e.describe_groups(["g"])[0].state == "CompletingRebalance"
 
     let assigns2: Vec<MemberAssignment> = [
@@ -204,20 +200,17 @@ test "classic multi consumer rebalance two and three members converge" {
     assert c2.members.len() == 3
     assert e.heartbeat("g", "c0-1", 2) == 27i16
     assert e.heartbeat("g", "c2-3", 3) == 27i16
-    assert !e.classic_group_join_complete("g", 3)
     let c1j = e.join_group("g", .Some("c1-2"), "c1", "h1", 10000, 30000, "consumer", ["range"])
     assert c1j.error_code == tailbird_types.ERR_NONE
     assert c1j.generation_id == 3
     assert c1j.member_id == "c1-2"
     assert c1j.members.len() == 3
-    assert !e.classic_group_join_complete("g", 3)
     let c0j3 = e.join_group("g", .Some("c0-1"), "c0", "h0", 10000, 30000, "consumer", ["range"])
     assert c0j3.error_code == tailbird_types.ERR_NONE
     assert c0j3.generation_id == 3
     assert c0j3.member_id == "c0-1"
     assert c0j3.leader_id == "c0-1"
     assert c0j3.members.len() == 3
-    assert e.classic_group_join_complete("g", 3)
     let assigns3: Vec<MemberAssignment> = [
         MemberAssignment { member_id: "c0-1", topic: "rb", partitions: [0] },
         MemberAssignment { member_id: "c1-2", topic: "rb", partitions: [1] },
@@ -246,16 +239,13 @@ test "classic multi consumer rebalance two and three members converge" {
     assert e.heartbeat("g", "c1-2", 3) == 27i16
     assert e.heartbeat("g", "c0-1", 4) == 27i16
     assert e.heartbeat("g", "c2-3", 3) == tailbird_types.ERR_UNKNOWN_MEMBER_ID
-    assert !e.classic_group_join_complete("g", 4)
     let r0 = e.join_group("g", .Some("c0-1"), "c0", "h0", 10000, 30000, "consumer", ["range"])
     assert r0.error_code == tailbird_types.ERR_NONE
     assert r0.generation_id == 4
-    assert !e.classic_group_join_complete("g", 4)
     let r1 = e.join_group("g", .Some("c1-2"), "c1", "h1", 10000, 30000, "consumer", ["range"])
     assert r1.error_code == tailbird_types.ERR_NONE
     assert r1.generation_id == 4
     assert r1.members.len() == 2
-    assert e.classic_group_join_complete("g", 4)
     let assigns4: Vec<MemberAssignment> = [
         MemberAssignment { member_id: "c0-1", topic: "rb", partitions: [0, 2] },
         MemberAssignment { member_id: "c1-2", topic: "rb", partitions: [1] },
@@ -275,13 +265,11 @@ test "classic multi consumer rebalance two and three members converge" {
     assert d5.generation_id == 5
     assert d5.member_count == 1
     assert e.heartbeat("g", "c1-2", 4) == 27i16
-    assert !e.classic_group_join_complete("g", 5)
     let solo = e.join_group("g", .Some("c1-2"), "c1", "h1", 10000, 30000, "consumer", ["range"])
     assert solo.error_code == tailbird_types.ERR_NONE
     assert solo.generation_id == 5
     assert solo.leader_id == "c1-2"
     assert solo.members.len() == 1
-    assert e.classic_group_join_complete("g", 5)
     let solo_assign: Vec<MemberAssignment> = [
         MemberAssignment { member_id: "c1-2", topic: "rb", partitions: [0, 1, 2] },
     ]
@@ -305,14 +293,14 @@ test "classic group join snapshot timeout and simultaneous joins" {
     let b = e.join_group("sg", .None, "b", "hb", 10000, 30000, "consumer", ["range"])
     assert b.generation_id == 2
     assert b.members.len() == 2
-    assert !e.classic_group_join_complete("sg", 2)
-    let wrong_gen = e.classic_group_join_snapshot("sg", "b-2", 1)
-    assert wrong_gen.error_code == tailbird_types.ERR_ILLEGAL_GENERATION
-    let ghost = e.classic_group_join_snapshot("sg", "ghost", 2)
+    assert b.waiting
+    assert e.join_answer("sg", "b-2") is .None
+    let .Some(ghost) = e.join_answer("sg", "ghost") else { assert false; return }
     assert ghost.error_code == tailbird_types.ERR_UNKNOWN_MEMBER_ID
-    let missing = e.classic_group_join_snapshot("no-group", "b-2", 2)
+    let .Some(missing) = e.join_answer("no-group", "b-2") else { assert false; return }
     assert missing.error_code == tailbird_types.ERR_UNKNOWN_MEMBER_ID
-    let snap = e.classic_group_join_snapshot("sg", "b-2", 2)
+    assert !e.join_group("sg", .Some("a-1"), "a", "ha", 10000, 30000, "consumer", ["range"]).waiting
+    let .Some(snap) = e.join_answer("sg", "b-2") else { assert false; return }
     assert snap.error_code == tailbird_types.ERR_NONE
     assert snap.generation_id == 2
     assert snap.member_id == "b-2"
@@ -322,7 +310,6 @@ test "classic group join snapshot timeout and simultaneous joins" {
     assert snap.members[0].member_id == "a-1"
     assert snap.members[1].member_id == "b-2"
     assert e.describe_groups(["sg"])[0].state == "CompletingRebalance"
-    assert e.classic_group_join_complete("sg", 2)
     let assigns: Vec<MemberAssignment> = [
         MemberAssignment { member_id: "a-1", topic: "snap", partitions: [0] },
         MemberAssignment { member_id: "b-2", topic: "snap", partitions: [1] },
@@ -344,15 +331,12 @@ test "classic group join snapshot timeout and simultaneous joins" {
     assert z.generation_id == 2
     assert z.member_id == "z-3"
     assert z.members.len() == 3
-    assert !e2.classic_group_join_complete("sim", 2)
     let y2 = e2.join_group("sim", .Some("y-2"), "y", "hy", 10000, 30000, "consumer", ["range"])
     assert y2.generation_id == 2
-    assert !e2.classic_group_join_complete("sim", 2)
     let x2 = e2.join_group("sim", .Some("x-1"), "x", "hx", 10000, 30000, "consumer", ["range"])
     assert x2.generation_id == 2
     assert x2.leader_id == "x-1"
     assert x2.members.len() == 3
-    assert e2.classic_group_join_complete("sim", 2)
     let assigns2: Vec<MemberAssignment> = [
         MemberAssignment { member_id: "x-1", topic: "sim", partitions: [0] },
         MemberAssignment { member_id: "y-2", topic: "sim", partitions: [1] },
@@ -413,7 +397,7 @@ test "transaction audit concurrent lso and abort ranges" {
     assert ca.control_offset == 6
     assert e.describe_topic("il").partitions[0].last_stable_offset == 4
 
-    let f0 = e.fetch("il", 0, 0, 4096, 1)
+    let f0 = t_committed(e, "il", 0)
     assert f0.error_code == tailbird_types.ERR_NONE
     assert f0.last_stable_offset == 4
     assert f0.batches.len() == 2
@@ -424,12 +408,12 @@ test "transaction audit concurrent lso and abort ranges" {
     assert f0.aborted_transactions[0].first_offset == 0
     assert f0.aborted_transactions[0].last_offset == 1
 
-    let f2 = e.fetch("il", 0, 2, 4096, 1)
+    let f2 = t_committed(e, "il", 2)
     assert f2.batches.len() == 2
     assert f2.batches[0].base_offset == 2
     assert f2.aborted_transactions.len() == 0
 
-    let f3 = e.fetch("il", 0, 3, 4096, 1)
+    let f3 = t_committed(e, "il", 3)
     assert f3.batches.len() == 1
     assert f3.batches[0].base_offset == 3
     assert f3.aborted_transactions.len() == 0
@@ -439,7 +423,7 @@ test "transaction audit concurrent lso and abort ranges" {
     assert cc.control_offset == 7
     assert e.describe_topic("il").partitions[0].last_stable_offset == 8
 
-    let fdone = e.fetch("il", 0, 0, 4096, 1)
+    let fdone = t_committed(e, "il", 0)
     assert fdone.batches.len() == 3
     assert fdone.batches[0].base_offset == 2
     assert fdone.batches[1].base_offset == 3
@@ -456,7 +440,7 @@ test "transaction audit concurrent lso and abort ranges" {
     assert e2.add_partitions_to_txn("te", ie.producer_id, ie.producer_epoch, etps) == tailbird_types.ERR_NONE
     assert e2.produce("emptyadd", 0, b, 1, -1, -1, -1, 20, 20, false).base_offset == 1
     assert e2.describe_topic("emptyadd").partitions[0].last_stable_offset == 2
-    let plain_rc = e2.fetch("emptyadd", 0, 0, 4096, 1)
+    let plain_rc = t_committed(e2, "emptyadd", 0)
     assert plain_rc.batches.len() == 2
     assert plain_rc.last_stable_offset == 2
     assert e2.produce("emptyadd", 0, b, 1, ie.producer_id, ie.producer_epoch, 0, 30, 30, true).base_offset == 2
@@ -548,26 +532,26 @@ test "delete records retention bytes and aborted offset ranges" {
     let ab = e2.end_txn("dta", it.producer_id, it.producer_epoch, false)
     assert ab.error_code == tailbird_types.ERR_NONE
     assert ab.control_offset == 5
-    let rc = e2.fetch("audit-abort", 0, 0, 4096, 1)
+    let rc = t_committed(e2, "audit-abort", 0)
     assert rc.last_stable_offset == 6
     assert rc.batches.len() == 0
     assert rc.aborted_transactions.len() == 1
     assert rc.aborted_transactions[0].first_offset == 0
     assert rc.aborted_transactions[0].last_offset == 4
-    let rc1 = e2.fetch("audit-abort", 0, 1, 4096, 1)
+    let rc1 = t_committed(e2, "audit-abort", 1)
     assert rc1.aborted_transactions.len() == 1
-    let rc4 = e2.fetch("audit-abort", 0, 4, 4096, 1)
+    let rc4 = t_committed(e2, "audit-abort", 4)
     assert rc4.aborted_transactions.len() == 1
-    let rc5 = e2.fetch("audit-abort", 0, 5, 4096, 1)
+    let rc5 = t_committed(e2, "audit-abort", 5)
     assert rc5.aborted_transactions.len() == 0
     assert e2.delete_records("audit-abort", 0, 2) == 2
-    let mid = e2.fetch("audit-abort", 0, 2, 4096, 1)
+    let mid = t_committed(e2, "audit-abort", 2)
     assert mid.error_code == tailbird_types.ERR_NONE
     assert mid.batches.len() == 0
     assert mid.aborted_transactions.len() == 1
     assert mid.aborted_transactions[0].last_offset == 4
     assert e2.delete_records("audit-abort", 0, 5) == 5
-    let after = e2.fetch("audit-abort", 0, 5, 4096, 1)
+    let after = t_committed(e2, "audit-abort", 5)
     assert after.error_code == tailbird_types.ERR_NONE
     assert after.batches.len() == 0
     assert after.aborted_transactions.len() == 0
@@ -575,7 +559,7 @@ test "delete records retention bytes and aborted offset ranges" {
     assert plain.base_offset == 6
     assert plain.log_start_offset == 6
     assert e2.list_offsets("audit-abort", 0, -2).offset == 6
-    let final_rc = e2.fetch("audit-abort", 0, 6, 4096, 1)
+    let final_rc = t_committed(e2, "audit-abort", 6)
     assert final_rc.batches.len() == 1
     assert final_rc.batches[0].base_offset == 6
     assert final_rc.aborted_transactions.len() == 0

@@ -10,6 +10,12 @@ pub struct MessageLog {
     dir: str
     /// The open files by number. -1 is one that was closed because no message in it was left.
     fds: Vec<i32>
+    /// How large each of them is, except the last. Only a durable server needs that.
+    sizes: Vec<u64> = []
+    /// The file that is being read at the start.
+    file: u32 = 0
+    /// How often a durable server cleans up.
+    pub cleanup_ns: u64 = 60000000000
     /// Emptied files, to be closed once nobody reads from them.
     retired: Vec<i32>
     /// How many answers whose messages are still to be read from disk.
@@ -56,6 +62,7 @@ priv struct QueuedEntry {
 /// Writes what the log has queued. One thread at a time does it, for everyone who waits.
 pub struct LogWriter {
     journal: Option<tailbird_wal.JournalWriter>
+    dir: str = ""
     /// How many entries are saved.
     pub saved: u64
 }
@@ -79,6 +86,7 @@ pub struct DiskPiece {
     pub raw: Vec<u8>
 }
 
+/// A file that has this much is followed by another.
 const FILE_BYTES: u64 = 67108864
 /// Batches with at most this much between them are read together.
 const READ_GAP: u64 = 4096
@@ -113,9 +121,12 @@ pub fn ServerState.open_message_files(mut state: ServerState) needs { std.sys.Fs
     state.log_writer = .Some(LogWriter { journal: .None, saved: 0 })
 }
 
-fn attach_journal(mut state: ServerState, move writer: tailbird_wal.JournalWriter) {
+/// Goes on with the last one of these files.
+fn attach_journal(mut state: ServerState, move writer: tailbird_wal.JournalWriter, move fds: Vec<i32>, move sizes: Vec<u64>) {
     state.log = MessageLog.open(true, state.config.data_dir, writer.fd(), writer.end())
-    state.log_writer = .Some(LogWriter { journal: .Some(move writer), saved: 0 })
+    state.log.fds = fds
+    state.log.sizes = sizes
+    state.log_writer = .Some(LogWriter { journal: .Some(move writer), dir: state.config.data_dir.clone(), saved: 0 })
 }
 
 pub fn MessageLog.off() -> MessageLog {
@@ -153,7 +164,11 @@ fn MessageLog.queue(mut log: MessageLog, move head: Vec<u8>, move body: Vec<u8>)
 /// that no message is in any more.
 priv fn take_pending(mut state: ServerState) -> Vec<QueuedEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
     let out = std.mem.take(mut state.log.pending)
-    if state.log.durable || state.log.at < FILE_BYTES { return out }
+    if state.log.at < FILE_BYTES { return out }
+    if state.log.durable {
+        state.log.next_file()?
+        return out
+    }
     let log = std.mem.replace(mut state.log, MessageLog.off())
     defer { state.log = move log }
     let used: Vec<bool> = Vec.with_capacity(log.fds.len())
@@ -206,7 +221,16 @@ priv fn LogWriter.write(mut w: LogWriter, move entries: Vec<QueuedEntry>) needs 
     if std.mem.take(mut w.journal) is .Some(journal) {
         defer { w.journal = .Some(move journal) }
         let frames: Vec<tailbird_wal.JournalEntry> = Vec.with_capacity(n)
-        for q in move entries { frames.push(move q.entry) }
+        for q in move entries {
+            if q.fd != journal.fd() {
+                // the next file starts. What is in this one has to be safe before anything in that one is
+                if frames.len() > 0 { journal.save(std.mem.take(mut frames))? }
+                journal.trim()?
+                journal = tailbird_wal.JournalWriter.begin(q.fd, w.dir)
+                std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(w.dir))?
+            }
+            frames.push(move q.entry)
+        }
         journal.save(frames)?
     } else {
         write_messages(entries)?
@@ -281,7 +305,7 @@ fn ServerState.file_fd(state: ServerState, file: u32) -> i32 {
 }
 
 /// Reads batches from disk. They were saved before their offset was known, so it is put in here.
-priv fn read_pieces(pieces: Vec<DiskPiece>) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+fn read_pieces(pieces: Vec<DiskPiece>) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
     let total: u64 = 0
     for p in pieces { total += p.len + p.raw.len() }
     let out = std.bytes.Bytes.with_capacity(total)

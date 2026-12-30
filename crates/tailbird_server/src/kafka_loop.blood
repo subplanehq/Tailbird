@@ -7,6 +7,8 @@ const WAKE_TOKEN: u64 = 0
 /// How much one connection may read in a round.
 const ROUND_BYTES: u64 = 4194304
 const MAX_WAITING_BYTES: u64 = 1048576
+/// How long a client may take for the TLS handshake and the login together.
+const LOGIN_NS: u64 = 10000000000
 const MAX_UNSENT_BYTES: u64 = 8388608
 const KEPT_BUFFER_BYTES: u64 = 262144
 /// A worker looks for new requests this long before it sleeps: waking up costs more than that.
@@ -16,12 +18,17 @@ const SPIN_NS: u64 = 50000
 const SAVE_SPIN_NS: u64 = 3000000
 const IDLE_NS: u64 = 1000000000
 const JOIN_POLL_NS: u64 = 10000000
-const JOIN_POLLS: i32 = 5
+/// How many times a member that waits for others looks that often.
+const JOIN_POLLS: i32 = 100
 
 pub shareable extern service Kernel {
     fn yield_now() -> i32 = "sched_yield";
     fn peer(fd: i32, @ptr mut address: [u8], mut len: u32) -> i32 = "getpeername";
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown";
 }
+
+/// Ends a connection that another thread waits for, which then closes it.
+fn cut_off(fd: i32) needs { Kernel } { let _ = Kernel.shutdown(fd, 2) }
 
 /// Lets other threads on this core go first, above all the kernel's own for the network: without
 /// this, one that is due waits until the worker's time slice is over, and an answer with it.
@@ -62,7 +69,7 @@ priv struct Conn {
     /// The first of them that isn't sent yet.
     part: u64
     user: Option<str>
-    scram_user: Option<str>
+    login: Login
     phase: Phase
     /// While waiting: when to look again, and the request's place in `rx`.
     due: u64
@@ -150,7 +157,6 @@ priv struct PendingJoin {
     group_id: str
     protocol_type: str
     member_id: str
-    generation: i32
     polls: i32
 }
 
@@ -163,7 +169,8 @@ priv struct Job {
     retry: bool
     /// How long it may wait, if it does already.
     until: u64 = 0
-    sasl: Option<Vec<u8>>
+    /// Whether it is part of a login.
+    sasl: bool
     join: Option<(str, str)>
 }
 
@@ -238,6 +245,8 @@ pub struct Worker {
     pub number: u64
     pub poller: std.sys.Poller
     conns: Vec<Conn>
+    /// Connections that haven't logged in yet, by their place and serial, and how long they may take.
+    strangers: Vec<(u64, u64, u64)> = []
     free: Vec<u64>
     /// Connections to look at in this round.
     work: Vec<u64>
@@ -287,7 +296,7 @@ priv fn conn_new(fd: i32, handshake: u64) -> Conn {
         parts: []
         part: 0
         user: .None
-        scram_user: .None
+        login: Login {}
         phase: .Ready
         due: 0
         wait_start: 0
@@ -311,6 +320,13 @@ priv fn conn_new(fd: i32, handshake: u64) -> Conn {
     }
 }
 
+fn random_seed() -> Option<[u8; 32]> needs { std.sys.Random } {
+    let random: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => { return .None } }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = random[i] }
+    .Some(seed)
+}
+
 priv fn Worker.list(mut w: Worker, i: u64) {
     if !w.conns[i].listed {
         w.conns[i].listed = true
@@ -318,7 +334,7 @@ priv fn Worker.list(mut w: Worker, i: u64) {
     }
 }
 
-pub fn Worker.adopt(mut w: Worker, move fresh: Accepted) needs { Kernel } {
+pub fn Worker.adopt(mut w: Worker, move fresh: Accepted) needs { Kernel, std.sys.Random } {
     let i = w.conns.len()
     if w.free.len() > 0 {
         i = w.free[w.free.len() - 1]
@@ -330,6 +346,7 @@ pub fn Worker.adopt(mut w: Worker, move fresh: Accepted) needs { Kernel } {
     w.live += 1
     w.serials += 1
     w.conns[i].serial = w.serials
+    w.conns[i].login.seed = random_seed()
     if w.require_auth && fresh.pipe is .None {
         w.conns[i].longest = LONGEST_BEFORE_LOGIN
         w.conns[i].host = client_address(fresh.fd)
@@ -342,8 +359,33 @@ pub fn Worker.adopt(mut w: Worker, move fresh: Accepted) needs { Kernel } {
         w.conns[i].host = p.host
         w.conns[i].trusted = true
     }
+    if (w.require_auth && !w.conns[i].trusted) || (w.conns[i].secure.on && !w.conns[i].secure.ready) {
+        w.strangers.push((i, w.serials, std.perf.now_ns() + LOGIN_NS))
+    }
     w.conns[i].readable = true
     w.list(i)
+}
+
+/// Ends the connections whose clients took too long to log in. The result is when to look again.
+priv fn Worker.end_strangers(mut w: Worker, now: u64) -> u64 {
+    // they came in this order
+    let gone: u64 = 0
+    for s in w.strangers {
+        let c = w.conns[s.0]
+        let known = (!w.require_auth || c.user is .Some(_)) && (!c.secure.on || c.secure.ready)
+        if c.open && c.serial == s.1 && !known {
+            if s.2 > now { break }
+            // what it hasn't taken so far, it never gets
+            w.conns[s.0].closing = true
+            w.conns[s.0].tx.clear()
+            w.conns[s.0].sent = 0
+            w.conns[s.0].secure.forget_unsent()
+            w.list(s.0)
+        }
+        gone += 1
+    }
+    if gone > 0 { w.strangers = std.slice.to_vec(w.strangers[gone..w.strangers.len()]) }
+    if w.strangers.len() > 0 { w.strangers[0].2 } else { std.u64.MAX }
 }
 
 /// The length of the next request in `c.rx`, if all of it is there.
@@ -358,6 +400,13 @@ priv fn next_frame(mut c: Conn) -> Option<u64> {
     .Some(len)
 }
 
+/// Whether requests have to be done before this connection may send more.
+priv fn Conn.is_full(c: Conn) -> bool {
+    let waiting = c.rx.len() - c.pos
+    if !(c.phase is .Ready) { return waiting > MAX_WAITING_BYTES }
+    waiting >= std.num.min(ROUND_BYTES, c.longest) && waiting >= 4 + kafka_frame_length(c.rx, c.pos)
+}
+
 priv fn conn_receive(mut c: Conn) needs { std.sys.Net } {
     c.readable = false
     if c.phase is .Ready && c.pos > 0 {
@@ -367,7 +416,7 @@ priv fn conn_receive(mut c: Conn) needs { std.sys.Net } {
     let fd = std.os.from_raw(c.fd)
     defer { let _ = std.os.into_raw(move fd) }
     let total: u64 = 0
-    while total < ROUND_BYTES {
+    while total < ROUND_BYTES && !c.is_full() {
         let want: u64 = 65536
         if c.rx.len() - c.pos >= 4 {
             let whole = 4 + std.num.min(kafka_frame_length(c.rx, c.pos), c.longest)
@@ -396,6 +445,10 @@ priv fn conn_receive(mut c: Conn) needs { std.sys.Net } {
             c.closing = true
             return
         }
+        if c.user is .None && c.secure.user is .Some(name) {
+            c.user = .Some(name.clone())
+            c.longest = MAX_KAFKA_FRAME_BYTES
+        }
         if n < want { return }
     }
 }
@@ -419,12 +472,12 @@ priv fn conn_jobs(i: u64, mut c: Conn, require_auth: bool, mut jobs: Vec<Job>) {
             break
         }
         let key: i16 = -1
-        let sasl: Option<Vec<u8>> = .None
+        let sasl = false
         let join: Option<(str, str)> = .None
         if prepared.request is .Some(req) {
             key = req.header.api_key
-            if req.body is .SaslAuthenticate(areq) {
-                sasl = .Some(areq.auth_bytes.clone())
+            if req.body is .SaslAuthenticate(_) {
+                sasl = true
             } else if req.body is .JoinGroup(jreq) {
                 join = .Some((jreq.group_id.clone(), jreq.protocol_type.clone()))
             }
@@ -440,7 +493,7 @@ priv fn conn_jobs(i: u64, mut c: Conn, require_auth: bool, mut jobs: Vec<Job>) {
             }
         }
         // what follows a login or a join depends on how it ends
-        let last = sasl is .Some(_) || join is .Some(_)
+        let last = sasl || join is .Some(_)
         jobs.push(Job { conn: i, prepared: prepared, start: start, end: end, retry: false, sasl: sasl, join: join })
         at = end
         count += 1
@@ -449,30 +502,11 @@ priv fn conn_jobs(i: u64, mut c: Conn, require_auth: bool, mut jobs: Vec<Job>) {
     c.pos = first
 }
 
-/// Notes who logged in, after the server accepted a SASL message.
-priv fn note_login(mut c: Conn, resp: PreparedKafkaResponse, auth_bytes: Vec<u8>) {
-    if !prepared_sasl_authenticated(resp) {
-        c.scram_user = .None
-        return
-    }
-    if parse_plain_credentials(auth_bytes) is .Some(pair) {
-        c.user = .Some(pair.0.clone())
-        c.scram_user = .None
-        return
-    }
-    let text: str = try { std.text.from_utf8_slice(auth_bytes)? } catch { std.Malformed => "" }
-    if text.starts_with("n,,") || text.starts_with("y,,") {
-        let user = scram_username_from_first_bare(text[3..text.len()].clone())
-        if !user.is_empty() { c.scram_user = .Some(user) }
-    } else if text.starts_with("c=") {
-        if std.mem.take(mut c.scram_user) is .Some(user) { c.user = .Some(user) }
-    }
-}
-
 priv fn run_jobs(mut st: ServerState, mut w: Worker, move jobs: Vec<Job>, now: u64) -> Vec<Answer> {
     let answers: Vec<Answer> = Vec.with_capacity(jobs.len())
     st.log.readers -= w.unpin
     w.unpin = 0
+    if st.serves() { st.look(now / 1000000) }
     for job in move jobs {
         let i = job.conn
         // an earlier request of this connection has to wait, so this one is read again later
@@ -505,24 +539,27 @@ priv fn run_jobs(mut st: ServerState, mut w: Worker, move jobs: Vec<Job>, now: u
             w.conns[i].closing = true
             continue
         }
+        if job.sasl { st.login = std.mem.replace(mut w.conns[i].login, Login {}) }
         let resp = execute_prepared_kafka_frame_with_auth(mut st, move job.prepared, w.conns[i].user, w.conns[i].host)
+        if job.sasl { w.conns[i].login = std.mem.replace(mut st.login, Login {}) }
         if resp.fetch_retry_wait_ms > 0 && resp.retry_max_attempts > 0 && !job.retry {
             w.conns[i].phase = .FetchWait
             w.conns[i].until = if job.until > 0 { job.until } else { now + resp.fetch_retry_wait_ms.to_u64() * 1000000 }
             w.conns[i].watches = watched_places(resp)
-            w.conns[i].due = if w.conns[i].watches.len() > 0 { std.num.min(w.conns[i].until, now + RECHECK_NS) } else { w.conns[i].until }
+            let in_group = resp.response is .Some(.SyncGroup(_))
+            w.conns[i].due = if in_group { now + JOIN_POLL_NS } else if w.conns[i].watches.len() > 0 { std.num.min(w.conns[i].until, now + RECHECK_NS) } else { w.conns[i].until }
             w.conns[i].wait_start = job.start
             w.conns[i].wait_end = job.end
             w.waiting += 1
             continue
         }
-        if job.sasl is .Some(auth_bytes) && w.require_auth && w.conns[i].user is .None {
-            note_login(mut w.conns[i], resp, auth_bytes)
+        if job.sasl && w.require_auth && w.conns[i].user is .None {
+            w.conns[i].user = w.conns[i].login.user.clone()
             if w.conns[i].user is .Some(_) { w.conns[i].longest = MAX_KAFKA_FRAME_BYTES }
             // like in Kafka, whoever wants to try again has to connect again
             if !prepared_sasl_authenticated(resp) { w.conns[i].ended = true }
         }
-        if job.join is .Some(names) && prepared_join_member(resp) is .Some(member) && !join_wait_complete(st, names.0, member.1) {
+        if job.join is .Some(names) && prepared_join_member(resp) is .Some(member) && st.broker.join_answer(names.0, member.0) is .None {
             w.conns[i].phase = .JoinWait
             w.conns[i].due = now + JOIN_POLL_NS
             w.conns[i].join = .Some(PendingJoin {
@@ -530,7 +567,6 @@ priv fn run_jobs(mut st: ServerState, mut w: Worker, move jobs: Vec<Job>, now: u
                 group_id: names.0.clone()
                 protocol_type: names.1.clone()
                 member_id: member.0.clone()
-                generation: member.1
                 polls: 0
             })
             w.waiting += 1
@@ -543,20 +579,16 @@ priv fn run_jobs(mut st: ServerState, mut w: Worker, move jobs: Vec<Job>, now: u
     answers
 }
 
-/// Looks whether a consumer group is complete, and answers once it is or the time is up.
+/// Looks whether a consumer group is complete, and answers once it is.
 priv fn poll_join(mut st: ServerState, mut c: Conn, now: u64) -> Option<PreparedKafkaResponse> {
     let .Some(j) = std.mem.take(mut c.join) else { return .None }
-    j.polls += 1
-    let complete = join_wait_complete(st, j.group_id, j.generation)
-    if complete {
-        let fresh = refresh_join_group_response(mut st, j.group_id.clone(), j.member_id.clone(), j.generation, j.protocol_type.clone())
-        if fresh is .Some(r) { j.resp.response = .Some(.JoinGroup(r)) }
-    }
-    if complete || j.polls >= JOIN_POLLS {
+    if join_wait_answer(mut st, j.group_id, j.member_id, j.protocol_type) is .Some(r) {
+        j.resp.response = .Some(.JoinGroup(r))
         c.phase = .Ready
         return .Some(j.resp)
     }
-    c.due = now + JOIN_POLL_NS
+    j.polls += 1
+    c.due = now + (if j.polls < JOIN_POLLS { JOIN_POLL_NS } else { JOIN_POLL_NS * 5 })
     c.join = .Some(j)
     .None
 }
@@ -643,7 +675,7 @@ priv fn Worker.watch(mut w: Worker, i: u64) needs { std.sys.Poll } {
     let was = c.watched
     let next: u8 = if c.unsent() > 0 {
         2
-    } else if c.ended || c.is_stuffed() || (!(c.phase is .Ready) && c.rx.len() - c.pos > MAX_WAITING_BYTES) {
+    } else if c.ended || c.is_stuffed() || c.is_full() {
         0
     } else {
         1
@@ -1172,7 +1204,7 @@ priv fn Worker.round(mut w: Worker, links: Links, wakers: Vec<std.sys.Waker>) ne
                 let prepared = prepare_kafka_frame(w.conns[i].rx.view_range(start, end))
                 w.conns[i].phase = .Ready
                 w.waiting -= 1
-                jobs.push(Job { conn: i, prepared: prepared, start: start, end: end, retry: now >= w.conns[i].until, until: w.conns[i].until, sasl: .None, join: .None })
+                jobs.push(Job { conn: i, prepared: prepared, start: start, end: end, retry: now >= w.conns[i].until, until: w.conns[i].until, sasl: false, join: .None })
             }
         }
     }
@@ -1225,7 +1257,7 @@ priv fn Worker.note(
     mut w: Worker,
     events: Vec<std.sys.PollEvent>,
     links: Links,
-) needs { Kernel, std.sys.Net, std.sys.Poll } {
+) needs { Kernel, std.sys.Net, std.sys.Poll, std.sys.Random } {
     for e in events {
         if e.token.raw == WAKE_TOKEN {
             if w.told {
@@ -1250,6 +1282,22 @@ priv fn Worker.note(
     }
 }
 
+/// Has the server notice who is gone, also while nobody asks for anything.
+priv fn Worker.look(mut w: Worker, links: Links, wakers: Vec<std.sys.Waker>, now: u64) needs { std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Stdio } {
+    let target = std.sync.Shared.with_mutex(links.shared, {
+        mut st => if st.serves() {
+            let before = st.log.queued
+            st.look(now / 1000000)
+            if st.log.queued > before { st.log.queued } else { 0 }
+        } else { 0 }
+    })
+    if target == 0 { return }
+    if w.has_saver {
+        std.sync.Shared.with_mutex(links.board, { mut b => b.waiting += 1 })
+        wakers[wakers.len() - 1].wake()
+    } else { w.saved = save_up_to(links.shared, links.writer, target) }
+}
+
 /// Serves connections until there are none left, or for good if `inboxes` can bring new ones.
 pub fn Worker.run(
     mut w: Worker,
@@ -1257,13 +1305,15 @@ pub fn Worker.run(
     // One for each worker, and one for the saver if there is one.
     wakers: Vec<std.sys.Waker>,
     forever: bool,
-) needs { Kernel, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+) needs { Kernel, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(512)
     let spin_until: u64 = 0
     let may_shrink = false
+    let next_look: u64 = 0
     while forever || w.live > 0 {
         let now = std.perf.now_ns()
         let due: u64 = std.u64.MAX
+        if w.strangers.len() > 0 { due = w.end_strangers(now) }
         if w.waiting > 0 {
             for c in w.conns {
                 if c.open && !(c.phase is .Ready) && c.due < due { due = c.due }
@@ -1277,6 +1327,13 @@ pub fn Worker.run(
             .Some(IDLE_NS)
         } else {
             .None
+        }
+        if w.number == 0 && forever {
+            if now >= next_look {
+                next_look = now + IDLE_NS
+                w.look(links, wakers, now)
+            }
+            timeout = .Some(std.num.min(timeout ?? IDLE_NS, next_look - now))
         }
         if timeout is .Some(0) { let_others_run() }
         let polled = try { std.sys.Poll.wait(mut w.poller, mut events, timeout)?; true } catch { std.sys.IoError { .. } => false }

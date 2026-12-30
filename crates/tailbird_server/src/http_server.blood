@@ -210,7 +210,7 @@ priv struct HttpHeadScan {
     /// Where the value of the Authorization header is.
     login_start: u64 = 0
     login_end: u64 = 0
-    /// Whether a browser says that a page of another site sent this.
+    /// Whether a page of another site had a browser send this.
     foreign: bool = false
 }
 
@@ -283,6 +283,10 @@ priv fn scan_http_head(raw_req: [u8]) -> HttpHeadScan {
     let login_start: u64 = 0
     let login_end: u64 = 0
     let foreign = false
+    // browsers leave out the first header if they came here without TLS, but not the second one
+    let told_site = false
+    let origin: (u64, u64) = (0, 0)
+    let host: (u64, u64) = (0, 0)
     let cursor = if line_end < header_body_end { line_end + 2 } else { header_body_end }
     while cursor < header_body_end {
         let this_end = std.bytes.find(raw_req, cursor, header_body_end, b"\r\n")
@@ -348,7 +352,12 @@ priv fn scan_http_head(raw_req: [u8]) -> HttpHeadScan {
                 login_start = colon + 1
                 login_end = this_end
             } else if std.bytes.eq_ignore_ascii_case(raw_req, cursor, colon, "sec-fetch-site") {
+                told_site = true
                 foreign = std.bytes.find(raw_req, colon + 1, this_end, b"-site") < this_end
+            } else if std.bytes.eq_ignore_ascii_case(raw_req, cursor, colon, "origin") {
+                origin = (colon + 1, this_end)
+            } else if std.bytes.eq_ignore_ascii_case(raw_req, cursor, colon, "host") {
+                host = (colon + 1, this_end)
             } else if std.bytes.eq_ignore_ascii_case(raw_req, cursor, colon, "connection") {
                 let vs = colon + 1
                 let ve = this_end
@@ -387,6 +396,7 @@ priv fn scan_http_head(raw_req: [u8]) -> HttpHeadScan {
     if content_length > MAX_HTTP_BODY_BYTES {
         return HttpHeadScan { status: 413u16, header_end: head_end, head_only: is_head }
     }
+    if !told_site && origin.1 > 0 { foreign = !is_same_site(raw_req[origin.0..origin.1], raw_req[host.0..host.1]) }
     let keep_alive = if is_v11 { !saw_close } else { saw_keep_alive && !saw_close }
     HttpHeadScan {
         status: 0u16
@@ -402,6 +412,14 @@ priv fn scan_http_head(raw_req: [u8]) -> HttpHeadScan {
         login_end: login_end
         foreign: foreign
     }
+}
+
+/// Whether a page from `origin` is one of this server, which the browser calls `host`.
+priv fn is_same_site(origin: [u8], host: [u8]) -> bool {
+    let from: str = try { std.text.from_utf8_slice(origin)?.trim() } catch { std.Malformed => { return false } }
+    let to: str = try { std.text.from_utf8_slice(host)?.trim() } catch { std.Malformed => { return false } }
+    let at: u64 = try { from.find("://")? + 3 } catch { std.NotFound => { return false } }
+    std.text.ascii_lower_str(from[at..from.len()].clone()) == std.text.ascii_lower_str(to)
 }
 
 pub struct HttpHeadInfo {
@@ -445,11 +463,25 @@ pub fn inspect_http_head(raw_req: [u8]) -> HttpHeadInfo {
 }
 
 pub fn http_response_keeps_alive(resp: [u8]) -> bool {
-    let .Some(head_end) = find_header_end_bytes(resp) else { return false }
+    answer_header(resp, "connection") is .Some(v) && std.text.ascii_lower_str(v) == "keep-alive"
+}
+
+/// Whether nothing is missing at the end of this answer to `request`.
+fn is_whole_answer(request: [u8], answer: [u8]) -> bool {
+    let .Some(head_end) = find_header_end_bytes(answer) else { return false }
+    let .Some(said) = answer_header(answer, "content-length") else { return false }
+    let len: u64 = try { std.num.parse_u64(said)? } catch { _ => { return false } }
+    let no_body = request.len() > 5 && std.bytes.eq_ignore_ascii_case(request, 0, 5, "HEAD ")
+    answer.len() == head_end + (if no_body { 0 } else { len })
+}
+
+/// The value of a header, whose name is in small letters.
+priv fn answer_header(resp: [u8], name: str) -> Option<str> {
+    let .Some(head_end) = find_header_end_bytes(resp) else { return .None }
     let text: str = try {
         std.text.from_utf8_slice(resp[0..head_end])?
     } catch {
-        std.Malformed => { return false }
+        std.Malformed => { return .None }
     }
     let lines = text.split("\r\n")
     let i: u64 = 1
@@ -457,13 +489,13 @@ pub fn http_response_keeps_alive(resp: [u8]) -> bool {
         let line = lines[i]
         let colon_opt: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound => .None }
         if colon_opt is .Some(colon) {
-            if colon > 0 && std.text.ascii_lower_str(line[0..colon].trim()) == "connection" {
-                return std.text.ascii_lower_str(line[(colon + 1)..line.len()].trim()) == "keep-alive"
+            if colon > 0 && std.text.ascii_lower_str(line[0..colon].trim()) == name {
+                return .Some(line[(colon + 1)..line.len()].trim())
             }
         }
         i += 1
     }
-    false
+    .None
 }
 
 /// Whether this is about the server itself, and not about what all servers have together.
@@ -486,6 +518,24 @@ priv fn target_matches_path(raw_req: [u8], scan: HttpHeadScan, path: str) -> boo
     raw_req[scan.target_start + plen] == 63
 }
 
+/// Answers that a login is needed, if this is the head of a request without one, so that nobody has to
+/// wait for the rest of it.
+fn turn_away_into(state: ServerState, head: [u8], certified: Option<str>, mut tx: std.bytes.Bytes) -> bool {
+    if !state.require_auth || certified is .Some(_) { return false }
+    let scan = scan_http_head(head)
+    if http_login(state, head[scan.login_start..scan.login_end]) is .Some(_) { return false }
+    push_login_needed(mut tx, scan.head_only)
+    true
+}
+
+priv fn push_login_needed(mut tx: std.bytes.Bytes, is_head: bool) {
+    let body = b"{\"error_code\":401,\"message\":\"Login required\"}"
+    tx.push_str("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"tailbird\", charset=\"UTF-8\"\r\nContent-Type: application/json\r\nContent-Length: ")
+    tx.push_u64(body.len())
+    tx.push_str("\r\nConnection: close\r\n\r\n")
+    if !is_head { tx.push_bytes(body) }
+}
+
 /// Whether the header names one of the users who may use the HTTP side, with the right password.
 /// The user, if the login is right.
 priv fn http_login(state: ServerState, header: [u8]) -> Option<str> {
@@ -505,6 +555,8 @@ pub fn handle_http_bytes_into(
     raw_req: [u8],
     keep_alive: bool,
     mut tx: std.bytes.Bytes,
+    // who the certificate of the client says it is
+    certified: Option<str> = .None,
 ) -> bool {
     let scan = scan_http_head(raw_req)
     if scan.status == 501u16 {
@@ -546,19 +598,15 @@ pub fn handle_http_bytes_into(
             return keep_alive
         }
     }
+    // a browser reaches servers that nobody else outside can, and adds a login by itself
+    if scan.foreign && !is_get && !is_head {
+        write_error_into(mut tx, 403u16, b"{\"error_code\":403,\"message\":\"Forbidden\"}", scan.head_only)
+        return false
+    }
     if state.require_auth {
-        let user = http_login(state, raw_req[scan.login_start..scan.login_end])
+        let user = if certified is .Some(_) { certified.clone() } else { http_login(state, raw_req[scan.login_start..scan.login_end]) }
         if user is .None {
-            let body = b"{\"error_code\":401,\"message\":\"Login required\"}"
-            tx.push_str("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"tailbird\", charset=\"UTF-8\"\r\nContent-Type: application/json\r\nContent-Length: ")
-            tx.push_u64(body.len())
-            tx.push_str("\r\nConnection: close\r\n\r\n")
-            if !is_head { tx.push_bytes(body) }
-            return false
-        }
-        // a browser adds the login by itself, also to what a page of another site makes it send
-        if scan.foreign && !is_get && !is_head {
-            write_error_into(mut tx, 403u16, b"{\"error_code\":403,\"message\":\"Forbidden\"}", scan.head_only)
+            push_login_needed(mut tx, is_head)
             return false
         }
         // the address isn't known on a server that got the request from another one, so no rule for one address helps here

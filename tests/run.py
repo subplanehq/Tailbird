@@ -15,7 +15,12 @@ TESTS = {  # name: server flags (None: the script starts its own), script, its f
         "everything_survives", "schemas_and_shares_survive", "waiting_fetches_hear_at_once", "created_topics_list_their_settings", "unreadable_requests_end_the_connection", "large_batches_in_memory", "senders_that_share_a_sync_all_get_answers",
         "full_disk_confirms_nothing", "deleted_messages_free_the_disk", "damage_is_refused"]),
     "restarts under load": (None, "restart_test.py", ["{kafka}", "{http}", "{folder}"], ["many_senders_lose_nothing"]),
+    "a log that shrinks": (None, "log_files_test.py", ["{kafka}", "{http}", "{folder}"], ["the_log_shrinks", "damaged_files_are_refused"]),
+    "a log that shrinks, crashes": (None, "log_files_test.py", ["{kafka}", "{http}", "{folder}"], ["crashes_while_it_shrinks_lose_nothing"]),
     "TLS and logins": (None, "tls_test.py", ["{kafka}", "{http}", "{folder}"]),
+    "strangers": (None, "strangers_test.py", ["{kafka}", "{http}", "{folder}"], ["a_login_is_for_the_user_who_proved_it", "a_crowd_leaves_the_web_side_open", "a_flood_is_not_kept", "pages_of_other_sites_change_nothing"]),
+    "strangers, silent": (None, "strangers_test.py", ["{kafka}", "{http}", "{folder}"], ["silent_clients_have_to_go"]),
+    "TLS, attacked": (None, "tls_attack_test.py", ["{kafka}", "{http}", "{folder}"]),
     "clients, in a bucket": (["--bucket", "s3://box/here", "--s3-endpoint", "{store}", "--flush-ms", "5", "--node-id", "1"], "e2e_kafka_test.py", ["--kafka-port", "{kafka}", "--http-port", "{http}", "--fixed-voters"]),
     "without a disk": (None, "diskless_test.py", ["{kafka}", "{http}", "{folder}"], [
         "a_new_server_finds_everything_in_the_bucket", "a_lost_answer_neither_loses_nor_repeats", "nothing_is_confirmed_while_the_bucket_is_down",
@@ -24,8 +29,8 @@ TESTS = {  # name: server flags (None: the script starts its own), script, its f
     "without a disk, clean-ups": (None, "diskless_test.py", ["{kafka}", "{http}", "{folder}"], [
         "the_bucket_stays_small", "joined_batches_read_like_single_ones", "compacted_topics_keep_the_last_of_every_key", "an_old_server_cannot_go_on", "a_server_that_slept_through_everything_confirms_nothing"]),
     "one bucket, many servers": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], [
-        "every_server_takes_everything", "waiting_fetches_hear_at_once_everywhere", "partitions_are_spread_over_the_servers", "answers_keep_their_order", "the_web_side_is_the_same_everywhere", "schemas_and_shares_are_everywhere", "a_server_takes_nobody_before_it_knows_who_leads",
-        "many_start_at_once_and_one_leads", "logins_and_rights_hold_on_every_server", "users_may_only_do_what_rules_allow", "strangers_get_little_memory", "strangers_get_nothing", "two_servers_with_one_number_are_refused",
+        "every_server_takes_everything", "waiting_fetches_hear_at_once_everywhere", "partitions_are_spread_over_the_servers", "answers_keep_their_order", "the_web_side_is_the_same_everywhere", "a_certificate_counts_on_every_server", "schemas_and_shares_are_everywhere", "a_server_takes_nobody_before_it_knows_who_leads",
+        "many_start_at_once_and_one_leads", "logins_and_rights_hold_on_every_server", "users_may_only_do_what_rules_allow", "strangers_get_little_memory", "strangers_get_nothing", "a_crowd_does_not_keep_servers_apart", "two_servers_with_one_number_are_refused",
         "the_client_suite_passes_through_a_follower", "followers_outlive_clean_ups", "large_sends_go_out_in_parts"]),
     "one bucket, takeovers": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], ["the_leader_dies_under_load", "a_silent_leader_is_replaced_and_follows"]),
     "one bucket, outages": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], ["an_outage_of_the_store_passes", "a_server_waits_for_a_store_that_is_not_ready", "nobody_waits_for_ever"]),

@@ -27,7 +27,7 @@ pub const GRACE_ROUNDS: u64 = 10
 const MERGED: u32 = 1073741824
 
 /// What a janitor remembers from round to round.
-priv struct Janitor {
+struct Janitor {
     author: LogAuthor
     every_ns: u64
     /// The segments that nothing was in when it last looked.
@@ -46,12 +46,12 @@ fn run_janitor(
     author: LogAuthor,
     every_ns: u64,
     wakers: Vec<std.sys.Waker>,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     defer std.sync.Shared.release_mutex(move shared)
     defer std.sync.Shared.release_mutex(move board)
     defer std.sync.Shared.release_mutex(move switch)
-    let c = tailbird_storage.S3Client.new(place)
-    defer c.close()
+    let c = Keeper { client: .Some(tailbird_storage.S3Client.new(place)), writer: .None }
+    defer keeper_release(move c)
     let j = Janitor { author: author.clone(), every_ns: every_ns, empty: Map.new(), unused: Map.new(), round: 0, copies: 0 }
     let told = false
     while true {
@@ -78,17 +78,19 @@ fn run_janitor(
         if changed { save_soon(board, wakers) }
         try {
             compact_topics(mut j, mut c, shared, board, wakers, now_ms)?
+            let .Some(client) = std.mem.take(mut c.client) else { return }
+            defer c.give_back(move client)
             while true {
                 let plan = std.sync.Shared.with_mutex(shared, { mut st => if st.log.lead == lead { st.plan_merge() } else { MergePlan { pieces: [], from: Map.new() } } })
                 if plan.pieces.len() == 0 { break }
-                let body = collect(mut c, plan)?
+                let body = collect(mut client, plan)?
                 j.copies += 1
                 let key = "data/${tailbird_storage.hex(author.nonce)}-m${padded(j.copies)}"
-                let _ = c.put(key, body, [], false)?
+                let _ = client.put(key, body, [], false)?
                 std.sync.Shared.with_mutex(shared, { mut st => if st.log.lead == lead { st.merge(key, plan.pieces) } })
                 save_soon(board, wakers)
             }
-            if !j.sweep(mut c, shared)? {
+            if !j.sweep(mut client, shared)? {
                 std.sync.Shared.with_mutex(switch, { mut s => { if s.lead == lead { s.overtaken = true } } })
                 wakers[wakers.len() - 1].wake()
             }
@@ -192,7 +194,7 @@ fn ServerState.plan_merge(state: ServerState) -> MergePlan {
 }
 
 /// The bytes of all pieces of a plan, one after the other.
-priv fn collect(mut c: tailbird_storage.S3Client, plan: MergePlan) -> Vec<u8>
+fn collect(mut c: tailbird_storage.S3Client, plan: MergePlan) -> Vec<u8>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { tailbird_storage.S3Error }
 {
     // of each segment, what is between its first and its last piece
@@ -224,32 +226,42 @@ priv fn collect(mut c: tailbird_storage.S3Client, plan: MergePlan) -> Vec<u8>
     out
 }
 
+fn write_places(places: Vec<tailbird_types.BatchPlace>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    tailbird_broker.put_u64(mut out, places.len())
+    for p in places {
+        tailbird_broker.put_u64(mut out, p.file.to_u64())
+        tailbird_broker.put_u64(mut out, p.at)
+        tailbird_broker.put_u64(mut out, p.len)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn read_places(data: Vec<u8>) -> Vec<tailbird_types.BatchPlace> fails { std.Malformed } {
+    let r = tailbird_broker.StateReader.new(data.clone())
+    let out: Vec<tailbird_types.BatchPlace> = []
+    for _ in 0..r.count()? { out.push(tailbird_types.BatchPlace { file: r.u64()?.to_u32(), at: r.u64()?, len: r.u64()? }) }
+    out
+}
+
 /// Moves these pieces to a new segment, which is all of object `key`.
 fn ServerState.merge(mut state: ServerState, key: str, pieces: Vec<tailbird_types.BatchPlace>) {
-    let list = std.bytes.Bytes.new()
-    tailbird_broker.put_u64(mut list, pieces.len())
+    let list = write_places(pieces)
     let len: u64 = 0
-    for p in pieces {
-        tailbird_broker.put_u64(mut list, p.file.to_u64())
-        tailbird_broker.put_u64(mut list, p.at)
-        tailbird_broker.put_u64(mut list, p.len)
-        len += p.len
-    }
+    for p in pieces { len += p.len }
     let w = journal_header(25, 64 + key.len() + list.len())
     w.write_u32(state.log.merged)
     w.write_string(key)
     w.write_u64(len)
-    w.write_bytes(list.view_of())
+    w.write_bytes(list)
     state.apply_and_persist(w.into_vec())
 }
 
 fn ServerState.apply_merge(mut state: ServerState, number: u32, key: str, len: u64, list: Vec<u8>) fails { std.Malformed } {
-    let r = tailbird_broker.StateReader.new(list.clone())
-    let pieces: Vec<tailbird_types.BatchPlace> = []
-    for _ in 0..r.count()? { pieces.push(tailbird_types.BatchPlace { file: r.u64()?.to_u32(), at: r.u64()?, len: r.u64()? }) }
+    let pieces = read_places(list)?
     state.log.merged = number + 1
     state.log.segments.insert(MERGED + number, SegmentHome { key: key.clone(), at: 0, len: len })
-    state.broker.move_batches(pieces, MERGED + number)
+    state.broker.move_batches(pieces, MERGED + number, 0)
 }
 
 /// Deletes what nothing has needed for long. False if another server has taken over: then this one

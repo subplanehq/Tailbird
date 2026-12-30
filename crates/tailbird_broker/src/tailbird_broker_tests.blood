@@ -349,7 +349,7 @@ test "KIP-890 transactional commit abort and LSO" {
     assert desc_open.partitions[0].high_watermark == 2
     assert desc_open.partitions[0].last_stable_offset == 0
 
-    let rc_open = e.fetch("txn", 0, 0, 4096, 1)
+    let rc_open = t_committed(e, "txn", 0)
     assert rc_open.error_code == tailbird_types.ERR_NONE
     assert rc_open.last_stable_offset == 0
     assert rc_open.batches.len() == 0
@@ -367,7 +367,7 @@ test "KIP-890 transactional commit abort and LSO" {
     assert desc_commit.partitions[0].high_watermark == 3
     assert desc_commit.partitions[0].last_stable_offset == 3
 
-    let rc_commit = e.fetch("txn", 0, 0, 4096, 1)
+    let rc_commit = t_committed(e, "txn", 0)
     assert rc_commit.batches.len() == 2
     assert rc_commit.batches[0].base_offset == 0
     assert rc_commit.batches[1].base_offset == 1
@@ -390,7 +390,7 @@ test "KIP-890 transactional commit abort and LSO" {
     assert p2.base_offset == 3
     let desc_second = e.describe_topic("txn")
     assert desc_second.partitions[0].last_stable_offset == 3
-    let rc_second_open = e.fetch("txn", 0, 0, 4096, 1)
+    let rc_second_open = t_committed(e, "txn", 0)
     assert rc_second_open.batches.len() == 2
     assert rc_second_open.last_stable_offset == 3
 
@@ -403,14 +403,14 @@ test "KIP-890 transactional commit abort and LSO" {
     assert desc_abort.partitions[0].high_watermark == 6
     assert desc_abort.partitions[0].last_stable_offset == 6
 
-    let rc_after = e.fetch("txn", 0, 0, 4096, 1)
+    let rc_after = t_committed(e, "txn", 0)
     assert rc_after.error_code == tailbird_types.ERR_NONE
     assert rc_after.batches.len() == 2
     assert rc_after.aborted_transactions.len() == 1
     assert rc_after.aborted_transactions[0].producer_id == pid
     assert rc_after.aborted_transactions[0].first_offset == 3
     assert rc_after.aborted_transactions[0].last_offset == 4
-    let rc_aborted_only = e.fetch("txn", 0, 3, 4096, 1)
+    let rc_aborted_only = t_committed(e, "txn", 3)
     assert rc_aborted_only.batches.len() == 0
     let ru_after = e.fetch("txn", 0, 0, 4096, 0)
     assert ru_after.batches.len() == 5
@@ -421,7 +421,7 @@ test "KIP-890 transactional commit abort and LSO" {
     assert off2.offset == 42
 
     assert e.add_partitions_to_txn("tid-1", pid, ep, tps) == tailbird_types.ERR_NONE
-    assert e.txn_offset_commit("tid-1", pid, ep, "group-txn", "txn", 0, 77) == tailbird_types.ERR_NONE
+    assert e.txn_offset_commit("tid-1", pid, ep, "group-txn", "txn", 0, 77, "") == tailbird_types.ERR_NONE
     let c2 = e.end_txn("tid-1", pid, ep, true)
     assert c2.error_code == tailbird_types.ERR_NONE
     assert e.offset_fetch("group-txn", "txn", 0).offset == 77
@@ -450,6 +450,7 @@ test "classic consumer groups join sync heartbeat offsets" {
         MemberAssignment { member_id: "client-a-1", topic: "cg", partitions: [0] },
         MemberAssignment { member_id: "client-b-2", topic: "cg", partitions: [1] },
     ]
+    assert e.join_group("g1", .Some("client-a-1"), "client-a", "host-a", 10000, 30000, "consumer", ["range"]).generation_id == 2
     let s1 = e.sync_group("g1", "client-a-1", j2.generation_id, assigns)
     assert s1.error_code == tailbird_types.ERR_NONE
     assert s1.assignment.len() == 1
@@ -502,71 +503,6 @@ test "classic consumer groups join sync heartbeat offsets" {
     assert e.leave_group("g1", "client-b-2") == tailbird_types.ERR_UNKNOWN_MEMBER_ID
     assert e.leave_group("no-group", "x") == tailbird_types.ERR_UNKNOWN_MEMBER_ID
     assert e.join_group("", .None, "x", "h", 1, 1, "consumer", []).error_code == tailbird_types.ERR_INVALID_GROUP_ID
-}
-
-test "KIP-848 consumer group heartbeat range and uniform" {
-    let e = BrokerEngine.new()
-    let sub: Vec<TopicSubscription> = [TopicSubscription { topic: "t", partitions: 4 }]
-    let h1 = e.consumer_group_heartbeat("kg1", "m1", 0, "c1", "range", sub)
-    assert h1.error_code == tailbird_types.ERR_NONE
-    assert h1.member_id == "m1"
-    assert h1.member_epoch == 1
-    assert h1.assignment.len() == 4
-    assert h1.heartbeat_interval_ms == 5000
-
-    let h1b = e.consumer_group_heartbeat("kg1", "m1", 1, "c1", "range", [TopicSubscription { topic: "t", partitions: 4 }])
-    assert h1b.error_code == tailbird_types.ERR_NONE
-    assert h1b.member_epoch == 1
-    assert h1b.assignment.len() == 4
-
-    let h2 = e.consumer_group_heartbeat("kg1", "m2", 0, "c2", "range", [TopicSubscription { topic: "t", partitions: 4 }])
-    assert h2.error_code == tailbird_types.ERR_NONE
-    assert h2.member_epoch == 1
-    assert h2.assignment.len() == 2
-    assert h2.assignment[0].partition == 2
-    assert h2.assignment[1].partition == 3
-
-    let stale = e.consumer_group_heartbeat("kg1", "m1", 1, "c1", "range", [TopicSubscription { topic: "t", partitions: 4 }])
-    assert stale.error_code == tailbird_types.ERR_FENCED_MEMBER_EPOCH
-
-    let h1c = e.consumer_group_heartbeat("kg1", "m1", 2, "c1", "range", [TopicSubscription { topic: "t", partitions: 4 }])
-    assert h1c.error_code == tailbird_types.ERR_NONE
-    assert h1c.member_epoch == 2
-    assert h1c.assignment.len() == 2
-    assert h1c.assignment[0].partition == 0
-    assert h1c.assignment[1].partition == 1
-
-    assert e.consumer_group_leave("kg1", "m2") == tailbird_types.ERR_NONE
-    let h1d = e.consumer_group_heartbeat("kg1", "m1", 2, "c1", "range", [TopicSubscription { topic: "t", partitions: 4 }])
-    assert h1d.error_code == tailbird_types.ERR_FENCED_MEMBER_EPOCH
-    let h1e = e.consumer_group_heartbeat("kg1", "m1", 3, "c1", "range", [TopicSubscription { topic: "t", partitions: 4 }])
-    assert h1e.error_code == tailbird_types.ERR_NONE
-    assert h1e.assignment.len() == 4
-
-    let u1 = e.consumer_group_heartbeat("kg2", "a", 0, "ca", "uniform", [TopicSubscription { topic: "u", partitions: 5 }])
-    assert u1.error_code == tailbird_types.ERR_NONE
-    assert u1.member_epoch == 1
-    assert u1.assignment.len() == 5
-    let u2 = e.consumer_group_heartbeat("kg2", "b", 0, "cb", "uniform", [TopicSubscription { topic: "u", partitions: 5 }])
-    assert u2.error_code == tailbird_types.ERR_NONE
-    assert u2.member_epoch == 1
-    assert u2.assignment.len() == 2
-    assert u2.assignment[0].partition == 1
-    assert u2.assignment[1].partition == 3
-    let ua = e.consumer_group_heartbeat("kg2", "a", 2, "ca", "uniform", [TopicSubscription { topic: "u", partitions: 5 }])
-    assert ua.error_code == tailbird_types.ERR_NONE
-    assert ua.assignment.len() == 3
-    assert ua.assignment[0].partition == 0
-    assert ua.assignment[1].partition == 2
-    assert ua.assignment[2].partition == 4
-
-    assert e.consumer_group_heartbeat("", "m", 0, "", "range", []).error_code == tailbird_types.ERR_INVALID_GROUP_ID
-    assert e.consumer_group_heartbeat("kg3", "m", 5, "c", "range", []).error_code == tailbird_types.ERR_FENCED_MEMBER_EPOCH
-    let desc = e.describe_groups(["kg1"])
-    assert desc[0].error_code == tailbird_types.ERR_NONE
-    assert desc[0].member_count == 1
-    let all = e.list_groups()
-    assert all.len() == 2
 }
 
 test "share groups acquire accept release reject and dead letter" {
@@ -658,7 +594,7 @@ test "SASL PLAIN PBKDF2 and SCRAM-SHA-256" {
     assert auth.verify_plain("bob", "hunter2")
 
     let client_first_bare = "n=bob,r=clientnonce123"
-    let first = auth.scram_server_first("bob", "clientnonce123")
+    let first = auth.scram_server_first("bob", "clientnonce123", "of the server")
     assert first.error_code == tailbird_types.ERR_NONE
     assert first.iterations == 8
     assert first.salt.len() == 16
@@ -708,7 +644,7 @@ test "SASL PLAIN PBKDF2 and SCRAM-SHA-256" {
         proof: [1, 2, 3]
     })
     assert short.error_code == tailbird_types.ERR_SASL_AUTHENTICATION_FAILED
-    let missing = auth.scram_server_first("nobody", "n")
+    let missing = auth.scram_server_first("nobody", "n", "of the server")
     assert missing.error_code == tailbird_types.ERR_SASL_AUTHENTICATION_FAILED
 }
 
@@ -882,7 +818,7 @@ test "transactional LSO tracks oldest ongoing transaction" {
     assert ca.error_code == tailbird_types.ERR_NONE
     assert ca.control_offset == 2
     assert e.describe_topic("multi").partitions[0].last_stable_offset == 1
-    let rc1 = e.fetch("multi", 0, 0, 4096, 1)
+    let rc1 = t_committed(e, "multi", 0)
     assert rc1.batches.len() == 1
     assert rc1.batches[0].base_offset == 0
     assert rc1.last_stable_offset == 1
@@ -891,14 +827,14 @@ test "transactional LSO tracks oldest ongoing transaction" {
     assert ab.error_code == tailbird_types.ERR_NONE
     assert ab.control_offset == 3
     assert e.describe_topic("multi").partitions[0].last_stable_offset == 4
-    let rc2 = e.fetch("multi", 0, 0, 4096, 1)
+    let rc2 = t_committed(e, "multi", 0)
     assert rc2.batches.len() == 1
     assert rc2.batches[0].base_offset == 0
     assert rc2.aborted_transactions.len() == 1
     assert rc2.aborted_transactions[0].producer_id == ib.producer_id
     assert rc2.aborted_transactions[0].first_offset == 1
     assert rc2.aborted_transactions[0].last_offset == 1
-    let rc3 = e.fetch("multi", 0, 1, 4096, 1)
+    let rc3 = t_committed(e, "multi", 1)
     assert rc3.batches.len() == 0
     assert rc3.aborted_transactions.len() == 1
 }
@@ -1041,7 +977,7 @@ test "transaction multi abort sorting control batches and lso clamp" {
     assert t_read_u32_be(raw, 53) == 0xffffffff
     assert t_read_u32_be(raw, 57) == 1
     assert raw[69] == 0
-    let rc = e.fetch("tx", 0, 0, 4096, 1)
+    let rc = t_committed(e, "tx", 0)
     assert rc.batches.len() == 0
     assert rc.aborted_transactions.len() == 1
     assert rc.aborted_transactions[0].first_offset == 0
@@ -1058,7 +994,7 @@ test "transaction multi abort sorting control batches and lso clamp" {
     assert e2.produce("txs", 0, b, 1, ib.producer_id, ib.producer_epoch, 0, 10, 10, true).base_offset == 1
     assert e2.end_txn("tb", ib.producer_id, ib.producer_epoch, false).control_offset == 2
     assert e2.end_txn("ta", ia.producer_id, ia.producer_epoch, false).control_offset == 3
-    let rs = e2.fetch("txs", 0, 0, 4096, 1)
+    let rs = t_committed(e2, "txs", 0)
     assert rs.batches.len() == 0
     assert rs.aborted_transactions.len() == 2
     assert rs.aborted_transactions[0].producer_id == ia.producer_id
@@ -1079,7 +1015,7 @@ test "transaction multi abort sorting control batches and lso clamp" {
     assert craw.len() == 78
     assert craw[69] == 1
     assert t_read_u32_be(craw, 17) == std.hash.crc32c(craw[21..])
-    let crc = e3.fetch("txc", 0, 0, 4096, 1)
+    let crc = t_committed(e3, "txc", 0)
     assert crc.batches.len() == 1
     assert crc.batches[0].base_offset == 0
     assert crc.aborted_transactions.len() == 0
@@ -1096,7 +1032,7 @@ test "transaction multi abort sorting control batches and lso clamp" {
     let ld = e4.describe_topic("lso")
     assert ld.partitions[0].log_start_offset == 2
     assert ld.partitions[0].last_stable_offset == 2
-    let lf = e4.fetch("lso", 0, 2, 4096, 1)
+    let lf = t_committed(e4, "lso", 2)
     assert lf.error_code == tailbird_types.ERR_NONE
     assert lf.batches.len() == 0
     assert lf.last_stable_offset == 2
@@ -1128,7 +1064,7 @@ test "transaction init abort validations and offset maps" {
     assert ru.batches.len() == 2
     assert ru.batches[0].is_aborted
     assert ru.batches[1].is_control
-    let rc = e.fetch("tv", 0, 0, 4096, 1)
+    let rc = t_committed(e, "tv", 0)
     assert rc.batches.len() == 0
     assert rc.aborted_transactions.len() == 1
     assert rc.last_stable_offset == 2
@@ -1137,17 +1073,17 @@ test "transaction init abort validations and offset maps" {
     assert e.add_partitions_to_txn("ta", i2.producer_id, i2.producer_epoch, tps) == tailbird_types.ERR_NONE
     assert e.produce("tv", 0, b, 1, i2.producer_id, i2.producer_epoch, 0, 10, 10, true).base_offset == 2
     assert e.add_offsets_to_txn("ta", i2.producer_id, i2.producer_epoch, "", "tv", 0, 5) == tailbird_types.ERR_INVALID_GROUP_ID
-    assert e.txn_offset_commit("ta", i2.producer_id, i2.producer_epoch, "txng", "nope", 0, 5) == tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
-    assert e.txn_offset_commit("ta", i2.producer_id, i2.producer_epoch, "txng", "tv", 5, 5) == tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
-    assert e.txn_offset_commit("ta", i2.producer_id, i2.producer_epoch, "", "tv", 0, 5) == tailbird_types.ERR_INVALID_GROUP_ID
-    assert e.txn_offset_commit("ta", i2.producer_id, i2.producer_epoch, "txng", "tv", 0, 55) == tailbird_types.ERR_NONE
+    assert e.txn_offset_commit("ta", i2.producer_id, i2.producer_epoch, "txng", "nope", 0, 5, "") == tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+    assert e.txn_offset_commit("ta", i2.producer_id, i2.producer_epoch, "txng", "tv", 5, 5, "") == tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+    assert e.txn_offset_commit("ta", i2.producer_id, i2.producer_epoch, "", "tv", 0, 5, "") == tailbird_types.ERR_INVALID_GROUP_ID
+    assert e.txn_offset_commit("ta", i2.producer_id, i2.producer_epoch, "txng", "tv", 0, 55, "") == tailbird_types.ERR_NONE
     let end = e.end_txn("ta", i2.producer_id, i2.producer_epoch, true)
     assert end.error_code == tailbird_types.ERR_NONE
     assert end.control_offset == 3
     assert e.offset_fetch("txng", "tv", 0).offset == 55
 
     let i3 = e.init_producer_id(.Some("tb"), 60000, -1, -1)
-    assert e.end_txn("tb", i3.producer_id, i3.producer_epoch, true).error_code == tailbird_types.ERR_NONE
+    assert e.end_txn("tb", i3.producer_id, i3.producer_epoch, true).error_code == tailbird_types.ERR_INVALID_TXN_STATE
     let i4 = e.init_producer_id(.Some("tb"), 60000, -1, -1)
     assert i4.error_code == tailbird_types.ERR_NONE
     assert i4.producer_id == i3.producer_id
@@ -1180,16 +1116,17 @@ test "transaction init abort validations and offset maps" {
     assert !e.offset_fetch("missing", "oa", 0).found
 
     let it = e.init_producer_id(.Some("tm"), 60000, -1, -1)
-    assert e.txn_offset_commit("tm", it.producer_id, it.producer_epoch, "g1", "oa", 0, 100) == tailbird_types.ERR_NONE
-    assert e.txn_offset_commit("tm", it.producer_id, it.producer_epoch, "g2", "ob", 0, 200) == tailbird_types.ERR_NONE
     assert e.add_offsets_to_txn("tm", it.producer_id, it.producer_epoch, "g1", "", 0, -1) == tailbird_types.ERR_NONE
+    assert e.txn_offset_commit("tm", it.producer_id, it.producer_epoch, "g1", "oa", 0, 100, "") == tailbird_types.ERR_NONE
+    assert e.txn_offset_commit("tm", it.producer_id, it.producer_epoch, "g2", "ob", 0, 200, "") == tailbird_types.ERR_NONE
     assert e.end_txn("tm", it.producer_id, it.producer_epoch, true).error_code == tailbird_types.ERR_NONE
     assert e.offset_fetch("g1", "oa", 0).offset == 100
     assert e.offset_fetch("g2", "ob", 0).offset == 200
     assert e.offset_fetch("g1", "oa", 1).offset == 30
     assert e.offset_fetch("g1", "ob", 0).offset == 50
     let inab = e.init_producer_id(.Some("tn"), 60000, -1, -1)
-    assert e.txn_offset_commit("tn", inab.producer_id, inab.producer_epoch, "g1", "oa", 0, 999) == tailbird_types.ERR_NONE
+    assert e.add_offsets_to_txn("tn", inab.producer_id, inab.producer_epoch, "g1", "", 0, -1) == tailbird_types.ERR_NONE
+    assert e.txn_offset_commit("tn", inab.producer_id, inab.producer_epoch, "g1", "oa", 0, 999, "") == tailbird_types.ERR_NONE
     assert e.end_txn("tn", inab.producer_id, inab.producer_epoch, false).error_code == tailbird_types.ERR_NONE
     assert e.offset_fetch("g1", "oa", 0).offset == 100
 }
@@ -1308,7 +1245,7 @@ test "list offsets timestamp semantics and retention edge cases" {
     assert e7.produce("ra", 0, b, 1, -1, -1, -1, 2000, 2000, false).base_offset == 2
     assert e7.apply_retention("ra", 0, 2000) == 2
     assert e7.list_offsets("ra", 0, -2).offset == 2
-    let rf = e7.fetch("ra", 0, 2, 4096, 1)
+    let rf = t_committed(e7, "ra", 2)
     assert rf.batches.len() == 1
     assert rf.aborted_transactions.len() == 0
 }
@@ -1351,6 +1288,7 @@ test "classic group edge cases unknown members sync and leave index" {
         MemberAssignment { member_id: ja.member_id.clone(), topic: "sx", partitions: [0] },
         MemberAssignment { member_id: jb.member_id.clone(), topic: "sx", partitions: [1] },
     ]
+    assert e2.join_group("sg", .Some(ja.member_id.clone()), "ma", "h", 10000, 30000, "consumer", ["range"]).generation_id == 2
     let sl = e2.sync_group("sg", ja.member_id, jb.generation_id, assigns)
     assert sl.error_code == tailbird_types.ERR_NONE
     assert sl.assignment.len() == 1
@@ -1361,11 +1299,9 @@ test "classic group edge cases unknown members sync and leave index" {
     assert sf.assignment[0].partition == 1
     let clear = e2.sync_group("sg", ja.member_id, jb.generation_id, [])
     assert clear.error_code == tailbird_types.ERR_NONE
-    assert clear.assignment.len() == 0
-    assert e2.sync_group("sg", jb.member_id, jb.generation_id, []).assignment.len() == 0
-    let d2 = e2.describe_groups(["sg"])
-    assert d2[0].members[0].assignment.len() == 0
-    assert d2[0].members[1].assignment.len() == 0
+    // what was decided stays
+    assert clear.assignment.len() == 1
+    assert e2.sync_group("sg", jb.member_id, jb.generation_id, []).assignment.len() == 1
 
     let e3 = BrokerEngine.new()
     assert e3.create_topic(tailbird_types.TopicConfig { name: "lx" }) == tailbird_types.ERR_NONE
@@ -1384,66 +1320,13 @@ test "classic group edge cases unknown members sync and leave index" {
     assert e3.heartbeat("lg", "cc-3", 2) == 27i16
     assert e3.heartbeat("lg", "cb-2", 3) == tailbird_types.ERR_UNKNOWN_MEMBER_ID
     assert e3.leave_group("lg", "ca-1") == tailbird_types.ERR_NONE
-    assert e3.heartbeat("lg", "cc-3", 4) == 27i16
+    // the only one left has joined, so it can go on
+    assert e3.describe_groups(["lg"])[0].state == "CompletingRebalance"
     assert e3.leave_group("lg", "cc-3") == tailbird_types.ERR_NONE
     let empty = e3.describe_groups(["lg"])
     assert empty[0].state == "Empty"
     assert empty[0].member_count == 0
     assert e3.leave_group("lg", "cc-3") == tailbird_types.ERR_UNKNOWN_MEMBER_ID
-}
-
-test "KIP-848 group edge cases subscriptions leave and indexes" {
-    let e = BrokerEngine.new()
-    let sub1: Vec<TopicSubscription> = [
-        TopicSubscription { topic: "t", partitions: 4 },
-        TopicSubscription { topic: "u", partitions: 2 },
-    ]
-    let h1 = e.consumer_group_heartbeat("kg", "m1", 0, "c1", "range", sub1)
-    assert h1.error_code == tailbird_types.ERR_NONE
-    assert h1.member_epoch == 1
-    assert h1.assignment.len() == 6
-    let reordered: Vec<TopicSubscription> = [
-        TopicSubscription { topic: "u", partitions: 2 },
-        TopicSubscription { topic: "t", partitions: 4 },
-    ]
-    let h1b = e.consumer_group_heartbeat("kg", "m1", 1, "c1", "range", reordered)
-    assert h1b.error_code == tailbird_types.ERR_NONE
-    assert h1b.member_epoch == 1
-    assert h1b.assignment.len() == 6
-    let only_t: Vec<TopicSubscription> = [TopicSubscription { topic: "t", partitions: 4 }]
-    let h1c = e.consumer_group_heartbeat("kg", "m1", 1, "c1", "range", only_t)
-    assert h1c.error_code == tailbird_types.ERR_NONE
-    assert h1c.member_epoch == 2
-    assert h1c.assignment.len() == 4
-    let dup_sub: Vec<TopicSubscription> = [
-        TopicSubscription { topic: "t", partitions: 3 },
-        TopicSubscription { topic: "t", partitions: 3 },
-    ]
-    let d1 = e.consumer_group_heartbeat("kgd", "m", 0, "c", "range", dup_sub)
-    assert d1.error_code == tailbird_types.ERR_NONE
-    assert d1.assignment.len() == 3
-
-    let three: Vec<TopicSubscription> = [TopicSubscription { topic: "t", partitions: 6 }]
-    assert e.consumer_group_heartbeat("kg2", "a", 0, "ca", "range", three).member_epoch == 1
-    assert e.consumer_group_heartbeat("kg2", "b", 0, "cb", "range", three).member_epoch == 1
-    let g4 = e.consumer_group_heartbeat("kg2", "c", 0, "cc", "range", three)
-    assert g4.member_epoch == 1
-    assert g4.assignment.len() == 2
-    assert e.consumer_group_leave("kg2", "b") == tailbird_types.ERR_NONE
-    let ha = e.consumer_group_heartbeat("kg2", "a", 4, "ca", "range", three)
-    assert ha.error_code == tailbird_types.ERR_NONE
-    assert ha.member_epoch == 4
-    assert ha.assignment.len() == 3
-    let hc = e.consumer_group_heartbeat("kg2", "c", 2, "cc", "range", three)
-    assert hc.error_code == tailbird_types.ERR_NONE
-    assert hc.member_epoch == 2
-    assert hc.assignment.len() == 3
-    assert e.consumer_group_leave("kg2", "a") == tailbird_types.ERR_NONE
-    assert e.consumer_group_leave("kg2", "c") == tailbird_types.ERR_NONE
-    let desc = e.describe_groups(["kg2"])
-    assert desc[0].error_code == tailbird_types.ERR_NONE
-    assert desc[0].state == "Empty"
-    assert desc[0].member_count == 0
 }
 
 test "share fetch lso transaction filtering log start and payload" {
@@ -1783,11 +1666,11 @@ test "SASL SCRAM edge PBKDF2 vectors and quota hardening" {
     let auth = SaslAuth.new()
     assert !auth.add_user("", "x")
     assert auth.add_user("u", "p")
-    let empty = auth.scram_server_first("u", "")
+    let empty = auth.scram_server_first("u", "", "of the server")
     assert empty.error_code == tailbird_types.ERR_SASL_AUTHENTICATION_FAILED
     assert empty.salt.len() == 0
     assert empty.iterations == 0
-    let first = auth.scram_server_first("u", "cn")
+    let first = auth.scram_server_first("u", "cn", "of the server")
     assert first.error_code == tailbird_types.ERR_NONE
     assert first.server_first.starts_with("r=cn")
     let salt = t_bytes("salt")
@@ -1917,12 +1800,12 @@ test "produce max message bytes and retention bytes pruning" {
     assert e6.add_partitions_to_txn("rtt", i6.producer_id, i6.producer_epoch, tps) == tailbird_types.ERR_NONE
     assert e6.produce("rtx", 0, b, 1, i6.producer_id, i6.producer_epoch, 0, 10, 10, true).base_offset == 0
     assert e6.end_txn("rtt", i6.producer_id, i6.producer_epoch, false).control_offset == 1
-    assert e6.fetch("rtx", 0, 0, 4096, 1).aborted_transactions.len() == 1
+    assert t_committed(e6, "rtx", 0).aborted_transactions.len() == 1
     let n6 = e6.produce("rtx", 0, b, 1, -1, -1, -1, 20, 20, false)
     assert n6.base_offset == 2
     assert n6.log_start_offset == 1
     assert e6.list_offsets("rtx", 0, -2).offset == 1
-    let rc6 = e6.fetch("rtx", 0, 1, 4096, 1)
+    let rc6 = t_committed(e6, "rtx", 1)
     assert rc6.error_code == tailbird_types.ERR_NONE
     assert rc6.batches.len() == 1
     assert rc6.batches[0].base_offset == 2
@@ -2030,8 +1913,8 @@ test "transaction offset group lifecycle negative offsets and topic delete clean
     let i = e.init_producer_id(.Some("toxid"), 60000, -1, -1)
     let tps: Vec<tailbird_types.TopicPartition> = [t_partition("tox", 0)]
     assert e.add_partitions_to_txn("toxid", i.producer_id, i.producer_epoch, tps) == tailbird_types.ERR_NONE
-    assert e.txn_offset_commit("toxid", i.producer_id, i.producer_epoch, "tg", "tox", 0, -1) == tailbird_types.ERR_OFFSET_OUT_OF_RANGE
-    assert e.txn_offset_commit("toxid", i.producer_id, i.producer_epoch, "tg", "tox", 0, 25) == tailbird_types.ERR_NONE
+    assert e.txn_offset_commit("toxid", i.producer_id, i.producer_epoch, "tg", "tox", 0, -1, "") == tailbird_types.ERR_OFFSET_OUT_OF_RANGE
+    assert e.txn_offset_commit("toxid", i.producer_id, i.producer_epoch, "tg", "tox", 0, 25, "") == tailbird_types.ERR_NONE
     assert e.add_offsets_to_txn("toxid", i.producer_id, i.producer_epoch, "tneg", "tox", 0, -5) == tailbird_types.ERR_NONE
     assert e.produce("tox", 0, b, 1, i.producer_id, i.producer_epoch, 0, 10, 10, true).base_offset == 0
     let end = e.end_txn("toxid", i.producer_id, i.producer_epoch, true)
@@ -2052,7 +1935,7 @@ test "transaction offset group lifecycle negative offsets and topic delete clean
     let dtps: Vec<tailbird_types.TopicPartition> = [t_partition("dtx", 0)]
     assert e.add_partitions_to_txn("dtxt", j.producer_id, j.producer_epoch, dtps) == tailbird_types.ERR_NONE
     assert e.produce("dtx", 0, b, 1, j.producer_id, j.producer_epoch, 0, 10, 10, true).base_offset == 0
-    assert e.txn_offset_commit("dtxt", j.producer_id, j.producer_epoch, "deadg", "dtx", 0, 9) == tailbird_types.ERR_NONE
+    assert e.txn_offset_commit("dtxt", j.producer_id, j.producer_epoch, "deadg", "dtx", 0, 9, "") == tailbird_types.ERR_NONE
     assert e.delete_topic("dtx") == tailbird_types.ERR_NONE
     assert e.create_topic(tailbird_types.TopicConfig { name: "dtx", partitions: 1 }) == tailbird_types.ERR_NONE
     let de = e.end_txn("dtxt", j.producer_id, j.producer_epoch, true)
@@ -2072,6 +1955,7 @@ test "classic group duplicate assignments leave clearing and negative offset com
         MemberAssignment { member_id: a.member_id.clone(), topic: "cgz", partitions: [1] },
         MemberAssignment { member_id: b.member_id.clone(), topic: "cgz", partitions: [0, 1] },
     ]
+    assert e.join_group("gz", .Some(a.member_id.clone()), "a", "h", 10000, 30000, "consumer", ["range"]).generation_id == 2
     let sa = e.sync_group("gz", a.member_id, b.generation_id, assigns)
     assert sa.error_code == tailbird_types.ERR_NONE
     assert sa.assignment.len() == 2
@@ -2268,6 +2152,8 @@ test "broker transaction describe and list" {
     assert ib.error_code == tailbird_types.ERR_NONE
     let parts: Vec<tailbird_types.TopicPartition> = [t_partition("txn", 0), t_partition("txn", 1)]
     assert e.add_partitions_to_txn("tid-a", ia.producer_id, ia.producer_epoch, parts) == tailbird_types.ERR_NONE
+    assert e.describe_transactions(["tid-b"])[0].state == "Empty"
+    assert e.add_offsets_to_txn("tid-b", ib.producer_id, ib.producer_epoch, "g", "", 0, -1) == tailbird_types.ERR_NONE
 
     let desc = e.describe_transactions(["tid-a", "tid-b", "missing"])
     assert desc.len() == 3
@@ -2650,6 +2536,9 @@ test "sync group follower waits for leader in new generation" {
         MemberAssignment { member_id: "leader-1", topic: "race", partitions: [0] },
         MemberAssignment { member_id: "follower-2", topic: "race", partitions: [1] },
     ]
+    assert e.sync_group("rg", "leader-1", j2.generation_id, assigns).error_code == 27i16
+    assert e.join_group("rg", .Some("leader-1"), "leader", "h1", 10000, 30000, "consumer", ["range"]).generation_id == 2
+    assert e.sync_waits("rg", "follower-2", 2) && !e.sync_waits("rg", "leader-1", 2)
     let leader = e.sync_group("rg", "leader-1", j2.generation_id, assigns)
     assert leader.error_code == tailbird_types.ERR_NONE
     assert leader.assignment.len() == 1
@@ -2668,6 +2557,7 @@ test "sync group follower waits for leader in new generation" {
         MemberAssignment { member_id: "leader-1", topic: "race", partitions: [0] },
         MemberAssignment { member_id: "follower-2", topic: "race", partitions: [1] },
     ]
+    for id in ["leader-1", "follower-2"] { assert e.join_group("rg", .Some(id.clone()), "c", "h", 10000, 30000, "consumer", ["range"]).generation_id == 3 }
     let leader3 = e.sync_group("rg", "leader-1", j3.generation_id, assigns3)
     assert leader3.error_code == tailbird_types.ERR_NONE
     let follower3 = e.sync_group("rg", "follower-2", j3.generation_id, [])
@@ -2684,8 +2574,8 @@ test "sync group follower waits for leader in new generation" {
         MemberAssignment { member_id: "follower-2", topic: "race", partitions: [1] },
     ]
     let weird = e.sync_group("rg", "follower-2", j4.generation_id, nonempty_early)
-    assert weird.error_code == tailbird_types.ERR_NONE
-    assert weird.assignment.len() == 0
+    assert weird.error_code == 27i16
+    for id in ["leader-1", "follower-2", "third-3"] { assert e.join_group("rg", .Some(id.clone()), "c", "h", 10000, 30000, "consumer", ["range"]).generation_id == 4 }
     let l4 = e.sync_group("rg", "leader-1", j4.generation_id, [])
     assert l4.error_code == tailbird_types.ERR_NONE
     let f4 = e.sync_group("rg", "follower-2", j4.generation_id, [])

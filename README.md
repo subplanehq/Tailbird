@@ -16,7 +16,7 @@
 <hr>
 
 tailbird is a message broker that speaks Kafka's own protocol. You start one
-2 MB program, point the Kafka clients and tools you already have at it, and
+4 MB program, point the Kafka clients and tools you already have at it, and
 send and read messages. There is no JVM, no second service to run and nothing
 to configure first. A web console, metrics and a schema registry are in the
 same program.
@@ -31,15 +31,15 @@ can't afford to lose. [Status](#status) lists the limits.
 
 | Capability | What it gives you |
 |---|---|
-| **Kafka protocol** | Produce, fetch, topics, configs and admin requests: 66 kinds of request in all. Existing clients connect without a plugin. |
-| **Consumer groups** | Members share partitions and commit their offsets. Share groups are there too. |
+| **Kafka protocol** | Produce, fetch, topics, configs and admin requests: 68 kinds of request in all. Existing clients connect without a plugin. |
+| **Consumer groups** | Members share partitions and commit their offsets. Share groups are there too, and the groups of Kafka Streams. |
 | **Transactions** | Idempotent producers, commit and abort, and reads that skip what was aborted. |
 | **Compression** | gzip, snappy, lz4 and zstd batches are stored and returned as they were sent. |
 | **Access control** | SASL logins with PLAIN and SCRAM-SHA-256, access rules (ACLs) as in Kafka, administrators, and client quotas. |
 | **Several servers** | Three servers keep the same log with Raft. If one stops, the others go on, and nothing confirmed is lost. |
 | **No disks** | With `--bucket`, everything is in object storage. Clients can use any server, every server uploads what it gets, and one that dies takes nothing with it. |
 | **Compacted topics** | With `--bucket`, a topic can keep only the last message of every key. |
-| **Encryption** | TLS 1.3 for Kafka clients, the console and the APIs. With `--encrypt`, the store encrypts what is in the bucket. |
+| **Encryption** | TLS 1.3 for Kafka clients, the console and the APIs, with certificates for clients if you want. With `--encrypt`, the store encrypts what is in the bucket. |
 | **Schema registry** | Register schemas and check their compatibility over HTTP, on the same port as the console. |
 | **Console and metrics** | A web console at `/` and Prometheus metrics at `/metrics`. |
 | **Fault simulator** | `tailbird sim` runs random faults against a model of the design and looks for lost data. |
@@ -54,10 +54,20 @@ can't afford to lose. [Status](#status) lists the limits.
 
 ## How to use it
 
-tailbird usually runs as one server with two ports: 9092 for Kafka clients and 8080
-for HTTP. It needs Blood 0.0.26 to build.
+tailbird usually runs as one server with two ports: 9092 for Kafka clients and
+8080 for HTTP.
 
-**1. Build it:**
+**1. Get it.** The [releases](https://github.com/subplanehq/Tailbird/releases) have
+it for `linux-x86_64`, `linux-arm64` and `macos-arm64`, with `SHA256SUMS` to
+compare. It is one file that needs nothing but the system: macOS 15, or a Linux
+with glibc 2.34, such as Ubuntu 22.04, or newer. On x86-64 the processor has to
+know AVX2 (x86-64-v3), and on arm64 Linux the dot product instructions of Armv8.2:
+
+```sh
+curl -fsSL https://github.com/subplanehq/Tailbird/releases/download/v0.1.0/tailbird-0.1.0-linux-x86_64.tar.gz | tar xz --strip-components 1
+```
+
+Or build it, with Blood 0.0.26:
 
 ```sh
 blood build tailbird_server.main --release -o tailbird
@@ -114,6 +124,16 @@ openssl req -x509 -nodes -newkey rsa:2048 -keyout key.pem -out cert.pem -days 30
   -subj /CN=localhost -addext subjectAltName=DNS:localhost -addext basicConstraints=critical,CA:FALSE
 ```
 
+Once a new certificate and its key are in these files, new connections use
+them within a few seconds, without a restart.
+
+With `--tls-client-ca FILE`, clients of both ports need a certificate, too,
+from one of the authorities in that file. It is then their login, as in Kafka:
+the user in a rule or in `--admin` is its subject, such as
+`User:CN=ada,O=Example`. With `--require-auth` as well, a client needs both,
+and is the user it logs in as. A certificate counts until it runs out: lists of
+withdrawn ones aren't read.
+
 ### Everything in a bucket
 
 This needs a store that speaks S3 and refuses to overwrite an object when asked
@@ -136,7 +156,10 @@ The servers find each other through the bucket. Start more or stop some at any
 time. All of them take reads and writes. One, the leader, puts the writes in
 order, and another takes its place when it dies. When there is much to write,
 every server uploads what its own clients send, and the leader only notes where
-it is. A message is confirmed once it is in the bucket.
+it is. That takes it little: on one processor of a laptop, it kept up with 805
+MB/s that two others took, busy for about a quarter of the time, and with the
+39,000 messages a second of 400 clients at three others, busy for about half of
+it. A message is confirmed once it is in the bucket.
 
 s0 answers within milliseconds, so there is no reason to gather messages first:
 `--flush-ms 0`. Stores that take longer, or charge for each request, do better
@@ -205,7 +228,9 @@ new one answers with 200: until then it lacks messages that it once confirmed.
 Not without a leader: one server puts all writes in order. With `--bucket`, the
 others share the uploads, the reads and the connections; in a cluster with
 disks, the leader does all of it. Not ready for the open internet: see its
-[limits](#status). No Kafka Connect and no Kafka Streams server parts.
+[limits](#status). Not a replacement for Kafka Connect either: its workers, and
+Kafka Streams programs, run on their own as always, and use tailbird as their
+broker.
 
 ## Status
 
@@ -214,10 +239,10 @@ v0.1 is a preview. Known limits:
 - **By default a restart starts empty.** Messages are kept in files in the data folder, which the system deletes when the server stops.
 - **`--durable` is new.** Servers of a cluster always work this way. It syncs each message to disk before confirming it. If a write to disk fails, the server stops.
 - **`--durable` uses more CPU.** While a sync runs, the server's threads check for its end instead of sleeping, for up to 3 ms at a time.
-- **With `--durable`, `journal.log` only grows.** Deleting messages doesn't make it smaller, and a start reads all of it.
-- **The TLS code has had no security audit.** It is [Blood's own](https://github.com/anomalyco/blood/tree/dev/pkg/tls), and its authors call it early. For the open internet, put a proxy you trust in front. It has no client certificates, and a new certificate needs a restart.
+- **In a cluster with disks, `journal.log` only grows.** Deleting messages doesn't make it smaller, and a start reads all of it. The log of a single server with `--durable` shrinks, and so does a bucket.
+- **The TLS code has had no security audit.** It is [Blood's own](https://github.com/anomalyco/blood/tree/dev/pkg/tls), whose authors call it early, with [certificates for clients added](crates/tls). [Our tests attack it](tests/tls_attack_test.py), which doesn't replace an audit by others. For the open internet, put a proxy you trust in front.
 - **Without `--admin` and without rules, a login gives full control.** Rules for one address don't open the HTTP side, only rules for all addresses do.
-- **Clusters are new.** The list of servers is fixed when they start. The encryption between the servers has had no security audit.
+- **Clusters are new.** The list of servers is fixed when they start. The encryption between the servers has had no security audit. Its secret has to be random, like in the example: one that a person made up can be guessed.
 - **`--bucket` is new.** It was tested with s0 and a simulated store, not with S3 on AWS. s0 ran as three processes on one computer while they, and the servers of tailbird, were killed at random.
 - **Whoever may read objects in the bucket can read everything in it**, including the secret with which the servers know each other, also with `--encrypt`: that protects the disks of the store.
 - **With `--bucket`, every server keeps an index of all batches in memory.** Small ones that follow each other are joined during clean-ups, in topics that aren't compacted, so the index shrinks for messages that are older.

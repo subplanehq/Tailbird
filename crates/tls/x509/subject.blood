@@ -1,0 +1,121 @@
+/// The subject of a certificate as text, for a server that knows its clients by their certificates.
+/// This file isn't part of Blood's own package.
+namespace tls
+
+/// The attributes that RFC 2253 has a keyword for, by the last bytes of their OID.
+priv fn x509_subject_key(oid: [u8]) -> str {
+    if oid.len == 3 && oid[0] == 0x55 && oid[1] == 0x04 {
+        return match oid[2] {
+            0x03 => "CN"
+            0x06 => "C"
+            0x07 => "L"
+            0x08 => "ST"
+            0x09 => "STREET"
+            0x0a => "O"
+            0x0b => "OU"
+            _ => ""
+        }
+    }
+    // 0.9.2342.19200300.100.1.
+    let pilot: [u8; 9] = [0x09, 0x92, 0x26, 0x89, 0x93, 0xf2, 0x2c, 0x64, 0x01]
+    if oid.len == 10 && std.bytes.eq(oid[0..9], pilot) {
+        if oid[9] == 1 { return "UID" }
+        if oid[9] == 25 { return "DC" }
+    }
+    ""
+}
+
+priv fn x509_push_oid(oid: [u8], mut out: std.bytes.Bytes) {
+    let value: u64 = 0
+    let first = true
+    for b in oid {
+        // an arc that long names nothing real, and only has to differ from the others
+        value = ((value & 0x00ff_ffff_ffff_ffff) << 7) | (b & 0x7f).to_u64()
+        if b & 0x80 != 0 { continue }
+        if first {
+            let top: u64 = if value < 40 { 0 } else if value < 80 { 1 } else { 2 }
+            out.push_u64(top)
+            out.push_byte('.')
+            out.push_u64(value - top * 40)
+            first = false
+        } else {
+            out.push_byte('.')
+            out.push_u64(value)
+        }
+        value = 0
+    }
+}
+
+priv const SUBJECT_HEX: str = "0123456789abcdef"
+
+/// The value as RFC 2253 §2.4 writes it, or the whole DER of it in hex if it is no text.
+priv fn x509_push_value(tag: u8, whole: [u8], body: [u8], named: bool, mut out: std.bytes.Bytes) {
+    let is_text = tag == DER_UTF8_STRING || tag == DER_PRINTABLE_STRING || tag == DER_IA5_STRING || tag == DER_NUMERIC_STRING || tag == DER_VISIBLE_STRING
+    if !named || !is_text || !std.bytes.is_valid_utf8_range(body, 0, body.len) {
+        out.push_byte('#')
+        for b in whole {
+            out.push_byte(SUBJECT_HEX.byte((b >> 4).to_u64()))
+            out.push_byte(SUBJECT_HEX.byte((b & 15).to_u64()))
+        }
+        return
+    }
+    let first: u64 = 0
+    while first < body.len && body[first] == ' ' { first += 1 }
+    let last: u64 = body.len
+    while last > first && body[last - 1] == ' ' { last -= 1 }
+    for i in 0..body.len {
+        let b = body[i]
+        if b < 0x20 || b == 0x7f {
+            out.push_byte('\\')
+            out.push_byte(SUBJECT_HEX.byte((b >> 4).to_u64()))
+            out.push_byte(SUBJECT_HEX.byte((b & 15).to_u64()))
+            continue
+        }
+        let special = b == ',' || b == '=' || b == '+' || b == '<' || b == '>' || b == '#' || b == ';' || b == '"' || b == '\\'
+        if special || (b == ' ' && (i < first || i >= last)) { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+}
+
+/// A Name as RFC 2253 writes it, last part first, such as `CN=alice,O=Example`: what Java, and so
+/// Kafka, calls a client with this certificate. Two names that differ never get the same text.
+pub fn x509_subject_text(name: [u8]) -> str fails { BadDer } {
+    if name.len > 0xffffffff { fail BadDer { at: 0 } }
+    let r: DerReader = DerReader.new(name)
+    let top: DerReader = r.enter(r.expect(name, DER_SEQUENCE)?)?
+    let parts: Vec<std.bytes.Bytes> = []
+    while !top.done() {
+        let set: DerReader = top.enter(top.expect(name, DER_SET)?)?
+        let part = std.bytes.Bytes.new()
+        while !set.done() {
+            let pair: DerReader = set.enter(set.expect(name, DER_SEQUENCE)?)?
+            let oid: [u8] = span_bytes(name, der_oid(name, pair.expect(name, DER_OID)?)?)
+            let value: DerItem = pair.next(name)?
+            pair.finish()?
+            if part.len() > 0 { part.push_byte('+') }
+            let key = x509_subject_key(oid)
+            if key.is_empty() { x509_push_oid(oid, mut part) } else { part.push_str(key) }
+            part.push_byte('=')
+            x509_push_value(value.tag, span_bytes(name, value.whole), span_bytes(name, value.body), !key.is_empty(), mut part)
+        }
+        parts.push(part)
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..parts.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_bytes(parts[parts.len() - 1 - i].view_of())
+    }
+    try { std.text.from_utf8_slice(out.view_of())?.clone() } catch { std.Malformed => fail BadDer { at: 0 } }
+}
+
+test "a subject is written like Java writes it" {
+    // O="Acme, Inc.", CN=" a#b", and an e-mail address
+    let name: Vec<u8> = [
+        0x30, 0x3a,
+        0x31, 0x13, 0x30, 0x11, 0x06, 0x03, 0x55, 0x04, 0x0a, 0x0c, 0x0a, 'A', 'c', 'm', 'e', ',', ' ', 'I', 'n', 'c', '.',
+        0x31, 0x0d, 0x30, 0x0b, 0x06, 0x03, 0x55, 0x04, 0x03, 0x13, 0x04, ' ', 'a', '#', 'b',
+        0x31, 0x14, 0x30, 0x12, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x01, 0x16, 0x05, 'x', '@', 'y', '.', 'z',
+    ]
+    let text = try { x509_subject_text(name.view_of())? } catch { _ => "broken" }
+    assert text == "1.2.840.113549.1.9.1=#16057840792e7a,CN=\\ a\\#b,O=Acme\\, Inc."
+}

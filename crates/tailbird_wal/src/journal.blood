@@ -1,7 +1,7 @@
 namespace tailbird_wal
 
-/// The journal is one file of frames that only grows. A frame's `lsn` is its place in the file, and
-/// `flushed` is how much of the file was safely on disk when the frame was written.
+/// A journal is a file of frames, to which more are added at its end. A frame's `lsn` is its place in
+/// the file, and `flushed` is how much of the file was safely on disk when the frame was written.
 pub const JOURNAL_FILE: str = "journal.log"
 
 pub struct JournalEnd {
@@ -17,6 +17,8 @@ pub linear struct JournalReader {
     pub end: JournalEnd
     /// The term of the last entry read.
     pub term: u64
+    /// Whether another file follows, so that a crash can't have cut this one short.
+    priv whole: bool
 }
 
 /// One entry to save, in two parts, so that a message is not copied just to be put after its header.
@@ -110,6 +112,16 @@ pub fn JournalWriter.after(r: JournalReader) -> JournalWriter needs { std.sys.Fs
     JournalWriter { fd, path: r.path.clone(), end: JournalEnd { lsn: r.end.lsn, count: r.end.count }, zeroed: Zeroed { end: r.size, step: MIN_ZEROS } }
 }
 
+/// Starts the empty file `path`, which is open as `fd`.
+pub fn JournalWriter.begin(fd: i32, path: str) -> JournalWriter {
+    JournalWriter { fd, path: path.clone(), end: JournalEnd { lsn: 0, count: 0 }, zeroed: Zeroed { end: 0, step: MIN_ZEROS } }
+}
+
+/// Gives back what was only filled with zeros. For a file to which nothing is added any more.
+pub fn JournalWriter.trim(mut w: JournalWriter) needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.cut(JournalEnd { lsn: w.end.lsn, count: w.end.count })?
+}
+
 pub fn JournalWriter.fd(w: JournalWriter) -> i32 { w.fd }
 
 pub fn JournalWriter.end(w: JournalWriter) -> u64 { w.end.lsn }
@@ -144,15 +156,19 @@ pub fn journal_create(dir: str, entries: Vec<JournalEntry>) needs { std.sys.Fs }
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
 }
 
-pub fn JournalReader.open(path: str) -> JournalReader needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn JournalReader.open(path: str) -> JournalReader needs { std.sys.Fs } fails { std.sys.IoError } { JournalReader.open_at(path, 0, false)? }
+
+/// Reads from `at` on, the end of an entry. With `whole`, anything that isn't an entry is damage.
+pub fn JournalReader.open_at(path: str, at: u64, whole: bool) -> JournalReader needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .ReadWrite)?
     errdefer std.sys.Fs.close_quiet(move fd)
     let size = std.sys.Fs.size(fd)?
-    JournalReader { fd, path: path.clone(), size, end: JournalEnd { lsn: 0, count: 0 }, term: 0 }
+    if at > size { fail std.sys.io(.Invalid, path) }
+    JournalReader { fd, path: path.clone(), size, end: JournalEnd { lsn: at, count: 0 }, term: 0, whole }
 }
 
 pub fn JournalReader.close(move r: JournalReader) needs { std.sys.Fs } {
-    let JournalReader { fd, path: _, size: _, end: _, term: _ } = move r
+    let JournalReader { fd, path: _, size: _, end: _, term: _, whole: _ } = move r
     std.sys.Fs.close_quiet(move fd)
 }
 
@@ -187,7 +203,7 @@ pub fn JournalReader.next(mut r: JournalReader) -> Option<Vec<u8>> needs { std.s
         }
     }
     if only_zeros(r, pos)? { return .None }
-    if confirmed_later(r, pos)? { fail std.sys.io(.Invalid, r.path) }
+    if r.whole || confirmed_later(r, pos)? { fail std.sys.io(.Invalid, r.path) }
     std.sys.Fs.truncate(r.fd, pos)?
     std.sys.Fs.sync(r.fd, .Stable)?
     r.size = pos

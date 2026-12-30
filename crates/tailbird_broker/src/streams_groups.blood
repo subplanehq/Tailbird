@@ -1,0 +1,151 @@
+namespace tailbird_broker
+
+// What a Kafka Streams application consists of. It tells the server, which creates the topics it needs
+// and works out how many tasks there are.
+
+@derive(Eq, Show)
+pub struct StreamsTopic {
+    pub name: str
+    /// 0 if the server shall decide.
+    pub partitions: i32
+    pub replication_factor: i16 = 0
+    pub configs: Vec<(str, str)> = []
+}
+
+@derive(Eq, Show)
+pub struct Subtopology {
+    pub id: str
+    pub sources: Vec<str>
+    pub changelogs: Vec<StreamsTopic> = []
+    /// Topics it writes to for another subtopology, and ones it reads from another.
+    pub sinks: Vec<str> = []
+    pub repartitions: Vec<StreamsTopic> = []
+    /// Topics that need the same number of partitions.
+    pub together: Vec<Vec<str>> = []
+}
+
+@derive(Eq, Show)
+pub struct StreamsTopology {
+    pub epoch: i32
+    pub subtopologies: Vec<Subtopology>
+}
+
+/// What a topology means with the topics there are.
+pub struct StreamsPlan {
+    /// What keeps it from running: a number and an explanation, as in the protocol.
+    pub trouble: Option<(i8, str)> = .None
+    /// Topics to create, with all numbers filled in.
+    pub create: Vec<StreamsTopic> = []
+    /// How many tasks each subtopology has.
+    pub tasks: Vec<TopicSubscription> = []
+}
+
+const MISSING_SOURCE_TOPICS: i8 = 1
+const INCORRECTLY_PARTITIONED_TOPICS: i8 = 2
+
+priv fn BrokerEngine.partitions_of(e: BrokerEngine, topic: str) -> i32 {
+    if e.topics.get_view_str(topic) is .Some(t) { t.config.partitions } else { 0 }
+}
+
+priv fn named(topics: Vec<str>) -> str {
+    let out: str = ""
+    for t in topics { out = if out.len() == 0 { t.clone() } else { "$out, $t" } }
+    out
+}
+
+/// The most partitions of what it reads, or 0 while one of them isn't known.
+priv fn Subtopology.width(s: Subtopology, known: Map<str, i32>) -> i32 {
+    let most: i32 = 0
+    for t in s.sources {
+        let n = known.get_cloned_str(t) ?? 0
+        if n == 0 { return 0 }
+        most = std.num.max(most, n)
+    }
+    for t in s.repartitions {
+        let n = known.get_cloned_str(t.name) ?? 0
+        if n == 0 { return 0 }
+        most = std.num.max(most, n)
+    }
+    most
+}
+
+pub fn BrokerEngine.plan_streams(e: BrokerEngine, t: StreamsTopology) -> StreamsPlan {
+    let known: Map<str, i32> = Map.new()
+    let missing: Vec<str> = []
+    let ours: Map<str, bool> = Map.new()
+    for s in t.subtopologies { for r in s.repartitions { ours.insert(r.name.clone(), true) } }
+    for s in t.subtopologies {
+        for r in s.repartitions {
+            let n = e.partitions_of(r.name)
+            if n == 0 { n = r.partitions }
+            if n > 0 { known.insert(r.name.clone(), n) }
+        }
+        for name in s.sources {
+            if ours.contains_str(name) { continue }
+            let n = e.partitions_of(name)
+            if n > 0 { known.insert(name.clone(), n) } else if !missing.contains(name) { missing.push(name.clone()) }
+        }
+    }
+    if missing.len() > 0 { return StreamsPlan { trouble: .Some((MISSING_SOURCE_TOPICS, "Source topics ${named(missing)} are missing.")) } }
+    // a topic between two subtopologies is as wide as the ones that write to it, and as what it is joined with
+    for _ in 0..=t.subtopologies.len() {
+        for s in t.subtopologies {
+            for r in s.repartitions {
+                if known.contains_str(r.name) { continue }
+                let most: i32 = 0
+                let sure = true
+                for w in t.subtopologies {
+                    if !w.sinks.contains(r.name) { continue }
+                    let n = w.width(known)
+                    sure = sure && n > 0
+                    most = std.num.max(most, n)
+                }
+                if !sure || most == 0 { continue }
+                for group in s.together {
+                    if !group.contains(r.name) { continue }
+                    let fixed: i32 = 0
+                    for other in group { if known.get_cloned_str(other) is .Some(n) { fixed = std.num.max(fixed, n) } }
+                    if fixed > 0 { most = fixed }
+                }
+                known.insert(r.name.clone(), most)
+            }
+        }
+    }
+    let out = StreamsPlan {}
+    for s in t.subtopologies {
+        for group in s.together {
+            for name in group {
+                if known.get_cloned_str(name) != known.get_cloned_str(group[0]) {
+                    return StreamsPlan { trouble: .Some((INCORRECTLY_PARTITIONED_TOPICS, "The topics ${named(group)} need the same number of partitions.")) }
+                }
+            }
+        }
+        let width = s.width(known)
+        if width == 0 { return StreamsPlan { trouble: .Some((INCORRECTLY_PARTITIONED_TOPICS, "The number of partitions for subtopology ${s.id} can't be worked out.")) } }
+        out.tasks.push(TopicSubscription { topic: s.id.clone(), partitions: width })
+        for r in s.repartitions {
+            if e.partitions_of(r.name) == 0 { out.create.push(StreamsTopic { partitions: known.get_cloned_str(r.name) ?? 1, ..r.clone() }) }
+        }
+        for c in s.changelogs {
+            let n = e.partitions_of(c.name)
+            if n == 0 { out.create.push(StreamsTopic { partitions: width, ..c.clone() }) } else if n != width {
+                return StreamsPlan { trouble: .Some((INCORRECTLY_PARTITIONED_TOPICS, "The topic ${c.name} has $n partitions, but there are $width tasks.")) }
+            }
+        }
+    }
+    out
+}
+
+/// The partitions that tasks read.
+pub fn KipGroup.task_partitions(g: KipGroup, tasks: Vec<tailbird_types.TopicPartition>) -> Vec<tailbird_types.TopicPartition> {
+    let out: Vec<tailbird_types.TopicPartition> = []
+    let .Some(t) = g.topology else { return out }
+    for u in tasks {
+        for s in t.subtopologies {
+            if s.id != u.topic { continue }
+            for name in s.sources { out.push(tailbird_types.TopicPartition { topic: name.clone(), partition: u.partition }) }
+            for r in s.repartitions { out.push(tailbird_types.TopicPartition { topic: r.name.clone(), partition: u.partition }) }
+        }
+    }
+    out
+}

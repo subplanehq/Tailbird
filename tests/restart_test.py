@@ -9,6 +9,24 @@ binary = sys.argv[4] if len(sys.argv) > 4 else pathlib.Path(__file__).resolve().
 started = []
 
 
+def committed_records(data, cancelled):
+    """What Kafka's clients make of an answer: a cancelled transaction lasts until its end, which is in there, too. Also where to read on."""
+    out, skip, waiting, after = [], set(), sorted(cancelled, key=lambda c: c[1]), None
+    while data:
+        size = 12 + int.from_bytes(data[8:12], "big")
+        base, delta, producer = int.from_bytes(data[:8], "big"), int.from_bytes(data[23:27], "big"), int.from_bytes(data[43:51], "big")
+        after = base + delta + 1
+        while waiting and waiting[0][1] < after:
+            skip.add(waiting.pop(0)[0])
+        if data[22] & 0x20:
+            if data[69] == 0:
+                skip.discard(producer)
+        elif not data[22] & 0x10 or producer not in skip:
+            out += decode_record_batches(data[:size])
+        data = data[size:]
+    return out, after
+
+
 class Server:
     def __init__(self, name, *flags, file_limit=None):
         limit = (lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))) if file_limit else None
@@ -56,20 +74,22 @@ class Server:
         return part["base_offset"]
 
     def read(self, topic, limit=1 << 30, start=0):
-        """Every (offset, value) from `start` on until `limit`, and the producers of cancelled transactions."""
-        out, cancelled = [], set()
+        """Every committed (offset, value) from `start` on until `limit`, and the producers of cancelled transactions."""
+        out, everybody, at = [], set(), start
         while True:
-            body = encode_fetch_request(topic, 0, out[-1][0] + 1 if out else start, max_wait_ms=0, max_bytes=8 << 20, partition_max_bytes=8 << 20)
+            body = encode_fetch_request(topic, 0, at, max_wait_ms=0, max_bytes=8 << 20, partition_max_bytes=8 << 20)
             body = body[:17] + b"\1" + body[18:]  # read only what was committed
             (part,) = self.ask(API_FETCH, 12, body, parse_fetch_response)["responses"][0]["partitions"]
             assert part["error_code"] == 0, part
-            cancelled |= {(a["producer_id"], a["first_offset"]) for a in part["aborted_transactions"] or []}
-            new = [(o, v) for o, _, v in decode_record_batches(part["records"] or b"") if not out or o > out[-1][0]]
-            if not new:
-                return out, cancelled
-            out += new
+            cancelled = [(a["producer_id"], a["first_offset"]) for a in part["aborted_transactions"] or []]
+            everybody |= set(cancelled)
+            records, after = committed_records(part["records"] or b"", cancelled)
+            if after is None or after <= at:
+                return out, everybody
+            out += [(o, v) for o, _, v in records if o >= at]
+            at = after
             if len(out) >= limit:
-                return out, cancelled
+                return out, everybody
 
     def producer(self, name=None):
         r = self.ask(API_INIT_PRODUCER_ID, 4, encode_init_producer_id_request(name), parse_init_producer_id_response)
@@ -401,6 +421,42 @@ def damage_is_refused():
     journal.write_bytes(data)
     s = Server("damaged", "--durable")
     assert s.process.wait(10) == 1 and "damaged" in s.log.read_text() and journal.read_bytes() == data
+
+
+class Crowd:
+    """Strangers that hold connections to these ports, say nothing, and come back whenever they lose one."""
+
+    def __init__(self, ports, each=100):
+        self.over, self.lost = threading.Event(), 0
+        self.threads = [threading.Thread(target=self.run, args=(port, each), daemon=True) for port in ports]
+        for t in self.threads:
+            t.start()
+
+    def run(self, port, count):
+        people = [None] * count
+        while not self.over.wait(0.05):
+            for i, p in enumerate(people):
+                try:
+                    if p is None:
+                        people[i] = p = socket.create_connection(("127.0.0.1", port), 1)
+                        p.setblocking(False)
+                    while p.recv(1000):
+                        pass
+                    raise ConnectionError
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    self.lost += 1
+                    if p:
+                        p.close()
+                    people[i] = None
+        for p in filter(None, people):
+            p.close()
+
+    def leave(self):
+        self.over.set()
+        for t in self.threads:
+            t.join()
 
 
 def run_tests(*tests):

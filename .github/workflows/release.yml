@@ -1,0 +1,65 @@
+# A tag such as v0.1.0 makes a draft of a release, which someone has to look at and publish.
+# Started by hand, or by a change of this file, it only builds the files.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    paths: [.github/workflows/release.yml, .github/actions/**]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - uses: ./.github/actions/blood
+      # what is packed is the very file that was tested
+      - run: ./check.sh
+        # otherwise Linux needs glibc 2.36
+        env: { BLOOD_NO_RELR: 1 }
+      - name: Pack
+        run: |
+          version=$(./tailbird version | cut -d ' ' -f 2)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "the tag is $GITHUB_REF_NAME, but the program says $version" >&2; exit 1
+          fi
+          folder=tailbird-$version-$PLATFORM
+          mkdir -p "$folder/licenses/blood" out
+          cp tailbird LICENSE README.md "$folder/"
+          for name in LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt; do
+            file=$(find "$RUNNER_TEMP/blood" -name "$name" -type f | head -1)
+            [ -n "$file" ] || { echo "Blood came without $name" >&2; exit 1; }
+            cp "$file" "$folder/licenses/blood/"
+          done
+          tar -czf "out/$folder.tar.gz" "$folder"
+      - name: Start it on older systems
+        if: runner.os == 'Linux'
+        run: |
+          for image in debian:12-slim ubuntu:22.04 almalinux:9-minimal; do
+            docker run --rm -v "$PWD/tailbird:/tailbird:ro" "$image" /tailbird version
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: "${{ matrix.os }}", path: out, if-no-files-found: error }
+  draft:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { path: out, merge-multiple: true }
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd out
+          sha256sum *.tar.gz | tee SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --prerelease --title "tailbird $GITHUB_REF_NAME" --generate-notes *.tar.gz SHA256SUMS

@@ -1,0 +1,220 @@
+namespace tailbird_server
+
+// Requests of Kafka Streams with `group.protocol=streams`.
+
+const MISSING_INTERNAL_TOPICS: i8 = 3
+const STALE_TOPOLOGY: i8 = 0
+const SHUTDOWN_APPLICATION: i8 = 4
+
+priv fn streams_topics(from: Vec<tailbird_proto.StreamsTopicInfo>) -> Vec<tailbird_broker.StreamsTopic> {
+    let out: Vec<tailbird_broker.StreamsTopic> = []
+    for t in from { out.push(tailbird_broker.StreamsTopic { name: t.name.clone(), partitions: t.partitions, replication_factor: t.replication_factor, configs: t.configs.clone() }) }
+    out
+}
+
+priv fn topic_infos(from: Vec<tailbird_broker.StreamsTopic>) -> Vec<tailbird_proto.StreamsTopicInfo> {
+    let out: Vec<tailbird_proto.StreamsTopicInfo> = []
+    for t in from { out.push(tailbird_proto.StreamsTopicInfo { name: t.name.clone(), partitions: t.partitions, replication_factor: t.replication_factor, configs: t.configs.clone() }) }
+    out
+}
+
+/// What the client says it runs, or why that can't be.
+priv fn read_streams_topology(t: tailbird_proto.StreamsTopologyInfo) -> Result<tailbird_broker.StreamsTopology, str> {
+    let subtopologies: Vec<tailbird_broker.Subtopology> = []
+    for s in t.subtopologies {
+        if s.source_patterns.len() > 0 { return .Err("This server can't look for topics by pattern. Use group.protocol=classic for that, where the client does.") }
+        let together: Vec<Vec<str>> = []
+        for c in s.copartitions {
+            let names: Vec<str> = []
+            for i in c.sources {
+                if i < 0 || i.to_u64() >= s.sources.len() { return .Err("Subtopology ${s.id} has no source topic $i.") }
+                names.push(s.sources[i.to_u64()].clone())
+            }
+            for i in c.repartitions {
+                if i < 0 || i.to_u64() >= s.repartition_sources.len() { return .Err("Subtopology ${s.id} has no repartition topic $i.") }
+                names.push(s.repartition_sources[i.to_u64()].name.clone())
+            }
+            if names.len() > 0 { together.push(names) }
+        }
+        subtopologies.push(tailbird_broker.Subtopology {
+            id: s.id.clone(), sources: s.sources.clone(), changelogs: streams_topics(s.changelogs), sinks: s.repartition_sinks.clone()
+            repartitions: streams_topics(s.repartition_sources), together: together
+        })
+    }
+    if subtopologies.len() == 0 { return .Err("The topology is empty.") }
+    .Ok(tailbird_broker.StreamsTopology { epoch: t.epoch, subtopologies: subtopologies })
+}
+
+priv fn streams_parts(of: Vec<tailbird_types.TopicPartition>) -> Vec<tailbird_proto.StreamsParts> {
+    let out: Vec<tailbird_proto.StreamsParts> = []
+    for g in group_partitions(of) { out.push(tailbird_proto.StreamsParts { name: g.topic.clone(), partitions: g.partitions.clone() }) }
+    out
+}
+
+priv fn streams_endpoint(of: Option<(str, i32)>) -> Option<tailbird_proto.StreamsEndpoint> {
+    if of is .Some(e) { .Some(tailbird_proto.StreamsEndpoint { host: e.0.clone(), port: e.1.to_u16() }) } else { .None }
+}
+
+/// Creates a topic the application needs for itself. Returns what went wrong.
+priv fn ServerState.create_streams_topic(mut state: ServerState, t: tailbird_broker.StreamsTopic) -> Option<str> {
+    if !state.may("TOPIC", t.name, "CREATE") && !state.may("CLUSTER", THE_CLUSTER, "CREATE") { return .Some("${t.name}: not authorized to create it") }
+    let cfg = tailbird_types.TopicConfig {
+        name: t.name.clone(), kind: state.config.default_topic_kind, partitions: t.partitions, replication_factor: std.num.max(t.replication_factor, 1)
+    }
+    for c in t.configs { apply_config_value(mut cfg, c.0, c.1) }
+    let error = state.broker.create_topic(cfg)
+    if error != tailbird_types.ERR_NONE { return .Some("${t.name}: error $error") }
+    state.topic_created(cfg)
+    .None
+}
+
+fn handle_streams_heartbeat(mut state: ServerState, client_id: str, q: tailbird_proto.StreamsGroupHeartbeatRequest) -> tailbird_proto.StreamsGroupHeartbeatResponse {
+    let status: Vec<(i8, str)> = []
+    let given: Option<tailbird_broker.StreamsTopology> = .None
+    if q.topology is .Some(t) {
+        match read_streams_topology(t) {
+            .Ok(good) => { given = .Some(good) }
+            .Err(why) => return tailbird_proto.StreamsGroupHeartbeatResponse { error_code: tailbird_broker.ERR_STREAMS_INVALID_TOPOLOGY, error_message: .Some(why) }
+        }
+    }
+    let known = state.broker.streams_topology(q.group_id)
+    let tasks: Vec<tailbird_broker.TopicSubscription> = []
+    // with the first heartbeat comes the topology, which counts from now on unless there is a newer one
+    let current = if given is .Some(mine) && (known is .None || (known is .Some(k) && mine.epoch >= k.epoch)) { given.clone() } else { known.clone() }
+    if q.member_epoch == 0 && given is .None { return tailbird_proto.StreamsGroupHeartbeatResponse { error_code: tailbird_types.ERR_INVALID_REQUEST, error_message: .Some("A member that joins has to send its topology.") } }
+    if q.member_epoch >= 0 && current is .Some(t) {
+        for s in t.subtopologies {
+            let refused = state.topics_error(.Some(s.sources.clone()))
+            if refused != 0 { return tailbird_proto.StreamsGroupHeartbeatResponse { error_code: refused } }
+        }
+        // topics may have come, gone or grown since the last heartbeat
+        let plan = state.broker.plan_streams(t)
+        let failed: str = ""
+        for topic in plan.create {
+            if state.create_streams_topic(topic) is .Some(why) { failed = if failed.len() == 0 { why } else { "$failed, $why" } }
+        }
+        if plan.trouble is .Some(p) { status.push(p.clone()) } else if failed.len() > 0 { status.push((MISSING_INTERNAL_TOPICS, failed)) } else { tasks = plan.tasks.clone() }
+    }
+    let owned: Option<Vec<tailbird_types.TopicPartition>> = .None
+    if q.active_tasks is .Some(list) {
+        let has: Vec<tailbird_types.TopicPartition> = []
+        for t in list { for p in t.partitions { has.push(tailbird_types.TopicPartition { topic: t.name.clone(), partition: p }) } }
+        owned = .Some(has)
+    }
+    let endpoint: Option<(str, i32)> = if q.endpoint is .Some(e) { .Some((e.host.clone(), e.port.to_i32())) } else { .None }
+    let res = state.broker.managed_heartbeat(tailbird_broker.ManagedBeat {
+        group_id: q.group_id.clone(), member_id: q.member_id.clone(), epoch: q.member_epoch, instance: q.instance_id.clone(), client_id: client_id.clone(), client_host: "127.0.0.1"
+        owned: owned, rebalance_timeout_ms: q.rebalance_timeout_ms
+        streams: .Some(tailbird_broker.StreamsBeat { topology: given, tasks: tasks, process_id: q.process_id.clone(), endpoint: endpoint, shutdown: q.shutdown })
+    })
+    if res.news || q.member_epoch < 0 { state.show_group(q.group_id) }
+    let answer = tailbird_proto.StreamsGroupHeartbeatResponse {
+        error_code: res.error_code, member_id: q.member_id.clone(), member_epoch: res.member_epoch, heartbeat_interval_ms: res.heartbeat_interval_ms
+        acceptable_recovery_lag: 10000, task_offset_interval_ms: 60000
+    }
+    if res.error_code != tailbird_types.ERR_NONE || q.member_epoch < 0 { return answer }
+    if res.news {
+        answer.active_tasks = .Some(streams_parts(res.assignment))
+        // the state of a task that moves is read from its changelog
+        answer.standby_tasks = .Some([])
+        answer.warmup_tasks = .Some([])
+    }
+    if state.broker.kip_groups.get_view_str(q.group_id) is .Some(g) {
+        if g.shutdown { status.push((SHUTDOWN_APPLICATION, "A member asked the whole application to stop.")) }
+        answer.endpoint_epoch = g.endpoint_epoch
+        for m in g.members {
+            if m.member_id == q.member_id && g.topology is .Some(t) && m.topology_epoch < t.epoch { status.push((STALE_TOPOLOGY, "Others run a newer version of the topology.")) }
+        }
+        if q.endpoint_epoch != g.endpoint_epoch {
+            // whoever wants to know something about a key asks the one that has its partition
+            let all: Vec<tailbird_proto.StreamsEndpointPartitions> = []
+            for m in g.members {
+                let .Some(e) = streams_endpoint(m.endpoint) else { continue }
+                all.push(tailbird_proto.StreamsEndpointPartitions { endpoint: e, active: streams_parts(g.task_partitions(m.assignment)) })
+            }
+            answer.endpoints = .Some(all)
+        }
+    }
+    answer.status = .Some(status)
+    answer
+}
+
+fn handle_streams_describe(state: ServerState, q: tailbird_proto.StreamsGroupDescribeRequest) -> tailbird_proto.StreamsGroupDescribeResponse {
+    let groups: Vec<tailbird_proto.StreamsDescribedGroup> = []
+    for id in q.group_ids {
+        let refused = state.group_error(id, "DESCRIBE")
+        let d = tailbird_proto.StreamsDescribedGroup { group_id: id.clone(), error_code: if refused != 0 { refused } else { tailbird_types.ERR_GROUP_ID_NOT_FOUND } }
+        if refused == 0 && state.broker.kip_groups.get_view_str(id) is .Some(g) && g.streams {
+            d.error_code = tailbird_types.ERR_NONE
+            d.state = g.state_name()
+            d.epoch = g.epoch
+            d.assignment_epoch = g.epoch
+            if g.topology is .Some(t) {
+                let all: Vec<tailbird_proto.StreamsSubtopology> = []
+                for s in t.subtopologies {
+                    all.push(tailbird_proto.StreamsSubtopology {
+                        id: s.id.clone(), sources: s.sources.clone(), repartition_sinks: s.sinks.clone(), changelogs: topic_infos(s.changelogs), repartition_sources: topic_infos(s.repartitions)
+                    })
+                }
+                d.topology = .Some(tailbird_proto.StreamsDescribedTopology { epoch: t.epoch, subtopologies: .Some(all) })
+            }
+            for m in g.members {
+                d.members.push(tailbird_proto.StreamsGroupMember {
+                    member_id: m.member_id.clone(), member_epoch: m.epoch, instance_id: m.instance.clone(), client_id: m.client_id.clone(), client_host: m.client_host.clone()
+                    topology_epoch: m.topology_epoch, process_id: m.process_id.clone(), endpoint: streams_endpoint(m.endpoint)
+                    assignment: tailbird_proto.StreamsAssignment { active: streams_parts(m.assignment) }, target: tailbird_proto.StreamsAssignment { active: streams_parts(m.target) }
+                })
+            }
+        }
+        groups.push(d)
+    }
+    tailbird_proto.StreamsGroupDescribeResponse { groups: groups }
+}
+
+test "an application gets its topics and tasks, and hears what is missing" {
+    provide { std.sys.Host } {
+    let state = ServerState.new(tailbird_types.ClusterConfig {})
+    let topology = tailbird_proto.StreamsTopologyInfo { epoch: 0, subtopologies: [
+        tailbird_proto.StreamsSubtopology { id: "0", sources: ["in"], repartition_sinks: ["app-re"] },
+        tailbird_proto.StreamsSubtopology {
+            id: "1", repartition_sources: [tailbird_proto.StreamsTopicInfo { name: "app-re" }]
+            changelogs: [tailbird_proto.StreamsTopicInfo { name: "app-log", configs: [("cleanup.policy", "compact")] }]
+        },
+    ] }
+    let first = tailbird_proto.StreamsGroupHeartbeatRequest {
+        group_id: "app", member_id: "a", member_epoch: 0, topology: .Some(topology.clone()), active_tasks: .Some([]), process_id: .Some("p"), rebalance_timeout_ms: 1000
+        endpoint: .Some(tailbird_proto.StreamsEndpoint { host: "h", port: 8000 })
+    }
+    let early = handle_streams_heartbeat(mut state, "c", first)
+    assert early.error_code == 0 && early.member_epoch > 0 && early.active_tasks == .Some([])
+    let .Some(why) = early.status else { return assert false }
+    assert why.len() == 1 && why[0].0 == 1 && why[0].1.contains("in")
+    assert state.broker.create_topic(tailbird_types.TopicConfig { name: "in", partitions: 2 }) == 0
+    let next = handle_streams_heartbeat(mut state, "c", tailbird_proto.StreamsGroupHeartbeatRequest { group_id: "app", member_id: "a", member_epoch: early.member_epoch })
+    assert next.status == .Some([]) && next.active_tasks == .Some([tailbird_proto.StreamsParts { name: "0", partitions: [0, 1] }, tailbird_proto.StreamsParts { name: "1", partitions: [0, 1] }])
+    let .Some(where_to) = next.endpoints else { return assert false }
+    assert where_to.len() == 1 && where_to[0].endpoint.port == 8000 && where_to[0].active == [tailbird_proto.StreamsParts { name: "in", partitions: [0, 1] }, tailbird_proto.StreamsParts { name: "app-re", partitions: [0, 1] }]
+    let made = state.broker.describe_configs("app-log").config
+    assert made.partitions == 2 && made.cleanup_policy is .Compact && state.broker.describe_configs("app-re").config.partitions == 2
+    // nothing new: nothing to tell
+    let quiet = handle_streams_heartbeat(mut state, "c", tailbird_proto.StreamsGroupHeartbeatRequest { group_id: "app", member_id: "a", member_epoch: next.member_epoch, endpoint_epoch: next.endpoint_epoch })
+    assert quiet.active_tasks is .None && quiet.endpoints is .None
+    let shown = handle_streams_describe(state, tailbird_proto.StreamsGroupDescribeRequest { group_ids: ["app", "none"] }).groups
+    assert shown[0].state == "Stable" && shown[0].members.len() == 1 && shown[0].members[0].assignment == shown[0].members[0].target && shown[1].error_code == tailbird_types.ERR_GROUP_ID_NOT_FOUND
+    // another application under the same name, and what can't work
+    let other = topology.clone()
+    other.subtopologies.truncate(1)
+    assert handle_streams_heartbeat(mut state, "c", tailbird_proto.StreamsGroupHeartbeatRequest { member_id: "b", topology: .Some(other), ..first.clone() }).error_code == tailbird_broker.ERR_STREAMS_INVALID_TOPOLOGY
+    let pattern = topology.clone()
+    pattern.subtopologies[0].source_patterns = ["i.*"]
+    assert handle_streams_heartbeat(mut state, "c", tailbird_proto.StreamsGroupHeartbeatRequest { member_id: "b", topology: .Some(pattern), ..first.clone() }).error_code == tailbird_broker.ERR_STREAMS_INVALID_TOPOLOGY
+    let wrong = topology.clone()
+    wrong.subtopologies[0].copartitions = [tailbird_proto.StreamsCopartition { sources: [7] }]
+    assert handle_streams_heartbeat(mut state, "c", tailbird_proto.StreamsGroupHeartbeatRequest { member_id: "b", topology: .Some(wrong), ..first.clone() }).error_code == tailbird_broker.ERR_STREAMS_INVALID_TOPOLOGY
+    // one asks all to stop
+    let b = handle_streams_heartbeat(mut state, "c", tailbird_proto.StreamsGroupHeartbeatRequest { member_id: "b", ..first })
+    assert handle_streams_heartbeat(mut state, "c", tailbird_proto.StreamsGroupHeartbeatRequest { group_id: "app", member_id: "b", member_epoch: -1, shutdown: true }).member_epoch == -1
+    let told = handle_streams_heartbeat(mut state, "c", tailbird_proto.StreamsGroupHeartbeatRequest { group_id: "app", member_id: "a", member_epoch: next.member_epoch })
+    assert told.error_code == 0 && told.status is .Some(s) && s.len() == 1 && s[0].0 == 4
+    }
+}

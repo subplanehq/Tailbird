@@ -1,0 +1,21 @@
+name: Install Blood and zstandard
+description: The compiler that check.sh needs, and what the tests need from Python
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64) name=linux-x86_64 sum=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 ;;
+          Linux-ARM64) name=linux-arm64 sum=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870 ;;
+          macOS-ARM64) name=macos-arm64 sum=d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028 ;;
+          *) echo "there is no Blood for $RUNNER_OS on $RUNNER_ARCH" >&2; exit 1 ;;
+        esac
+        cd "$RUNNER_TEMP"
+        curl -fsSL --retry 5 -o blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-$name.tar.gz"
+        echo "$sum  blood.tar.gz" | shasum -a 256 -c
+        mkdir blood && tar -xzf blood.tar.gz -C blood && rm blood.tar.gz
+        dirname "$(find "$RUNNER_TEMP/blood" -name blood -type f | head -1)" >> "$GITHUB_PATH"
+        python3 -m venv python && python/bin/pip install -q zstandard==0.25.0
+        echo "$RUNNER_TEMP/python/bin" >> "$GITHUB_PATH"
+        echo "PLATFORM=$name" >> "$GITHUB_ENV"

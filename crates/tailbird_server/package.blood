@@ -2,7 +2,7 @@ Package {
     name: "tailbird_server"
     version: "0.1.0"
     entry: "tailbird_server.main"
-    ffi: .Some { value: Ffi { symbols: ["sched_yield", "getpeername"] } }
+    ffi: .Some { value: Ffi { symbols: ["sched_yield", "getpeername", "shutdown"] } }
     deps: [
         Dep { name: "tailbird_types", source: .Path { path: "../tailbird_types" } }
         Dep { name: "tailbird_proto", source: .Path { path: "../tailbird_proto" } }
@@ -12,6 +12,6 @@ Package {
         Dep { name: "tailbird_broker", source: .Path { path: "../tailbird_broker" } }
         Dep { name: "tailbird_features", source: .Path { path: "../tailbird_features" } }
         Dep { name: "tailbird_sim", source: .Path { path: "../tailbird_sim" } }
-        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls", source: .Path { path: "../tls" }, caps: [.Fs] }
     ]
 }
