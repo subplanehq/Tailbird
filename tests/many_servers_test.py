@@ -467,9 +467,7 @@ def strangers_get_nothing():
     store = Bucket()
     (node,) = group(store, "x1")
     node.create("t")
-    # the port for other servers is in the log
-    log = store.objects[store.keys("here/log/")[0]]
-    door = next(p for p in (int.from_bytes(log[i:i + 4], "big") for i in range(len(log) - 4)) if 1024 < p < 65536 and p != node.port and listens(p))
+    door = door_of(store, node)
     for junk in (b"", b"GET / HTTP/1.1\r\n\r\n" * 10, os.urandom(32) + b"\xff\xff\xff\xff" + b"x" * 100, os.urandom(32) + (64).to_bytes(4, "big") + os.urandom(64)):
         with socket.create_connection(("127.0.0.1", door), 5) as s:
             s.sendall(junk)
@@ -482,6 +480,30 @@ def strangers_get_nothing():
             assert len(got) <= 32, "a stranger got an answer"
     assert node.send("t", b"still here") == 0
     node.stop()
+
+
+def a_crowd_does_not_keep_servers_apart():
+    store = Bucket()
+    nodes = group(store, "y1")
+    nodes[0].create("t")
+    crowd = Crowd([door_of(store, nodes[0])])
+    time.sleep(1)
+    for i in range(3):
+        nodes.append(Node(store, f"y{i + 2}"))
+        for _ in range(5):
+            nodes[-1].client.close()
+            nodes[-1].client.connect()
+            nodes[-1].send("t", b"through a follower")
+        assert web(nodes[-1].web, "GET", "/subjects") == (200, b"[]")
+    crowd.leave()
+    assert crowd.lost > 0, "nobody was sent away"
+    stop(nodes)
+
+
+def door_of(store, node):
+    """The port for other servers, which is in the log."""
+    log = store.objects[store.keys("here/log/")[0]]
+    return next(p for p in (int.from_bytes(log[i:i + 4], "big") for i in range(len(log) - 4)) if 1024 < p < 65536 and p != node.port and listens(p))
 
 
 def listens(port):
@@ -890,7 +912,7 @@ def client_suite(nodes):
 if __name__ == "__main__":
     failed = run_tests(every_server_takes_everything, waiting_fetches_hear_at_once_everywhere, partitions_are_spread_over_the_servers, answers_keep_their_order, the_leader_dies_under_load,
                        a_silent_leader_is_replaced_and_follows, many_start_at_once_and_one_leads, logins_and_rights_hold_on_every_server,
-                       users_may_only_do_what_rules_allow, strangers_get_little_memory, strangers_get_nothing, the_web_side_is_the_same_everywhere, a_certificate_counts_on_every_server, schemas_and_shares_are_everywhere, a_server_takes_nobody_before_it_knows_who_leads, two_servers_with_one_number_are_refused, an_outage_of_the_store_passes, a_server_waits_for_a_store_that_is_not_ready, large_sends_go_out_in_parts, nobody_waits_for_ever, followers_outlive_clean_ups,
+                       users_may_only_do_what_rules_allow, strangers_get_little_memory, strangers_get_nothing, a_crowd_does_not_keep_servers_apart, the_web_side_is_the_same_everywhere, a_certificate_counts_on_every_server, schemas_and_shares_are_everywhere, a_server_takes_nobody_before_it_knows_who_leads, two_servers_with_one_number_are_refused, an_outage_of_the_store_passes, a_server_waits_for_a_store_that_is_not_ready, large_sends_go_out_in_parts, nobody_waits_for_ever, followers_outlive_clean_ups,
                        one_request_may_be_as_large_as_in_kafka, a_busy_server_uploads_for_its_clients, the_client_suite_passes_through_a_busy_follower,
                        the_client_suite_passes_through_a_follower)
     for process in started:

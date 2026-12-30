@@ -183,13 +183,15 @@ fn run_door(
     move board: std.sync.Shared<std.sync.Mutex<SaveBoard>>,
     wakers: Vec<std.sys.Waker>,
     move feed_waker: std.sys.Waker,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+) needs { Kernel, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     defer std.sys.Waker.release(move feed_waker)
     defer std.sync.Shared.release_mutex(move writer)
     defer std.sync.Shared.release_mutex(move board)
     defer std.sync.Shared.release_mutex(move shared)
     defer std.sync.Shared.release_mutex(move switch)
     defer std.sync.Shared.release_mutex(move inboxes)
+    let guests = std.sync.Shared.new_mutex(Guests {})
+    defer std.sync.Shared.release_mutex(move guests)
     let listener = std.os.from_raw(raw_listener)
     defer std.sys.Net.close_quiet(move listener)
     let pending = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -199,14 +201,14 @@ fn run_door(
             let raw = try { accept_next(listener, true)? } catch { std.tasks.Cancelled { .. } => -1 }
             if raw < 0 { break }
             pending = reap_finished_tasks(move pending)
-            // strangers may hold connections open, but not without limit
-            if pending.len() >= MAX_CALLERS {
+            if !make_room(guests, pending.len(), MAX_CALLERS) {
                 std.sys.Net.close_quiet(std.os.from_raw(raw))
                 continue
             }
             let to = next % (wakers.len() - 1)
             next += 1
-            pending.push_linear(fork { let_in(raw, to, shared.share(), switch.share(), inboxes.share(), writer.share(), board.share(), wakers, feed_waker.share()) })
+            std.sync.Shared.with_mutex(guests, { mut g => g.waiting.push(raw) })
+            pending.push_linear(fork { let_in(raw, to, shared.share(), switch.share(), inboxes.share(), writer.share(), board.share(), wakers, feed_waker.share(), guests.share()) })
         }
         pending.drain_with({ move t => std.tasks.Task.cancel(move t) })
     }
@@ -222,7 +224,9 @@ priv fn let_in(
     move board: std.sync.Shared<std.sync.Mutex<SaveBoard>>,
     wakers: Vec<std.sys.Waker>,
     move feed_waker: std.sys.Waker,
+    move guests: std.sync.Shared<std.sync.Mutex<Guests>>,
 ) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    defer std.sync.Shared.release_mutex(move guests)
     defer std.sys.Waker.release(move feed_waker)
     defer std.sync.Shared.release_mutex(move writer)
     defer std.sync.Shared.release_mutex(move board)
@@ -230,7 +234,9 @@ priv fn let_in(
     defer std.sync.Shared.release_mutex(move switch)
     defer std.sync.Shared.release_mutex(move inboxes)
     let secret = std.sync.Shared.with_mutex(shared, { mut st => st.broker.token_secret.clone() })
-    if greet_link(raw, secret, .None) is .Some(got) {
+    let greeted = greet_link(raw, secret, .None)
+    std.sync.Shared.with_mutex(guests, { mut g => g.leave(raw) })
+    if move greeted is .Some(got) {
         let (seat, hello) = move got
         let serves = std.sync.Shared.with_mutex(shared, { mut st => st.log.lead != 0 })
         if serves && hello is .Some(.Pipe { user, host }) {
@@ -240,14 +246,9 @@ priv fn let_in(
             return
         }
         if serves && hello is .Some(.Web { user }) {
-            let fd = std.os.from_raw(raw)
-            let ok = try { std.sys.Net.set_nonblocking(fd, false)?; true } catch { std.sys.IoError { .. } => false }
-            let _ = std.os.into_raw(move fd)
             // from here on it is like any other HTTP connection, and what it takes over closes it
-            if ok {
-                handle_http_connection(shared.share(), writer.share(), board.share(), raw, Secure.of_link(move seat, user), wakers)
-                return
-            }
+            handle_http_connection(shared.share(), writer.share(), board.share(), raw, Secure.of_link(move seat, user), wakers, guests.share())
+            return
         } else if serves && hello is .Some(.Feed { node }) {
             std.sync.Shared.with_mutex(switch, { mut s => s.joined.push((move seat, node.clone())) })
             feed_waker.wake()

@@ -25,6 +25,8 @@ pub struct Secure {
     link: Option<LinkKeys> = .None
     /// The user, if the certificate of the client says it.
     pub user: Option<str> = .None
+    /// Whether the client has done its part of the handshake.
+    pub ready: bool = false
     /// What the frames of a pipe say about how far the log is written.
     number: u64 = 0
 }
@@ -209,6 +211,7 @@ priv fn Secure.read_records(mut s: Secure, move session: tls.Session, mut plain:
 fn Secure.of_link(move seat: LinkSeat, user: Option<str>) -> Secure {
     let s = Secure.new(0)
     s.on = true
+    s.ready = true
     s.link = .Some(seat.keys)
     s.arrived = seat.arrived
     s.user = user.clone()
@@ -238,6 +241,7 @@ fn Secure.receive(mut s: Secure, mut plain: std.bytes.Bytes) -> bool {
                 .None => .None
                 .Some(.NeedMore { hs: waiting }) => .Some(.Handshaking { hs: move waiting, names: names })
                 .Some(.Established { session, peer }) => {
+                    s.ready = true
                     if names { s.user = peer.subject }
                     s.read_records(move session, mut plain)
                 }
@@ -283,6 +287,11 @@ fn Secure.close(mut s: Secure) {
         .Open { session } => session.close_notify(mut s.out)
     }
     let _ = s.keep(move lease, .None)
+}
+
+fn Secure.forget_unsent(mut s: Secure) {
+    s.out.clear()
+    s.sent = 0
 }
 
 fn Secure.unsent(s: Secure) -> u64 { s.out.len() - s.sent }

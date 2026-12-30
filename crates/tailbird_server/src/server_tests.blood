@@ -373,6 +373,7 @@ priv fn t_sasl_plain(user: str, pass: str) -> Vec<u8> {
 }
 
 priv fn t_sasl_auth(mut state: ServerState, data: Vec<u8>) -> tailbird_proto.SaslAuthenticateResponse needs { std.sys.Fs } fails { tailbird_proto.ProtoError } {
+    state.login.seed = .Some([7; 32])
     let resp = t_send(mut state, tailbird_proto.API_SASL_AUTHENTICATE, 0, .SaslAuthenticate(tailbird_proto.SaslAuthenticateRequest {
         auth_bytes: data.clone()
     }))?
@@ -1403,6 +1404,19 @@ test "SASL SCRAM-SHA-256 two step authentication over Kafka wire" {
     let expected_sig = std.crypto.hmac_sha256(server_key, std.bytes.of_str(auth_message))
     let expected_final = "v=${std.enc.base64_str(expected_sig, .Standard)}"
     assert server_final == expected_final
+    assert state.login.user == .Some("scram-user")
+    // nothing of this can be used again
+    state.login.user = .None
+    assert t_sasl_auth(mut state, std.bytes.of_str(client_final))?.error_code == tailbird_types.ERR_SASL_AUTHENTICATION_FAILED
+    let again = t_sasl_auth(mut state, std.bytes.of_str(client_first))?
+    assert again.error_code == tailbird_types.ERR_NONE && again.auth_bytes != first.auth_bytes
+    assert t_sasl_auth(mut state, std.bytes.of_str(client_final))?.error_code == tailbird_types.ERR_SASL_AUTHENTICATION_FAILED
+    // a login that begins inside another one
+    assert t_sasl_auth(mut state, std.bytes.of_str(client_first))?.error_code == tailbird_types.ERR_NONE
+    assert t_sasl_auth(mut state, std.bytes.of_str(client_first))?.error_code == tailbird_types.ERR_SASL_AUTHENTICATION_FAILED
+    assert t_sasl_auth(mut state, std.bytes.of_str(client_first))?.error_code == tailbird_types.ERR_NONE
+    assert t_sasl_auth(mut state, t_sasl_plain("scram-user", "scram-pass"))?.error_code == tailbird_types.ERR_SASL_AUTHENTICATION_FAILED
+    assert state.login.user is .None
     }
 }
 

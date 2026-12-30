@@ -594,7 +594,7 @@ test "SASL PLAIN PBKDF2 and SCRAM-SHA-256" {
     assert auth.verify_plain("bob", "hunter2")
 
     let client_first_bare = "n=bob,r=clientnonce123"
-    let first = auth.scram_server_first("bob", "clientnonce123")
+    let first = auth.scram_server_first("bob", "clientnonce123", "of the server")
     assert first.error_code == tailbird_types.ERR_NONE
     assert first.iterations == 8
     assert first.salt.len() == 16
@@ -644,7 +644,7 @@ test "SASL PLAIN PBKDF2 and SCRAM-SHA-256" {
         proof: [1, 2, 3]
     })
     assert short.error_code == tailbird_types.ERR_SASL_AUTHENTICATION_FAILED
-    let missing = auth.scram_server_first("nobody", "n")
+    let missing = auth.scram_server_first("nobody", "n", "of the server")
     assert missing.error_code == tailbird_types.ERR_SASL_AUTHENTICATION_FAILED
 }
 
@@ -1666,11 +1666,11 @@ test "SASL SCRAM edge PBKDF2 vectors and quota hardening" {
     let auth = SaslAuth.new()
     assert !auth.add_user("", "x")
     assert auth.add_user("u", "p")
-    let empty = auth.scram_server_first("u", "")
+    let empty = auth.scram_server_first("u", "", "of the server")
     assert empty.error_code == tailbird_types.ERR_SASL_AUTHENTICATION_FAILED
     assert empty.salt.len() == 0
     assert empty.iterations == 0
-    let first = auth.scram_server_first("u", "cn")
+    let first = auth.scram_server_first("u", "cn", "of the server")
     assert first.error_code == tailbird_types.ERR_NONE
     assert first.server_first.starts_with("r=cn")
     let salt = t_bytes("salt")

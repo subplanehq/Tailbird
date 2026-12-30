@@ -321,9 +321,30 @@ def strangers_stay_out():
     assert alone.returncode == 1 and "belongs to a cluster" in alone.stdout, alone
 
 
+def a_crowd_does_not_keep_servers_apart():
+    c = Cluster("crowd")
+    _, s = c.leader()
+    s.create("t")
+    crowd = Crowd([int(p) for p in re.findall(r":(\d+)(?:,|$)", c.spec)])
+    time.sleep(1)
+    sent = []
+    for i in (1, 2, 3):
+        c.kill(i)
+        _, s = c.leader()
+        sent.append(b"without %d" % i)
+        s.send("t", sent[-1])
+        c.start(i)
+        wait_for(lambda: c.ready(i), "a server can't get back to the others")
+    _, s = c.leader()
+    assert [v for _, v in s.read("t")[0]] == sent
+    crowd.leave()
+    assert crowd.lost > 0, "nobody was sent away"
+    c.stop()
+
+
 if __name__ == "__main__":
     # each has its own servers, and mostly waits
     with concurrent.futures.ThreadPoolExecutor() as pool:
         failed = list(pool.map(run_tests, (everyone_knows_the_leader, losing_the_leader_loses_nothing, a_leader_that_comes_back_gives_in,
-                                           one_of_three_confirms_nothing, a_late_server_catches_up, strangers_stay_out)))
+                                           one_of_three_confirms_nothing, a_late_server_catches_up, strangers_stay_out, a_crowd_does_not_keep_servers_apart)))
     sys.exit(any(failed))

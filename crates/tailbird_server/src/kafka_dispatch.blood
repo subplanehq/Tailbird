@@ -4687,98 +4687,60 @@ priv fn scram_username_from_first_bare(client_first_bare: str) -> str {
     user
 }
 
-priv fn handle_sasl_authenticate(mut state: ServerState, auth_bytes: [u8]) -> tailbird_proto.SaslAuthenticateResponse {
+/// One message of a login. The user it ends with is in `login`.
+fn Login.hear(mut l: Login, sasl: tailbird_broker.SaslAuth, auth_bytes: [u8]) -> Option<str> {
+    // whatever comes next, it ends what has begun
+    let begun = std.mem.take(mut l.pending)
     if parse_plain_credentials(auth_bytes) is .Some(pair) {
         let (user, pass) = pair
-        let err_code = state.broker.sasl.authenticate_plain(user, pass)
-        return tailbird_proto.SaslAuthenticateResponse {
-            error_code: err_code
-            error_message: if err_code == tailbird_types.ERR_NONE { .None } else { .Some("Authentication failed") }
-            auth_bytes: []
-            session_lifetime_ms: 0
-        }
+        if begun is .Some(_) || user.is_empty() || !sasl.verify_plain(user, pass) { return .None }
+        l.user = .Some(user)
+        return .Some("")
     }
-    let text_opt: Option<str> = try {
-        .Some(std.text.from_utf8_slice(auth_bytes)?)
-    } catch {
-        std.Malformed => .None
-    }
-    if text_opt is .Some(text) {
-        if text.starts_with("n,,") || text.starts_with("y,,") {
-            let client_first_bare: str = text[3..text.len()].clone()
-            let user: str = scram_username_from_first_bare(client_first_bare)
-            let cnonce: str = ""
-            for field in client_first_bare.split(",") {
-                if field.starts_with("r=") {
-                    cnonce = field[2..field.len()].clone()
-                }
-            }
-            if !user.is_empty() && !cnonce.is_empty() {
-                let sf = state.broker.sasl.scram_server_first(user, cnonce)
-                if sf.error_code == tailbird_types.ERR_NONE {
-                    state.scram_pending.insert("${cnonce}${sf.server_nonce}", ScramPending {
-                        username: user.clone()
-                        client_first_bare: client_first_bare.clone()
-                        server_first: sf.server_first.clone()
-                    })
-                    return tailbird_proto.SaslAuthenticateResponse {
-                        error_code: tailbird_types.ERR_NONE
-                        error_message: .None
-                        auth_bytes: std.bytes.of_str(sf.server_first)
-                        session_lifetime_ms: 0
-                    }
-                }
-            }
-        } else if text.starts_with("c=") {
-            let p_at_opt: Option<u64> = try {
-                .Some(text.find(",p=")?)
-            } catch {
-                std.NotFound => .None
-            }
-            if p_at_opt is .Some(p_at) {
-                let client_final_without_proof: str = text[0..p_at].clone()
-                let proof_b64: str = text[(p_at + 3)..text.len()].clone()
-                let proof_opt: Option<Vec<u8>> = try {
-                    .Some(std.enc.base64_decode_vec(std.bytes.of_str(proof_b64), .Standard)?)
-                } catch {
-                    std.Malformed => .None
-                }
-                if proof_opt is .Some(proof_bytes) {
-                    let full_nonce: str = ""
-                    for field in client_final_without_proof.split(",") {
-                        if field.starts_with("r=") {
-                            full_nonce = field[2..field.len()].clone()
-                        }
-                    }
-                    if !full_nonce.is_empty() {
-                        if state.scram_pending.remove(full_nonce) is .Some(pending) {
-                            let vr = state.broker.sasl.scram_verify(
-                                tailbird_broker.ScramVerifyRequest {
-                                    username: pending.username
-                                    client_first_bare: pending.client_first_bare
-                                    server_first: pending.server_first
-                                    client_final_without_proof: client_final_without_proof
-                                    proof: proof_bytes
-                                },
-                            )
-                            if vr.error_code == tailbird_types.ERR_NONE {
-                                return tailbird_proto.SaslAuthenticateResponse {
-                                    error_code: tailbird_types.ERR_NONE
-                                    error_message: .None
-                                    auth_bytes: std.bytes.of_str(vr.server_final)
-                                    session_lifetime_ms: 0
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let text: str = try { std.text.from_utf8_slice(auth_bytes)? } catch { std.Malformed => { return .None } }
+    if begun is .Some(p) { return l.finish(sasl, p, text) }
+    if !text.starts_with("n,,") && !text.starts_with("y,,") { return .None }
+    let first_bare = text[3..text.len()].clone()
+    let user = scram_username_from_first_bare(first_bare)
+    let nonce: str = ""
+    for field in first_bare.split(",") { if field.starts_with("r=") { nonce = field[2..field.len()].clone() } }
+    let .Some(seed) = l.seed else { return .None }
+    if user.is_empty() || nonce.is_empty() { return .None }
+    l.challenges += 1
+    let count = std.bytes.Bytes.with_capacity(20)
+    count.push_u64(l.challenges)
+    let first = sasl.scram_server_first(user, nonce, std.enc.hex_str(std.crypto.hmac_sha256(seed, count.view_of())))
+    if first.error_code != tailbird_types.ERR_NONE { return .None }
+    l.pending = .Some(ScramPending { username: user, client_first_bare: first_bare, server_first: first.server_first.clone(), due: "r=${nonce}${first.server_nonce}" })
+    .Some(first.server_first)
+}
+
+priv fn Login.finish(mut l: Login, sasl: tailbird_broker.SaslAuth, p: ScramPending, text: str) -> Option<str> {
+    let at: u64 = try { text.find(",p=")? } catch { std.NotFound => { return .None } }
+    let unproved = text[0..at].clone()
+    // the beginning repeats the client's first letter, in which like Kafka this server doesn't insist
+    if !unproved.starts_with("c=biws,") && !unproved.starts_with("c=eSws,") { return .None }
+    let rest = unproved[7..unproved.len()]
+    if rest != p.due && !rest.starts_with("${p.due},") { return .None }
+    let proof: Vec<u8> = try { std.enc.base64_decode_vec(std.bytes.of_str(text[(at + 3)..text.len()]), .Standard)? } catch { std.Malformed => { return .None } }
+    let got = sasl.scram_verify(tailbird_broker.ScramVerifyRequest {
+        username: p.username.clone()
+        client_first_bare: p.client_first_bare.clone()
+        server_first: p.server_first.clone()
+        client_final_without_proof: unproved
+        proof: proof
+    })
+    if got.error_code != tailbird_types.ERR_NONE { return .None }
+    l.user = .Some(p.username.clone())
+    .Some(got.server_final)
+}
+
+priv fn handle_sasl_authenticate(mut state: ServerState, auth_bytes: [u8]) -> tailbird_proto.SaslAuthenticateResponse {
+    let answer = state.login.hear(state.broker.sasl, auth_bytes)
     tailbird_proto.SaslAuthenticateResponse {
-        error_code: tailbird_types.ERR_SASL_AUTHENTICATION_FAILED
-        error_message: .Some("Authentication failed")
-        auth_bytes: []
+        error_code: if answer is .Some(_) { tailbird_types.ERR_NONE } else { tailbird_types.ERR_SASL_AUTHENTICATION_FAILED }
+        error_message: if answer is .Some(_) { .None } else { .Some("Authentication failed") }
+        auth_bytes: std.bytes.of_str(answer ?? "")
         session_lifetime_ms: 0
     }
 }

@@ -272,7 +272,8 @@ fn ask_web(leader: ClusterNode, secret: [u8], user: Option<str>, request: [u8]) 
             }
         }
     } catch { std.sys.IoError { .. } => { return .None } }
-    if answer.len() == 0 { .None } else { .Some(answer) }
+    // whoever is between the servers can end the connection early
+    if is_whole_answer(request, answer) { .Some(answer) } else { .None }
 }
 
 test "frames of a link open once, in order, and only for the other side" {

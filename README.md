@@ -236,7 +236,7 @@ v0.1 is a preview. Known limits:
 - **In a cluster with disks, `journal.log` only grows.** Deleting messages doesn't make it smaller, and a start reads all of it. The log of a single server with `--durable` shrinks, and so does a bucket.
 - **The TLS code has had no security audit.** It is [Blood's own](https://github.com/anomalyco/blood/tree/dev/pkg/tls), whose authors call it early, with [certificates for clients added](crates/tls). [Our tests attack it](tests/tls_attack_test.py), which doesn't replace an audit by others. For the open internet, put a proxy you trust in front.
 - **Without `--admin` and without rules, a login gives full control.** Rules for one address don't open the HTTP side, only rules for all addresses do.
-- **Clusters are new.** The list of servers is fixed when they start. The encryption between the servers has had no security audit.
+- **Clusters are new.** The list of servers is fixed when they start. The encryption between the servers has had no security audit. Its secret has to be random, like in the example: one that a person made up can be guessed.
 - **`--bucket` is new.** It was tested with s0 and a simulated store, not with S3 on AWS. s0 ran as three processes on one computer while they, and the servers of tailbird, were killed at random.
 - **Whoever may read objects in the bucket can read everything in it**, including the secret with which the servers know each other, also with `--encrypt`: that protects the disks of the store.
 - **With `--bucket`, every server keeps an index of all batches in memory.** Small ones that follow each other are joined during clean-ups, in topics that aren't compacted, so the index shrinks for messages that are older.

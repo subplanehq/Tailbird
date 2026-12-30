@@ -79,7 +79,7 @@ test "SCRAM SHA256 test vector adapted from RFC 7677" {
 
     let auth = SaslAuth.new()
     assert auth.add_scram_user("user", "pencil", salt, 4096)
-    let first = auth.scram_server_first("user", "rOprNGfwEbeRWgbNEkqO")
+    let first = auth.scram_server_first("user", "rOprNGfwEbeRWgbNEkqO", "of the server")
     assert first.error_code == tailbird_types.ERR_NONE
     assert first.iterations == 4096
     assert rfc_hex(first.salt) == "5b6d99689d12358eeca04b141236fa81"

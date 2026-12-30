@@ -423,6 +423,42 @@ def damage_is_refused():
     assert s.process.wait(10) == 1 and "damaged" in s.log.read_text() and journal.read_bytes() == data
 
 
+class Crowd:
+    """Strangers that hold connections to these ports, say nothing, and come back whenever they lose one."""
+
+    def __init__(self, ports, each=100):
+        self.over, self.lost = threading.Event(), 0
+        self.threads = [threading.Thread(target=self.run, args=(port, each), daemon=True) for port in ports]
+        for t in self.threads:
+            t.start()
+
+    def run(self, port, count):
+        people = [None] * count
+        while not self.over.wait(0.05):
+            for i, p in enumerate(people):
+                try:
+                    if p is None:
+                        people[i] = p = socket.create_connection(("127.0.0.1", port), 1)
+                        p.setblocking(False)
+                    while p.recv(1000):
+                        pass
+                    raise ConnectionError
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    self.lost += 1
+                    if p:
+                        p.close()
+                    people[i] = None
+        for p in filter(None, people):
+            p.close()
+
+    def leave(self):
+        self.over.set()
+        for t in self.threads:
+            t.join()
+
+
 def run_tests(*tests):
     """Runs these, or of them only those that the variable ONLY names."""
     failed, only = 0, os.environ.get("ONLY", "").split()

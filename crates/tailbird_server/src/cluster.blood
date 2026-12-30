@@ -846,6 +846,17 @@ priv fn Cluster.accept_callers(mut c: Cluster, listener: i32, mut poller: std.sy
         }
         let slot = c.callers.len()
         for i in 0..c.callers.len() { if c.callers[i].fd < 0 { slot = i } }
+        if slot >= MAX_CALLERS {
+            // whoever has taken longest to prove that it is a server has to go
+            let since = std.u64.MAX
+            for i in 0..c.callers.len() {
+                if c.callers[i].id is .None && c.callers[i].since < since {
+                    since = c.callers[i].since
+                    slot = i
+                }
+            }
+            if slot < c.callers.len() { c.drop_caller(slot, mut poller) }
+        }
         let sock = std.os.from_raw(raw)
         let ok = slot < MAX_CALLERS && (try {
             std.sys.Net.send(sock, half.public)?

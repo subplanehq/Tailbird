@@ -1,9 +1,23 @@
 namespace tailbird_server
 
-pub struct ScramPending {
-    pub username: str
-    pub client_first_bare: str
-    pub server_first: str
+/// A SCRAM login that has begun. The client has to answer `server_first`.
+struct ScramPending {
+    username: str
+    client_first_bare: str
+    server_first: str
+    /// The challenge, as the client's last message has to repeat it.
+    due: str
+}
+
+/// How far one connection is with its login. It belongs to the connection alone, and who logs in is the
+/// one whose password was checked, whatever other messages said.
+pub struct Login {
+    /// Random bytes that make the server's part of a challenge. Without them there is no SCRAM.
+    seed: Option<[u8; 32]> = .None
+    challenges: u64 = 0
+    pending: Option<ScramPending> = .None
+    /// The user, once one has logged in.
+    user: Option<str> = .None
 }
 
 pub struct ServerState {
@@ -19,7 +33,8 @@ pub struct ServerState {
     pub admin: tailbird_features.AdminApi
     pub topic_ids: Map<tailbird_proto.Uuid, str>
     pub member_metadata: Map<str, Vec<u8>>
-    pub scram_pending: Map<str, ScramPending>
+    /// Of the connection whose request is being handled.
+    login: Login = Login {}
     pub require_auth: bool = false
     /// Users that may do everything, whatever the rules say.
     pub admins: Vec<str> = []
@@ -62,7 +77,6 @@ pub fn ServerState.new(config: tailbird_types.ClusterConfig) -> ServerState {
         admin: admin
         topic_ids: Map.new()
         member_metadata: Map.new()
-        scram_pending: Map.new()
         require_auth: false
     }
 }

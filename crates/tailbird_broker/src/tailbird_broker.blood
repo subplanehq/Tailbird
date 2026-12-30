@@ -777,7 +777,6 @@ priv fn acl_rule_matches_filters(
 
 pub struct SaslAuth {
     credentials: Map<str, SaslCredential>,
-    nonce_counter: u64,
     /// Saved logins that one from the command line stands in for.
     hidden: Map<str, SaslCredential> = Map.new(),
 }
@@ -794,7 +793,7 @@ pub fn SaslAuth.add_given_user(mut a: SaslAuth, username: str, password: str, sa
 }
 
 pub fn SaslAuth.new() -> SaslAuth {
-    SaslAuth { credentials: Map.new(), nonce_counter: 0 }
+    SaslAuth { credentials: Map.new() }
 }
 
 pub fn SaslAuth.add_user(mut a: SaslAuth, username: str, password: str) -> bool {
@@ -852,11 +851,12 @@ pub fn SaslAuth.authenticate_plain(a: SaslAuth, username: str, password: str) ->
     tailbird_types.ERR_SASL_AUTHENTICATION_FAILED
 }
 
-@overflow(wrap)
+/// `server_nonce` has to be one that nobody can guess and that never comes again.
 pub fn SaslAuth.scram_server_first(
-    mut a: SaslAuth,
+    a: SaslAuth,
     username: str,
     client_nonce: str,
+    server_nonce: str,
 ) -> ScramServerFirstResult {
     let found = false
     let salt: Vec<u8> = []
@@ -875,17 +875,12 @@ pub fn SaslAuth.scram_server_first(
             iterations: 0,
         }
     }
-    a.nonce_counter += 1
-    let nonce_text = "$client_nonce:${a.nonce_counter}"
-    let nonce_bytes: [u8] = nonce_text
-    let nonce_hash = std.crypto.sha256(nonce_bytes)
-    let server_nonce = std.enc.hex_str(nonce_hash)
     let salt_b64 = std.enc.base64_str(salt, .Standard)
     let server_first = "r=$client_nonce$server_nonce,s=$salt_b64,i=${iterations}"
     ScramServerFirstResult {
         error_code: tailbird_types.ERR_NONE,
         server_first,
-        server_nonce,
+        server_nonce: server_nonce.clone(),
         salt,
         iterations,
     }
