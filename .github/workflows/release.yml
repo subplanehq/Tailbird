@@ -24,7 +24,7 @@ jobs:
       - name: Link for older systems
         if: runner.os == 'Linux'
         run: |
-          printf '#!/bin/sh\nexec %s "$@" -Wl,-z,nopack-relative-relocs\n' "$(command -v clang)" > "$RUNNER_TEMP/clang-older"
+          printf '#!/bin/sh\nexec %s -Wl,-z,nopack-relative-relocs "$@"\n' "$(command -v clang)" > "$RUNNER_TEMP/clang-older"
           chmod +x "$RUNNER_TEMP/clang-older"
           echo "BLOOD_CC=$RUNNER_TEMP/clang-older" >> "$GITHUB_ENV"
       # what is packed is the very file that was tested
