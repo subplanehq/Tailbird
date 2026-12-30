@@ -7,17 +7,14 @@ pub struct ScramPending {
 }
 
 pub struct DurableLog {
-    pub cfg: tailbird_wal.WalConfig
-    pub next_lsn: u64
-    pub next_index: u64
+    pub path: str
+    pub end: tailbird_wal.JournalEnd
 }
 
 pub struct ServerState {
     pub config: tailbird_types.ClusterConfig
     pub broker: tailbird_broker.BrokerEngine
     pub raft: tailbird_raft.MultiRaft
-    pub wal_pending: tailbird_wal.WalPending
-    pub wal_ring: tailbird_wal.WalRing
     pub wal_disk: Option<DurableLog>
     pub journal_pending: Vec<Vec<u8>>
     pub l0_buf: tailbird_storage.L0Buffer
@@ -40,12 +37,6 @@ pub fn ServerState.new(config: tailbird_types.ClusterConfig) -> ServerState {
         heartbeat_interval_ticks: 1
     })
     let _ = raft.tick()
-    let wal_ring = tailbird_wal.WalRing.new(tailbird_wal.WalConfig {
-        extent_size: 131072
-        num_extents: 16
-        dir: cfg.data_dir.clone()
-    })
-    let wal_pending = tailbird_wal.WalPending.new(0, 131072, 131072)
     let l0_buf = tailbird_storage.L0Buffer.new(
         1,
         cfg.l0_flush_bytes,
@@ -66,8 +57,6 @@ pub fn ServerState.new(config: tailbird_types.ClusterConfig) -> ServerState {
         config: cfg
         broker: broker
         raft: raft
-        wal_pending: wal_pending
-        wal_ring: wal_ring
         wal_disk: .None
         journal_pending: []
         l0_buf: l0_buf
@@ -81,8 +70,6 @@ pub fn ServerState.new(config: tailbird_types.ClusterConfig) -> ServerState {
 }
 
 pub const JOURNAL_MAGIC: [u8; 4] = b"TBJ1"
-pub const WAL_EXTENT_SIZE: u64 = 131072
-pub const WAL_NUM_EXTENTS: u64 = 16
 
 priv fn journal_write_topic_config(mut w: tailbird_proto.WireWriter, cfg: tailbird_types.TopicConfig) {
     w.write_string(cfg.name)
@@ -366,11 +353,62 @@ fn journal_expire_delegation_token_payload(hmac: [u8], expiry_time_period_ms: i6
     w.into_vec()
 }
 
+fn journal_token_secret_payload(secret: [u8]) -> Vec<u8> {
+    let w = journal_header(18, 16 + secret.len())
+    w.write_bytes(secret)
+    w.into_vec()
+}
+
+fn journal_init_producer_id_payload(req: tailbird_proto.InitProducerIdRequest) -> Vec<u8> {
+    let w = journal_header(19, 64)
+    w.write_nullable_string(req.transactional_id)
+    w.write_i32(req.transaction_timeout_ms)
+    w.write_i64(req.producer_id)
+    w.write_i16(req.producer_epoch)
+    w.into_vec()
+}
+
+priv fn journal_txn_header(tag: u8, tid: str, pid: i64, epoch: i16) -> tailbird_proto.WireWriter {
+    let w = journal_header(tag, 96 + tid.len())
+    w.write_string(tid)
+    w.write_i64(pid)
+    w.write_i16(epoch)
+    w
+}
+
+fn journal_add_partitions_to_txn_payload(tid: str, pid: i64, epoch: i16, parts: Vec<tailbird_types.TopicPartition>) -> Vec<u8> {
+    let w = journal_txn_header(20, tid, pid, epoch)
+    w.write_u32(parts.len().to_u32())
+    for p in parts {
+        w.write_string(p.topic)
+        w.write_i32(p.partition)
+    }
+    w.into_vec()
+}
+
+fn journal_add_offsets_to_txn_payload(tid: str, pid: i64, epoch: i16, group_id: str) -> Vec<u8> {
+    let w = journal_txn_header(21, tid, pid, epoch)
+    w.write_string(group_id)
+    w.into_vec()
+}
+
+fn journal_txn_offset_commit_payload(tid: str, pid: i64, epoch: i16, group_id: str, topic: str, partition: i32, offset: i64) -> Vec<u8> {
+    let w = journal_txn_header(22, tid, pid, epoch)
+    w.write_string(group_id)
+    w.write_string(topic)
+    w.write_i32(partition)
+    w.write_i64(offset)
+    w.into_vec()
+}
+
+fn journal_end_txn_payload(tid: str, pid: i64, epoch: i16, committed: bool) -> Vec<u8> {
+    let w = journal_txn_header(23, tid, pid, epoch)
+    w.write_bool(committed)
+    w.into_vec()
+}
+
 pub fn journal_persist(mut state: ServerState, payload: Vec<u8>) {
     if state.wal_disk is .None {
-        return
-    }
-    if payload.len() > tailbird_wal.MAX_PAYLOAD_LEN {
         return
     }
     state.journal_pending.push(payload.clone())
@@ -380,42 +418,24 @@ pub fn ServerState.flush_journal(mut state: ServerState) -> () needs { std.sys.F
     if state.journal_pending.len() == 0 {
         return
     }
-    let meta: Option<(tailbird_wal.WalConfig, u64, u64)> = if state.wal_disk is .Some(w) {
-        .Some((
-            tailbird_wal.WalConfig {
-                extent_size: w.cfg.extent_size
-                num_extents: w.cfg.num_extents
-                dir: w.cfg.dir.clone()
-            },
-            w.next_lsn
-            w.next_index
-        ))
-    } else {
-        .None
+    if state.wal_disk is .Some(log) {
+        let end = tailbird_wal.journal_append(log.path, log.end, state.journal_pending)?
+        state.wal_disk = .Some(DurableLog { path: log.path.clone(), end: end })
     }
-    let .Some(extracted) = meta else {
-        state.journal_pending.clear()
-        return
-    }
-    let cfg = extracted.0
-    let base = extracted.1
-    let start_idx = extracted.2
-    let pending = tailbird_wal.WalPending.new(base, cfg.extent_size, 262144)
-    let idx = start_idx
-    for payload in state.journal_pending {
-        let _ = tailbird_wal.WalPending.append(mut pending, 1, 1, idx, payload)
-        idx += 1
-    }
-    let batch = tailbird_wal.WalPending.take_batch(mut pending, 0)
-    let disk = tailbird_wal.WalDisk.open(cfg)?
-    defer tailbird_wal.WalDisk.close(move disk)
-    let end = tailbird_wal.WalDisk.write_batch(disk, batch)?
     state.journal_pending.clear()
-    state.wal_disk = .Some(DurableLog {
-        cfg: cfg
-        next_lsn: end
-        next_index: idx
-    })
+}
+
+/// Saves what the last requests changed. If that fails, the process ends before anyone is told
+/// that their request worked: memory and disk no longer agree, and a restart reads the disk.
+fn save_or_stop(mut state: ServerState) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    try {
+        state.flush_journal()?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("tailbird stopped: it could not save to disk: ${err}")
+            std.sys.Process.exit(1)
+        }
+    }
 }
 
 priv fn journal_refresh_produced_topic(mut state: ServerState, topic: str) {
@@ -625,6 +645,36 @@ priv fn replay_journal_payload(mut state: ServerState, payload: [u8]) -> bool fa
         let expiry_time_period_ms = r.read_i64()?
         let now_ms = r.read_i64()?
         let _ = state.broker.expire_delegation_token(hmac, expiry_time_period_ms, now_ms)
+    } else if tag == 18 {
+        state.broker.token_secret = r.read_bytes()?
+    } else if tag == 19 {
+        let tid = r.read_nullable_string()?
+        let timeout_ms = r.read_i32()?
+        let pid = r.read_i64()?
+        let epoch = r.read_i16()?
+        let _ = state.broker.init_producer_id(tid, timeout_ms, pid, epoch)
+    } else if tag >= 20 && tag <= 23 {
+        let tid = r.read_string()?
+        let pid = r.read_i64()?
+        let epoch = r.read_i16()?
+        if tag == 20 {
+            let n = r.read_u32()?
+            let parts: Vec<tailbird_types.TopicPartition> = []
+            for _ in 0..n {
+                let topic = r.read_string()?
+                parts.push(tailbird_types.TopicPartition { topic: topic, partition: r.read_i32()? })
+            }
+            let _ = state.broker.add_partitions_to_txn(tid, pid, epoch, parts)
+        } else if tag == 21 {
+            let _ = state.broker.add_offsets_to_txn(tid, pid, epoch, r.read_string()?, "", 0, -1)
+        } else if tag == 22 {
+            let group_id = r.read_string()?
+            let topic = r.read_string()?
+            let partition = r.read_i32()?
+            let _ = state.broker.txn_offset_commit(tid, pid, epoch, group_id, topic, partition, r.read_i64()?)
+        } else {
+            let _ = state.broker.end_txn(tid, pid, epoch, r.read_bool()?)
+        }
     }
     true
 }
@@ -644,34 +694,52 @@ pub fn cleanup_deleted_group(mut state: ServerState, gid: str) {
     }
 }
 
-pub fn ServerState.open_durable(config: tailbird_types.ClusterConfig) -> ServerState needs { std.sys.Fs } fails { std.sys.IoError } {
-    let wal_cfg = tailbird_wal.WalConfig {
-        extent_size: WAL_EXTENT_SIZE
-        num_extents: WAL_NUM_EXTENTS
-        dir: config.data_dir.clone()
+/// What logs from before `journal.log` hold. They were a ring of fixed size, so one that was
+/// overwritten or damaged can't be read in full, and that fails instead of starting without it.
+priv fn read_ring_log(dir: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first = std.path.join(dir, "ext0")
+    if !std.sys.Fs.exists(first)? {
+        return []
     }
-    let disk = tailbird_wal.WalDisk.open(wal_cfg)?
-    defer tailbird_wal.WalDisk.close(move disk)
-    let ring = tailbird_wal.WalDisk.load_ring(wal_cfg)?
-    let recovered = tailbird_wal.recover(ring, 0, ring.flushed_lsn)
-    let state = ServerState.new(config)
+    let ring = tailbird_wal.WalDisk.load_ring(tailbird_wal.WalConfig {
+        extent_size: 131072
+        num_extents: 16
+        dir: dir.clone()
+    })?
+    let recovered = tailbird_wal.recover(ring, 0, 0)
+    if recovered.end is .Corrupt { .. } {
+        fail std.sys.io(.Invalid, first)
+    }
+    let out: Vec<Vec<u8>> = Vec.with_capacity(recovered.frames.len())
     for f in recovered.frames {
+        out.push(f.payload.clone())
+    }
+    out
+}
+
+pub fn ServerState.open_durable(config: tailbird_types.ClusterConfig) -> ServerState needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let path = std.path.join(config.data_dir, tailbird_wal.JOURNAL_FILE)
+    if !std.sys.Fs.exists(path)? {
+        std.sys.Fs.make_dir_all(config.data_dir)?
+        let entries: Vec<Vec<u8>> = [journal_token_secret_payload(std.sys.Random.bytes(32)?)]
+        for old in read_ring_log(config.data_dir)? {
+            entries.push(old.clone())
+        }
+        tailbird_wal.journal_create(config.data_dir, entries)?
+    }
+    let state = ServerState.new(config)
+    let reader = tailbird_wal.JournalReader.open(path)?
+    defer tailbird_wal.JournalReader.close(move reader)
+    while reader.next()? is .Some(payload) {
         let _ = try {
-            replay_journal_payload(mut state, f.payload)?
+            replay_journal_payload(mut state, payload)?
         } catch {
             tailbird_proto.ProtoError { .. } => false
         }
     }
-    let next_lsn = recovered.valid_end_lsn
-    let next_index = recovered.frame_count
-    ring.write_lsn = next_lsn
-    ring.flushed_lsn = next_lsn
-    state.wal_ring = ring
-    state.wal_pending = tailbird_wal.WalPending.new(next_lsn, WAL_EXTENT_SIZE, WAL_EXTENT_SIZE)
     state.wal_disk = .Some(DurableLog {
-        cfg: wal_cfg
-        next_lsn: next_lsn
-        next_index: next_index
+        path: path
+        end: tailbird_wal.JournalEnd { lsn: reader.end.lsn, count: reader.end.count }
     })
     sync_admin(mut state)
     state

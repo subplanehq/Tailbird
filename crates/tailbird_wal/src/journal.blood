@@ -1,0 +1,214 @@
+namespace tailbird_wal
+
+/// The journal is one file of frames that only grows. A frame's `lsn` is its place in the file, and
+/// `flushed` is how much of the file was safely on disk when the frame was written.
+pub const JOURNAL_FILE: str = "journal.log"
+
+pub struct JournalEnd {
+    pub lsn: u64
+    pub count: u64
+}
+
+pub linear struct JournalReader {
+    priv fd: std.os.Fd
+    priv path: str
+    priv size: u64
+    pub end: JournalEnd
+}
+
+priv fn journal_batch(end: JournalEnd, payloads: Vec<Vec<u8>>) -> std.bytes.Bytes {
+    let total: u64 = 0
+    for p in payloads { total += HDR_LEN + p.len() }
+    let b = std.bytes.Bytes.with_capacity(total)
+    let index = end.count
+    for p in payloads {
+        let lsn = end.lsn + b.len()
+        put_header(mut b, p.len(), crc32c(p), 1, 1, index, lsn, end.lsn)
+        b.push_bytes(p)
+        index += 1
+    }
+    b
+}
+
+priv fn journal_put(fd: std.os.Fd, path: str, end: JournalEnd, payloads: Vec<Vec<u8>>) -> JournalEnd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = journal_batch(end, payloads)
+    if std.sys.Fs.write_at(fd, end.lsn, b.view_of())? != b.len() {
+        fail std.sys.io(.Other { code: 0 }, path)
+    }
+    std.sys.Fs.sync(fd, .Stable)?
+    JournalEnd { lsn: end.lsn + b.len(), count: end.count + payloads.len() }
+}
+
+/// Makes the journal in `dir` with these first entries. It is there complete or not at all.
+pub fn journal_create(dir: str, payloads: Vec<Vec<u8>>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, JOURNAL_FILE)
+    let part = "$path.new"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .ReadWriteCreateTrunc, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = journal_put(fd, part, JournalEnd { lsn: 0, count: 0 }, payloads)?
+    std.sys.Fs.rename(part, path)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
+/// Adds entries at `end` and answers the new end once they are safely on disk. After a failure the
+/// file's state is unknown: open and read it again before adding more.
+pub fn journal_append(path: str, end: JournalEnd, payloads: Vec<Vec<u8>>) -> JournalEnd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    journal_put(fd, path, end, payloads)?
+}
+
+pub fn JournalReader.open(path: str) -> JournalReader needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    JournalReader { fd, path: path.clone(), size, end: JournalEnd { lsn: 0, count: 0 } }
+}
+
+pub fn JournalReader.close(move r: JournalReader) needs { std.sys.Fs } {
+    let JournalReader { fd, path: _, size: _, end: _ } = move r
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn journal_read(r: JournalReader, at: u64, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(len)
+    if std.sys.Fs.read_at(r.fd, at, len, mut b)? != len {
+        fail std.sys.io(.Other { code: 0 }, r.path)
+    }
+    b
+}
+
+priv fn journal_header_at(h: [u8], pos: u64) -> bool {
+    std.bytes.load_u64_le(h, 32) == pos && header_crc(h) == std.bytes.load_u32_le(h, 4)
+}
+
+/// The next entry. A write that a crash cut short was never confirmed, so it is removed and ends
+/// the journal. Damage to confirmed entries fails with `Invalid`, and the file is left as it is.
+pub fn JournalReader.next(mut r: JournalReader) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pos = r.end.lsn
+    let left = r.size - pos
+    if left == 0 { return .None }
+    if left >= HDR_LEN {
+        let h = journal_read(r, pos, HDR_LEN)?
+        let len = std.bytes.load_u32_le(h.view_of(), 0).to_u64()
+        if journal_header_at(h.view_of(), pos) && len <= left - HDR_LEN {
+            let body = journal_read(r, pos + HDR_LEN, len)?
+            if crc32c(body.view_of()) == std.bytes.load_u32_le(h.view_of(), 8) {
+                r.end = JournalEnd { lsn: pos + HDR_LEN + len, count: r.end.count + 1 }
+                return .Some(std.bytes.Bytes.into_vec(move body))
+            }
+        }
+    }
+    if confirmed_later(r, pos)? { fail std.sys.io(.Invalid, r.path) }
+    std.sys.Fs.truncate(r.fd, pos)?
+    std.sys.Fs.sync(r.fd, .Stable)?
+    r.size = pos
+    .None
+}
+
+/// Whether an intact frame after `pos` says that `pos` was already safely on disk.
+priv fn confirmed_later(r: JournalReader, pos: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = pos + 1
+    while at < r.size && r.size - at >= HDR_LEN {
+        let part = journal_read(r, at, std.num.min(r.size - at, 1048576))?
+        let d = part.view_of()
+        let i: u64 = 0
+        while d.len() - i >= HDR_LEN {
+            if std.bytes.load_u64_le(d, i + 32) == at + i && journal_header_at(d[i..i + HDR_LEN], at + i)
+                && std.bytes.load_u64_le(d, i + 40) > pos {
+                return true
+            }
+            i += 1
+        }
+        at += i
+    }
+    false
+}
+
+priv fn t_entries(path: str) -> (Vec<Vec<u8>>, JournalEnd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let r = JournalReader.open(path)?
+    defer JournalReader.close(move r)
+    let out: Vec<Vec<u8>> = []
+    while r.next()? is .Some(p) { out.push(p) }
+    (out, JournalEnd { lsn: r.end.lsn, count: r.end.count })
+}
+
+priv fn t_fill(byte: u8, len: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len { v.push(byte) }
+    v
+}
+
+test "journal keeps everything past 2 MB and entries of any size" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tailbirdjournal")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), JOURNAL_FILE)
+        journal_create(td.path(), [t_fill(9, 3)])?
+        let end = t_entries(path)?.1
+        for i in 0u64..40u64 {
+            end = journal_append(path, end, [t_fill(i.to_u8(), 100000), []])?
+        }
+        end = journal_append(path, end, [t_fill(7, 3000000)])?
+        let got = t_entries(path)?
+        assert got.0.len() == 82
+        assert got.1.lsn == end.lsn && got.1.count == 82
+        assert std.bytes.eq(got.0[0], t_fill(9, 3))
+        for i in 0u64..40u64 {
+            assert std.bytes.eq(got.0[1 + i * 2], t_fill(i.to_u8(), 100000))
+            assert got.0[2 + i * 2].len() == 0
+        }
+        assert got.0[81].len() == 3000000
+    }
+}
+
+test "journal drops a write that was cut short and goes on after it" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tailbirdjournaltorn")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), JOURNAL_FILE)
+        journal_create(td.path(), [b"one"])?
+        let first = t_entries(path)?.1
+        let last = journal_append(path, first, [b"two", b"three"])?
+        let whole = std.sys.Fs.read(path)?
+        // every place the crash can cut the write
+        for cut in first.lsn..last.lsn {
+            std.sys.Fs.write(path, std.slice.to_vec(whole[0..cut]))?
+            let got = t_entries(path)?
+            let kept: u64 = if cut < first.lsn + HDR_LEN + 3 { 1 } else { 2 }
+            assert got.0.len() == kept
+            let _ = journal_append(path, got.1, [b"after"])?
+            let again = t_entries(path)?.0
+            assert again.len() == kept + 1
+            assert std.bytes.eq(again[kept], b"after")
+        }
+        // the first part of the write is missing and the rest arrived
+        let holed = whole.clone()
+        for i in first.lsn..first.lsn + 20 { holed[i] = 0 }
+        std.sys.Fs.write(path, holed)?
+        assert t_entries(path)?.0.len() == 1
+    }
+}
+
+test "journal refuses damage to confirmed entries and leaves the file alone" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tailbirdjournalbad")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), JOURNAL_FILE)
+        journal_create(td.path(), [b"one"])?
+        let mid = journal_append(path, t_entries(path)?.1, [b"two"])?
+        let _ = journal_append(path, mid, [b"three"])?
+        let bad = std.sys.Fs.read(path)?
+        bad[mid.lsn - 1] = bad[mid.lsn - 1] ^ 1
+        std.sys.Fs.write(path, bad)?
+        let refused = try {
+            let _ = t_entries(path)?
+            false
+        } catch {
+            std.sys.IoError { kind: .Invalid, .. } => true
+            err => { fail err }
+        }
+        assert refused
+        assert std.bytes.eq(std.sys.Fs.read(path)?, bad)
+    }
+}

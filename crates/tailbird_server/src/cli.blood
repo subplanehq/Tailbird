@@ -90,7 +90,7 @@ fn parse_bug(name: str) -> tailbird_sim.PlantedBug {
     .None
 }
 
-fn cmd_start(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+fn cmd_start(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     if flag_present(args, 1, "--help") || flag_present(args, 1, "-h") {
         say(usage_text())
         return 0
@@ -116,7 +116,9 @@ fn cmd_start(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Ne
         let state = if durable {
             ServerState.open_durable(config)?
         } else {
-            ServerState.new(config)
+            let fresh = ServerState.new(config)
+            fresh.broker.token_secret = std.sys.Random.bytes(32)?
+            fresh
         }
         state.require_auth = require_auth
         for entry in sasl_users {
@@ -125,7 +127,10 @@ fn cmd_start(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Ne
         serve_state(config, move state)?
         true
     } catch {
-        std.sys.IoError { .. } => { say("tailbird server failed\n"); false }, std.Malformed => { say("tailbird server failed\n"); false }
+        std.sys.IoError { kind: .Invalid, path } => { say("tailbird server failed: $path is damaged or was overwritten, so it was left as it is\n"); false }
+        std.sys.IoError { kind, path } => { say("tailbird server failed: $path: ${kind}\n"); false }
+        std.Malformed => { say("tailbird server failed: --host needs an IP address\n"); false }
+        std.os.Errno { .. } => { say("tailbird server failed: the system gave no random bytes\n"); false }
     }
     if ok { 0 } else { 1 }
 }
@@ -197,7 +202,7 @@ fn cmd_sim(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     if report.violations > 0 || report.failed > 0 { 1 } else { 0 }
 }
 
-pub fn cli_main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+pub fn cli_main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     let args = std.os.args()
     if args.len() < 1 {
         say(usage_text())
