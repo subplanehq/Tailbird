@@ -123,25 +123,23 @@ def an_old_server_cannot_go_on():
     s = start(store, "old")
     s.create("t")
     s.send("t", b"one")
-    # the same bucket, but other ports: what happens if somebody starts a second server
-    log = (folder / "new.log").open("w")
-    ports = [str(p) for p in free_ports(2)]
-    new = subprocess.Popen([binary, "start", "--port", ports[0], "--http-port", ports[1], "--bucket", "s3://box/here", "--s3-endpoint", store.url], stdout=log, stderr=log)
-    started.append(new)
-    for _ in range(200):
-        if len(store.keys("here/log/")) >= 4:
-            break
-        time.sleep(0.05)
-    try:
-        s.send("t", b"two")
-        raise AssertionError("the old server confirmed a message that the new one doesn't know")
-    except (KafkaTransportError, OSError):
-        pass
-    assert s.process.wait(10) == 1 and "another server took over" in s.log.read_text()
+    s.process.send_signal(signal.SIGSTOP)
+    claimed = len(store.keys("here/log/"))
+    new, c = second(store, "new")
+    assert len(store.keys("here/log/")) == claimed + 1
+    s.process.send_signal(signal.SIGCONT)
+    confirmed = send_or_fail(s, b"two")
+    # it goes on, but as one of several: what it takes from now on is in the same log
+    wait_for(lambda: "another server leads now" in s.log.read_text(), "the old server didn't notice")
+    wait_for(lambda: again(s), "the old server doesn't answer any more")
+    assert s.send("t", b"three") == (2 if confirmed else 1)
+    want = [b"one"] + [b"two"] * confirmed + [b"three"]
+    assert [v for _, v in s.read("t")[0]] == want
     new.kill()
     new.wait()
+    s.stop()
     s = start(store, "old2")
-    assert s.read("t")[0] == [(0, b"one")]
+    assert [v for _, v in s.read("t")[0]] == want
     s.stop()
 
 
@@ -270,33 +268,59 @@ def a_server_that_slept_through_everything_confirms_nothing():
     s.send("t", b"one")
     last = store.keys("here/log/")[-1]
     s.process.send_signal(signal.SIGSTOP)
-    ports = free_ports(2)
-    log = (folder / "awake.log").open("w")
-    new = subprocess.Popen([binary, "start", "--port", str(ports[0]), "--http-port", str(ports[1]), "--bucket", "s3://box/here", "--s3-endpoint", store.url,
-                            "--flush-ms", "0", "--cleanup-ms", "50"], stdout=log, stderr=log)
-    started.append(new)
-    wait_for(lambda: store.keys("here/log/")[-1] > last, "the new server didn't take over")
-    c = KafkaClient("127.0.0.1", ports[0], 20)
-    wait_for(lambda: connects(c), "the new server doesn't answer")
+    new, c = second(store, "awake", "--flush-ms", "0", "--cleanup-ms", "50")
     for i in range(1200):
         c.request(API_PRODUCE, 9, encode_produce_request("t", 0, build_record_batch([(None, b"%d" % i)])))
     wait_for(lambda: store.keys("here/log/")[0] > last[:-1] + chr(ord(last[-1]) + 1), "the log wasn't cleaned up")
     s.process.send_signal(signal.SIGCONT)
-    try:
-        s.send("t", b"two")
-        raise AssertionError("the old server confirmed a message that the new one doesn't know")
-    except (KafkaTransportError, OSError):
-        pass
-    assert s.process.wait(10) == 1 and "another server took over" in s.log.read_text()
+    confirmed = send_or_fail(s, b"two")
+    wait_for(lambda: again(s), "the old server doesn't answer any more")
+    got = [v for _, v in s.read("t")[0]]
+    assert got == [b"one"] + [b"%d" % i for i in range(1200)] + [b"two"] * confirmed, got[-3:]
     c.request(API_PRODUCE, 9, encode_produce_request("t", 0, build_record_batch([(None, b"still here")])))
     c.close()
     new.kill()
     new.wait()
 
 
-def connects(client):
+def second(store, name, *flags):
+    """Another server of the same bucket, once it answers."""
+    ports = free_ports(2)
+    new = subprocess.Popen([binary, "start", "--port", str(ports[0]), "--http-port", str(ports[1]), "--bucket", "s3://box/here", "--s3-endpoint", store.url, *flags],
+                           stdout=(folder / f"{name}.log").open("w"), stderr=subprocess.STDOUT)
+    started.append(new)
+    c = KafkaClient("127.0.0.1", ports[0], 20)
+    wait_for(lambda: "this server leads now" in (folder / f"{name}.log").read_text(), "the new server didn't take over")
+    assert connects(c)
+    return new, c
+
+
+def send_or_fail(s, value):
+    """Whether the message was confirmed. A server that lost the lead closes the connection instead."""
     try:
+        s.send("t", value)
+        return True
+    except (KafkaTransportError, OSError):
+        return False
+
+
+def again(s):
+    s.client.close()
+    s.client = KafkaClient("127.0.0.1", kafka, 20)
+    try:
+        s.client.connect()
+        s.first_offset("t")
+        return True
+    except (KafkaTransportError, OSError):
+        return False
+
+
+def connects(client):
+    """Whether the server answers. Its port is open before it knows who leads."""
+    try:
+        client.close()
         client.connect()
+        client.request(API_METADATA, 9, encode_metadata_request([]))
         return True
     except (KafkaTransportError, OSError):
         return False

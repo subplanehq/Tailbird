@@ -26,6 +26,8 @@ pub struct SegmentCache {
     failed: Map<u64, u64>
     /// Whether each worker waits for a block.
     waiting: Vec<bool>
+    /// Which reading of the state the segments are from.
+    epoch: u64 = 0
 }
 
 /// An answer that is being filled with messages from the cache.
@@ -39,6 +41,9 @@ pub struct Filling {
     copied: u64
     out: std.bytes.Bytes
     failed: bool
+    /// Whether the leader answers this one, and its answer once it is there.
+    remote: bool = false
+    answer: Option<Vec<u8>> = .None
 }
 
 pub enum FillTurn { Done, Missing }
@@ -67,6 +72,16 @@ fn SegmentCache.add(mut c: SegmentCache, key: u64, move data: Vec<u8>) {
         c.order = std.slice.to_vec(c.order[c.first..c.order.len()])
         c.first = 0
     }
+}
+
+/// Forgets everything, as segments have another meaning now.
+fn SegmentCache.start_over(mut c: SegmentCache, epoch: u64) {
+    c.epoch = epoch
+    c.blocks.clear()
+    c.order.clear()
+    c.first = 0
+    c.bytes = 0
+    c.failed.clear()
 }
 
 /// Adds a whole segment.
@@ -116,6 +131,7 @@ pub fn Filling.new(conn: u64, move resp: PreparedKafkaResponse) -> Filling {
 /// answer still needs. The number is how many blocks were asked for.
 fn SegmentCache.fill(mut c: SegmentCache, worker: u64, mut f: Filling, now: u64) -> (FillTurn, u64) {
     while f.read < f.reads.len() {
+        f.failed = f.failed || f.reads[f.read].epoch != c.epoch
         while f.piece < f.reads[f.read].pieces.len() && !f.failed {
             let p = f.reads[f.read].pieces[f.piece]
             if p.len == 0 {
@@ -205,10 +221,10 @@ fn run_loader(
     while true {
         std.sync.Shared.with(asked, { s => s.acquire(1) })
         // a neighbor may have been loaded along with an earlier one
-        let .Some(job) = std.sync.Shared.with_mutex(cache, { mut c => c.take_wanted() }) else { continue }
+        let .Some(job) = std.sync.Shared.with_mutex(cache, { mut c => if c.take_wanted() is .Some(w) { Option.Some((w.0, w.1, c.epoch)) } else { Option<(u64, u64, u64)>.None } }) else { continue }
         let segment = (job.0 >> 32).to_u32()
         let block = job.0 & 0xffffffff
-        let home = std.sync.Shared.with_mutex(shared, { mut st => st.log.segments.get_cloned(segment) })
+        let home = std.sync.Shared.with_mutex(shared, { mut st => if st.log.epoch == job.2 { st.log.segments.get_cloned(segment) } else { Option<SegmentHome>.None } })
         let ok = false
         if home is .Some(h) && block * BLOCK_BYTES < h.len {
             let start = block * BLOCK_BYTES
@@ -219,7 +235,7 @@ fn run_loader(
             mut c => {
                 for n in 0..job.1 {
                     let from = n * BLOCK_BYTES
-                    if ok && from < body.len() {
+                    if ok && job.2 == c.epoch && from < body.len() {
                         c.add(job.0 + n, std.slice.to_vec(body.view_range(from, std.num.min(from + BLOCK_BYTES, body.len()))))
                     } else {
                         c.give_up(job.0 + n, now)

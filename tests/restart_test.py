@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """restart_test.py KAFKA_PORT HTTP_PORT FOLDER [SERVER]: kills and restarts servers and checks that nothing confirmed is lost."""
-import os, pathlib, re, resource, socket, subprocess, sys, threading, time
+import os, pathlib, re, resource, socket, subprocess, sys, threading, time, traceback
 from e2e_kafka_test import *
 
 kafka, web_port, folder = int(sys.argv[1]), int(sys.argv[2]), pathlib.Path(sys.argv[3])
@@ -265,7 +265,8 @@ def run_tests(*tests):
             print(f"ok: {test.__name__} ({time.monotonic() - began:.1f} s)")
         except Exception as e:
             failed += 1
-            print("FAILED:", test.__name__, type(e).__name__, str(e)[:300])
+            lines = [f.lineno for f in traceback.extract_tb(e.__traceback__)]
+            print("FAILED:", test.__name__, "in lines", *lines[1:], type(e).__name__, str(e)[:300])
             for process in started:
                 process.kill()
                 process.wait()

@@ -15,8 +15,19 @@ TESTS = {  # name: server flags (None: the script starts its own), script, its f
         "full_disk_confirms_nothing", "deleted_messages_free_the_disk", "damage_is_refused"]),
     "restarts under load": (None, "restart_test.py", ["{kafka}", "{http}", "{folder}"], ["many_senders_lose_nothing"]),
     "TLS and logins": (None, "tls_test.py", ["{kafka}", "{http}", "{folder}"]),
-    "clients, in a bucket": (["--bucket", "s3://box/here", "--s3-endpoint", "{store}", "--flush-ms", "5"], "e2e_kafka_test.py", ["--kafka-port", "{kafka}", "--http-port", "{http}", "--fixed-voters"]),
-    "without a disk": (None, "diskless_test.py", ["{kafka}", "{http}", "{folder}"]),
+    "clients, in a bucket": (["--bucket", "s3://box/here", "--s3-endpoint", "{store}", "--flush-ms", "5", "--node-id", "1"], "e2e_kafka_test.py", ["--kafka-port", "{kafka}", "--http-port", "{http}", "--fixed-voters"]),
+    "without a disk": (None, "diskless_test.py", ["{kafka}", "{http}", "{folder}"], [
+        "a_new_server_finds_everything_in_the_bucket", "a_lost_answer_neither_loses_nor_repeats", "nothing_is_confirmed_while_the_bucket_is_down",
+        "readers_never_wait_and_see_only_what_is_confirmed", "a_server_without_its_port_leaves_the_bucket_alone", "damage_in_the_bucket_is_refused",
+        "a_long_log_is_not_read_twice", "old_messages_expire"]),
+    "without a disk, clean-ups": (None, "diskless_test.py", ["{kafka}", "{http}", "{folder}"], [
+        "the_bucket_stays_small", "an_old_server_cannot_go_on", "a_server_that_slept_through_everything_confirms_nothing"]),
+    "one bucket, many servers": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], [
+        "every_server_takes_everything", "partitions_are_spread_over_the_servers", "answers_keep_their_order", "the_web_side_is_the_same_everywhere",
+        "many_start_at_once_and_one_leads", "logins_and_rights_hold_on_every_server", "strangers_get_nothing", "two_servers_with_one_number_are_refused",
+        "the_client_suite_passes_through_a_follower", "followers_outlive_clean_ups"]),
+    "one bucket, takeovers": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], ["the_leader_dies_under_load", "a_silent_leader_is_replaced_and_follows"]),
+    "one bucket, outages": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], ["an_outage_of_the_store_passes"]),
     "several servers": (None, "cluster_test.py", ["{kafka}", "{http}", "{folder}"]),
 }
 
@@ -83,8 +94,10 @@ with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor
         print(f"{'ok' if ok else 'FAILED'}: {name} ({seconds:.0f} s)" + ("" if ok else "\n" + output))
         failed |= not ok
 import ast  # a test that nobody runs would go unnoticed
-tests = ast.parse((here / "restart_test.py").read_text()).body[-1].body[0].value.args[0].args
-missed = {t.id for t in tests} - {n for t in TESTS.values() for names in t[3:] for n in names}
+missed = set()
+for script in {t[1] for t in TESTS.values() if t[3:]}:
+    calls = [c for c in ast.walk(ast.parse((here / script).read_text())) if isinstance(c, ast.Call) and getattr(c.func, "id", "") == "run_tests"]
+    missed |= {t.id for c in calls for t in c.args} - {n for t in TESTS.values() for names in t[3:] for n in names}
 if missed:
     failed = True
     print("FAILED: run.py leaves out", *missed)

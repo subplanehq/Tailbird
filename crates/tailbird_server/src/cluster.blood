@@ -10,6 +10,8 @@ pub struct ClusterNode {
     pub host: str
     pub kafka_port: i32
     pub cluster_port: i32
+    /// Where it is, for clients that prefer servers close by.
+    pub zone: str = ""
 }
 
 pub struct ClusterOptions {
@@ -27,11 +29,49 @@ pub struct ClusterView {
     pub ready: bool
     /// Topics that clients asked for here and that the leader should make.
     pub wanted: Vec<str>
+    /// Whether every server takes everything, and passes on what only the leader can do.
+    pub spread: bool = false
 }
 
 /// Whether this server answers everything itself, being alone or the leader.
 @inline
 pub fn ServerState.serves(state: ServerState) -> bool { state.cluster is .None || state.log.lead != 0 }
+
+/// Whether this server reads the leader's log and can answer those who read messages.
+fn ServerState.mirrors(state: ServerState) -> bool { state.log.lead == 0 && state.cluster is .Some(v) && v.spread && v.ready }
+
+/// Whether this is the number of this server, or of another one that has the same settings.
+fn ServerState.is_server(state: ServerState, number: str) -> bool {
+    if number == "${state.config.node_id}" { return true }
+    if state.cluster is .Some(v) && v.spread { for n in v.nodes { if number == "${n.id}" { return true } } }
+    false
+}
+
+/// The leader, if it is another server.
+fn ServerState.leader_node(state: ServerState) -> Option<ClusterNode> {
+    if state.cluster is .Some(v) && v.leader is .Some(id) && state.log.lead == 0 {
+        for n in v.nodes { if n.id == id && id != state.config.node_id { return .Some(n.clone()) } }
+    }
+    .None
+}
+
+/// Which server clients should use for a partition: all of them share the work. A client that says
+/// where it is gets one that is there too, if there is any.
+fn ServerState.partition_home(state: ServerState, topic: str, partition: i32, zone: str) -> i32 {
+    let .Some(v) = state.cluster else { return state.leader_id() }
+    if !v.spread || state.leader_id() < 0 { return state.leader_id() }
+    let ids: Vec<i32> = []
+    for n in v.nodes { if !zone.is_empty() && n.zone == zone { ids.push(n.id) } }
+    if ids.len() == 0 { for n in v.nodes { ids.push(n.id) } }
+    ids.sort()
+    ids[(std.hash.crc32c(std.bytes.of_str(topic)).to_u64() + partition.to_u64()) % ids.len()]
+}
+
+/// The zone that a client names in its ID, like `orders,zone=eu-1a`.
+fn client_zone(client_id: str) -> str {
+    for part in client_id.split(",") { if part.starts_with("zone=") { return part[5..part.len()].clone() } }
+    ""
+}
 
 /// Whether this server knows everything that was confirmed before the last word from the leader.
 fn ServerState.up_to_date(state: ServerState) -> bool { if state.cluster is .Some(v) { state.log.lead != 0 || v.ready } else { true } }
@@ -493,7 +533,7 @@ priv fn Cluster.show(c: Cluster, links: ClusterLinks, mut shown: (i32, u64, bool
     })
 }
 
-priv fn session_key(secret: [u8], a: [u8], b: [u8]) -> [u8; 32] {
+fn session_key(secret: [u8], a: [u8], b: [u8]) -> [u8; 32] {
     let w = tailbird_proto.WireWriter.with_capacity(96)
     w.write_raw(b"tailbird cluster 1")
     w.write_raw(a)
@@ -509,7 +549,7 @@ priv fn frame_nonce(n: u64) -> [u8; 12] {
 
 /// Appends `plain` as a frame: its length, then the content, encrypted and with a proof that a holder
 /// of the key made it for this connection and this place in it.
-priv fn seal_frame(key: [u8; 32], n: u64, plain: [u8], mut out: std.bytes.Bytes) -> bool {
+fn seal_frame(key: [u8; 32], n: u64, plain: [u8], mut out: std.bytes.Bytes) -> bool {
     let len = plain.len() + 16
     let head: [u8; 4] = [((len >> 24) & 255).to_u8(), ((len >> 16) & 255).to_u8(), ((len >> 8) & 255).to_u8(), (len & 255).to_u8()]
     out.push_bytes(head)
@@ -519,7 +559,7 @@ priv fn seal_frame(key: [u8; 32], n: u64, plain: [u8], mut out: std.bytes.Bytes)
     } catch { _ => false }
 }
 
-priv fn open_frame(key: [u8; 32], n: u64, frame: [u8]) -> Option<Vec<u8>> {
+fn open_frame(key: [u8; 32], n: u64, frame: [u8]) -> Option<Vec<u8>> {
     let out = std.bytes.Bytes.with_capacity(frame.len())
     let ok = try {
         std.crypto.chacha20_poly1305_open(key, frame_nonce(n), frame[0..4], frame[4..frame.len()], mut out)?
@@ -949,7 +989,7 @@ fn run_dialer(move dials: std.sync.Shared<std.sync.Mutex<Dials>>, n: u64, host: 
     }
 }
 
-priv fn dial(host: str, port: i32) -> i32 needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError, std.sys.DnsError, std.Malformed } {
+fn dial(host: str, port: i32) -> i32 needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError, std.sys.DnsError, std.Malformed } {
     let addrs = std.sys.Dns.resolve(host)?
     if addrs.len() == 0 { fail std.sys.io(.NotFound, host) }
     let addr = std.sys.SocketAddr.parse_ip(addrs[0], port.to_u16())?

@@ -10,6 +10,8 @@ const MAX_RETRY_NS: u64 = 2000000000
 const FULL_FLUSH_BYTES: u64 = 4194304
 /// How often to look whether that is so.
 const LOOK_NS: u64 = 5000000
+/// How often a leader without anything to write looks whether it still leads.
+const IDLE_LOOK_NS: u64 = 2000000000
 
 pub struct BucketOptions {
     pub place: tailbird_storage.BucketPlace
@@ -19,19 +21,40 @@ pub struct BucketOptions {
     pub cleanup_ns: u64
     /// Where clients reach this server.
     pub host: str
+    /// Where it is, for clients that prefer servers close by.
+    pub zone: str
+    /// The socket for the other servers, and its port.
+    pub door: i32
+    pub cluster_port: i32
 }
 
 /// What the thread that writes to the bucket needs.
 pub struct BucketLog {
     options: BucketOptions
+    config: tailbird_types.ClusterConfig
+    /// The logins from the command line, which every new state gets.
+    pub users: Vec<(str, str)> = []
+    pub require_auth: bool = false
+    /// Becomes the secret of the bucket if this server is its first.
+    secret: Vec<u8>
     author: LogAuthor
     /// The number of the next log object.
     next: u64
+    /// Who wrote the last one.
+    last: Option<LogAuthor>
     pace: SnapshotPace
     /// When the last write began that worked, by two clocks, as one of them may stand still while the
     /// computer sleeps.
     proven_ns: u64
     proven_at: i64
+    /// When it last knew that another server leads.
+    heard_ns: u64
+    /// A server that lost the lead leaves it to others for a while, lest two of them that can't reach
+    /// each other keep taking it from one another.
+    lost_ns: u64 = 0
+    hold_ns: u64 = 0
+    /// Whether the last connection to a leader ended before that said anything.
+    mute: bool = false
 }
 
 pub enum OpenError {
@@ -39,7 +62,6 @@ pub enum OpenError {
     Damaged { number: u64 }
     DamagedSnapshot { number: u64 }
     NoRandom
-    Overtaken
 }
 
 impl std.Show for OpenError {
@@ -48,93 +70,92 @@ impl std.Show for OpenError {
             .Store { e: s } => out.push("${s}")
             .Damaged { number } => out.push("${log_key(number)} is damaged or from another version, so nothing was changed")
             .DamagedSnapshot { number } => out.push("${snapshot_key(number)} is damaged or from another version, so nothing was changed")
-            .Overtaken => out.push("another server works on this bucket")
             .NoRandom => out.push("the system gave no random bytes")
         }
     }
 }
 
-/// Reads the newest snapshot and the log after it, and takes over from whoever wrote them.
+/// Reads the newest snapshot and the log after it. The state then follows the log, and doesn't lead yet.
 pub fn open_bucket(config: tailbird_types.ClusterConfig, options: BucketOptions) -> (ServerState, BucketLog)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { OpenError }
 {
-    let c = tailbird_storage.S3Client.new(options.place)
-    defer c.close()
     let random: Vec<u8> = try { std.sys.Random.bytes(NONCE_LEN + 32)? } catch { std.os.Errno { .. } => { fail .NoRandom } }
-    let state = ServerState.new(config)
-    state.log = MessageLog.in_bucket()
     let author = LogAuthor {
         node_id: config.node_id, term: 1, nonce: std.slice.to_vec(random[0..NONCE_LEN])
-        host: options.host.clone(), kafka_port: config.kafka_port, cluster_port: 0
+        host: options.host.clone(), kafka_port: config.kafka_port, cluster_port: options.cluster_port
     }
-    let next: u64 = 1
-    let pace = SnapshotPace {}
+    let now = std.perf.now_ns()
+    let log = BucketLog {
+        options: options.clone(), config: config.clone(), secret: std.slice.to_vec(random[NONCE_LEN..NONCE_LEN + 32]), author: author
+        next: 1, last: .None, pace: SnapshotPace {}, proven_ns: now, proven_at: std.time.wall_ns(), heard_ns: now
+    }
+    let state = log.load()?
+    (state, log)
+}
+
+/// Reads everything into a new state, and sets where the log goes on.
+fn BucketLog.load(mut log: BucketLog) -> ServerState
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { OpenError }
+{
+    let c = tailbird_storage.S3Client.new(log.options.place)
+    defer c.close()
+    let state = ServerState.new(log.config)
+    state.log = MessageLog.in_bucket()
+    log.next = 1
+    log.last = .None
+    log.pace = SnapshotPace {}
     if try { newest_snapshot(mut c)? } catch { e => { fail .Store { e: e } } } is .Some(s) {
         let .Some(term) = state.load_snapshot(s.0, s.1) else { fail .DamagedSnapshot { number: s.0 } }
-        author.term = term + 1
-        next = s.0 + 1
-        pace.last = s.1.len()
+        log.author.term = std.num.max(log.author.term, term + 1)
+        log.next = s.0 + 1
+        log.pace.last = s.1.len()
     }
     while true {
-        let after = if next == 1 { "" } else { log_key(next - 1) }
+        let after = if log.next == 1 { "" } else { log_key(log.next - 1) }
         let more = try { c.list("log/", after)? } catch { e => { fail .Store { e: e } } }
         // the few last ones are read below
         if more.len() < READERS { break }
-        let end = next + more.len()
-        let bytes = state.replay_log(mut author.term, options.place, next, end)?
-        pace.objects += end - next
-        pace.bytes += bytes
-        next = end
+        let end = log.next + more.len()
+        let bytes = state.replay_log(mut log.author.term, log.options.place, log.next, end)?
+        log.pace.objects += end - log.next
+        log.pace.bytes += bytes
+        log.next = end
     }
     let body = std.bytes.Bytes.new()
-    while true {
-        // whatever is there comes first
-        while try { c.get(log_key(next), 0, 0, mut body)? } catch { e => { fail .Store { e: e } } } {
-            let .Some(o) = decode_log_object(next, body.view_of()) else { fail .Damaged { number: next } }
-            if !state.apply_log_object(o) { fail .Damaged { number: next } }
-            author.term = std.num.max(author.term, o.author.term + 1)
-            pace.objects += 1
-            pace.bytes += o.body_at
-            next += 1
-        }
-        // An object of a new term is the claim: from here on, the last leader can't write any more.
-        if state.broker.token_secret.len() == 0 {
-            let secret = std.slice.to_vec(random[NONCE_LEN..NONCE_LEN + 32])
-            state.log.queue(journal_token_secret_payload(secret), [])
-            state.broker.token_secret = secret
-        } else if state.log.pending.len() == 0 {
-            state.log.queue(journal_header(0, 5).into_vec(), [])
-        }
-        let .Some(claim) = state.log.take_flight(next, author) else { break }
-        let turn = try { c.put(claim.object_key(), claim.object, [], true)? } catch { e => { fail .Store { e: e } } }
-        if turn is .Done {
-            if try { log_ends_at(mut c, next)? } catch { e => { fail .Store { e: e } } } { break }
-            // the log has gone on without us, and this part of it is deleted already
-            fail .Overtaken
-        }
-        // Someone else was faster, or an answer got lost and it is there after all. The state has what the
-        // claim says already, so if it is our own there is nothing to read.
-        let ours = try { c.wrote(next, author)? } catch { e => { fail .Store { e: e } } }
-        if ours { break }
+    while try { c.get(log_key(log.next), 0, 0, mut body)? } catch { e => { fail .Store { e: e } } } {
+        let .Some(o) = decode_log_object(log.next, body.view_of()) else { fail .Damaged { number: log.next } }
+        if !state.apply_log_object(o) { fail .Damaged { number: log.next } }
+        log.passed(o)
+    }
+    if log.last is .None && log.next > 1 && (try { c.get(log_key(log.next - 1), 0, 0, mut body)? } catch { e => { fail .Store { e: e } } }) {
+        if decode_log_object(log.next - 1, body.view_of()) is .Some(o) { log.last = .Some(o.author) }
     }
     sync_admin(mut state)
-    state.log.saved_number = next
+    state.log.saved_number = log.next - 1
     state.log.saved_segment = state.log.segment
     state.broker.holds_back = true
+    state.broker.follows = true
     let all = state.broker.unconfirmed()
     state.broker.confirm(all)
-    state.log.lead = author.term
-    state.cluster = .Some(ClusterView {
-        nodes: [ClusterNode { id: config.node_id, host: options.host.clone(), kafka_port: config.kafka_port, cluster_port: 0 }]
-        leader: .Some(config.node_id), term: author.term, ready: true, wanted: []
-    })
-    (state, BucketLog { options: options.clone(), author: author, next: next + 1, pace: pace, proven_ns: std.perf.now_ns(), proven_at: std.time.wall_ns() })
+    state.cluster = .Some(ClusterView { nodes: [], leader: .None, term: 0, ready: false, wanted: [], spread: true })
+    log.proven_ns = std.perf.now_ns()
+    log.proven_at = std.time.wall_ns()
+    state
+}
+
+/// Notes that log object `o` is in the state.
+fn BucketLog.passed(mut log: BucketLog, o: LogObject) {
+    log.author.term = std.num.max(log.author.term, o.author.term + 1)
+    log.last = .Some(o.author.clone())
+    log.pace.objects += 1
+    log.pace.bytes += o.body_at
+    log.next = o.number + 1
 }
 
 fn Flight.object_key(f: Flight) -> str { log_key(f.number) }
 
 /// Whether log object `number` is by `author`.
-priv fn tailbird_storage.S3Client.wrote(mut c: tailbird_storage.S3Client, number: u64, author: LogAuthor) -> bool
+fn wrote(mut c: tailbird_storage.S3Client, number: u64, author: LogAuthor) -> bool
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { tailbird_storage.S3Error }
 {
     let body = std.bytes.Bytes.new()
@@ -142,46 +163,36 @@ priv fn tailbird_storage.S3Client.wrote(mut c: tailbird_storage.S3Client, number
     decode_log_object(number, body.view_of()) is .Some(o) && o.author == author
 }
 
-fn run_bucket(
-    move log: BucketLog,
-    move shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
-    move board: std.sync.Shared<std.sync.Mutex<SaveBoard>>,
-    move cache: std.sync.Shared<std.sync.Mutex<SegmentCache>>,
-    move desk: std.sync.Shared<std.sync.Mutex<SnapshotDesk>>,
-    move ready: std.sync.Shared<std.sync.Semaphore>,
-    move poller: std.sys.Poller,
-    wakers: Vec<std.sys.Waker>,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
-    defer std.sync.Shared.release_mutex(move shared)
-    defer std.sync.Shared.release_mutex(move board)
-    defer std.sync.Shared.release_mutex(move cache)
-    defer std.sync.Shared.release_mutex(move desk)
-    defer std.sync.Shared.release(move ready)
-    let c = tailbird_storage.S3Client.new(log.options.place)
-    defer c.close()
+/// Leads until another server does: writes what the workers queue.
+fn BucketLog.lead(mut log: BucketLog, mut c: tailbird_storage.S3Client, links: BucketLinks, mut poller: std.sys.Poller, wakers: Vec<std.sys.Waker>, feed_waker: std.sys.Waker)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+{
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
     while true {
-        if std.sync.Shared.with_mutex(board, { mut b => b.waiting == 0 }) {
-            let _ = try { std.sys.Poll.wait(mut poller, mut events, .None)?; true } catch { std.sys.IoError { .. } => false }
+        if std.sync.Shared.with_mutex(links.switch, { mut s => s.overtaken }) { return }
+        if std.sync.Shared.with_mutex(links.board, { mut b => b.waiting == 0 }) {
+            let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(IDLE_LOOK_NS))?; true } catch { std.sys.IoError { .. } => false }
+            // who has nothing to write has to look whether another server leads by now
+            if std.perf.now_ns() - log.proven_ns >= IDLE_LOOK_NS && !log.still_leads(mut c) { return }
             continue
         }
         let until = std.perf.now_ns() + log.options.flush_ns
         while true {
             let now = std.perf.now_ns()
-            if now >= until || std.sync.Shared.with_mutex(shared, { mut st => st.log.at >= FULL_FLUSH_BYTES }) { break }
+            if now >= until || std.sync.Shared.with_mutex(links.shared, { mut st => st.log.at >= FULL_FLUSH_BYTES }) { break }
             let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(std.num.min(until - now, LOOK_NS)))?; true } catch { std.sys.IoError { .. } => false }
         }
         // The count comes first: whoever asks after this may have queued too late for this flight, and
         // then has to start the next one.
-        let count = std.sync.Shared.with_mutex(board, {
+        let count = std.sync.Shared.with_mutex(links.board, {
             mut b => {
                 b.busy = true
                 std.mem.take(mut b.waiting)
             }
         })
         let start = std.perf.now_ns()
-        let due = log.pace.due() && !std.sync.Shared.with_mutex(desk, { mut d => d.busy })
-        let taken = std.sync.Shared.with_mutex(shared, {
+        let due = log.pace.due() && !std.sync.Shared.with_mutex(links.desk, { mut d => d.busy })
+        let taken = std.sync.Shared.with_mutex(links.shared, {
             mut st => {
                 let flight = st.log.take_flight(log.next, log.author)
                 // right here the state is what the log says up to this flight
@@ -190,43 +201,69 @@ fn run_bucket(
             }
         })
         if taken.0 is .Some(f) {
-            if !log.write(mut c, f) {
-                std.sys.Stdio.eprintln("tailbird stopped: another server took over the bucket")
-                std.sys.Process.exit(1)
-            }
+            if !log.write(mut c, links, f) { return }
             log.pace.objects += 1
             log.pace.bytes += f.body_at
             if taken.3.len() > 0 {
                 log.pace = SnapshotPace { last: taken.3.len() }
-                std.sync.Shared.with_mutex(desk, { mut d => { d.number = log.next; d.data = taken.3; d.busy = true } })
-                std.sync.Shared.with(ready, { s => s.release(1) })
+                std.sync.Shared.with_mutex(links.desk, { mut d => { d.number = log.next; d.data = taken.3; d.busy = true } })
+                std.sync.Shared.with(links.ready, { s => s.release(1) })
             }
             log.next += 1
             if f.segment is .Some(id) {
                 let messages = if f.data.len() > 0 { f.data[0..] } else { f.object[f.body_at..] }
-                std.sync.Shared.with_mutex(cache, { mut c => c.add_segment(id, messages) })
+                std.sync.Shared.with_mutex(links.cache, { mut c => c.add_segment(id, messages) })
             }
-            std.sync.Shared.with_mutex(shared, {
+            std.sync.Shared.with_mutex(links.shared, {
                 mut st => {
                     st.broker.confirm(taken.2)
                     st.log.saved_number = f.number
                     st.log.saved_segment = taken.4
                 }
             })
+            let fed = std.sync.Shared.with_mutex(links.switch, {
+                mut s => {
+                    s.number = f.number
+                    if s.feeds > 0 { s.fresh.push((f.number, f.object)) }
+                    s.feeds > 0
+                }
+            })
+            if fed { feed_waker.wake() }
         }
         let took = std.perf.now_ns() - start
-        for i in std.sync.Shared.with_mutex(board, { mut b => b.done(taken.1, count, took) }) { wakers[i].wake() }
+        let wake = std.sync.Shared.with_mutex(links.board, {
+            mut b => {
+                b.number = log.next - 1
+                b.done(taken.1, count, took)
+            }
+        })
+        for i in wake { wakers[i].wake() }
     }
 }
 
+/// Looks whether the log still ends with what this server wrote. A store that doesn't answer says nothing.
+priv fn BucketLog.still_leads(mut log: BucketLog, mut c: tailbird_storage.S3Client) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let now_ns = std.perf.now_ns()
+    let now = std.time.wall_ns()
+    let body = std.bytes.Bytes.new()
+    let ok: Option<bool> = try { .Some(!c.get(log_key(log.next), 0, 0, mut body)? && (!log.is_stale() || log_ends_at(mut c, log.next)?)) } catch { _ => .None }
+    if ok is .Some(true) {
+        log.proven_ns = now_ns
+        log.proven_at = now
+    }
+    ok ?? true
+}
+
 /// Whether the last write is so long ago that another server may have taken over and cleaned up since.
-priv fn BucketLog.is_stale(log: BucketLog) -> bool needs { std.sys.Clock } {
+fn BucketLog.is_stale(log: BucketLog) -> bool needs { std.sys.Clock } {
     let wall = std.time.wall_ns() - log.proven_at
     wall < 0 || std.num.max(wall.to_u64(), std.perf.now_ns() - log.proven_ns) >= log.options.cleanup_ns
 }
 
 /// Writes a flight, however long that takes. False if another server has written this part of the log.
-priv fn BucketLog.write(mut log: BucketLog, mut c: tailbird_storage.S3Client, f: Flight) -> bool
+priv fn BucketLog.write(mut log: BucketLog, mut c: tailbird_storage.S3Client, links: BucketLinks, f: Flight) -> bool
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
 {
     let data_done = f.data.len() == 0
@@ -241,7 +278,7 @@ priv fn BucketLog.write(mut log: BucketLog, mut c: tailbird_storage.S3Client, f:
                 data_done = true
             }
             // if it exists, that may be because the answer to an earlier try got lost
-            let ours = c.put(f.object_key(), f.object, [], true)? is .Done || c.wrote(f.number, log.author)?
+            let ours = c.put(f.object_key(), f.object, [], true)? is .Done || wrote(mut c, f.number, log.author)?
             // After a long time, the object of another server may have been here and be deleted again.
             .Some(ours && (!log.is_stale() || log_ends_at(mut c, f.number)?))
         } catch {
@@ -250,13 +287,19 @@ priv fn BucketLog.write(mut log: BucketLog, mut c: tailbird_storage.S3Client, f:
                     std.sys.Stdio.eprintln("tailbird stopped: it could not save to the bucket: ${e}")
                     std.sys.Process.exit(1)
                 }
-                if !told { std.sys.Stdio.eprintln("the bucket can't be written, and nothing is confirmed until it can: ${e}") }
+                if !told {
+                    std.sys.Stdio.eprintln("the bucket can't be written, and nothing is confirmed until it can: ${e}")
+                    std.sync.Shared.with_mutex(links.switch, { mut s => s.trouble = now_ns })
+                }
                 told = true
                 .None
             }
         }
         if turn is .Some(ok) {
-            if told { std.sys.Stdio.eprintln("the bucket can be written again") }
+            if told {
+                std.sys.Stdio.eprintln("the bucket can be written again")
+                std.sync.Shared.with_mutex(links.switch, { mut s => s.trouble = 0 })
+            }
             log.proven_ns = now_ns
             log.proven_at = now
             return ok

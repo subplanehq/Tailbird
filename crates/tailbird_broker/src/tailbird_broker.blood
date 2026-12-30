@@ -1205,6 +1205,9 @@ pub struct BrokerEngine {
     pub next_place: tailbird_types.BatchPlace = tailbird_types.BatchPlace {},
     /// Whether readers see only what `confirm` was told about. Then they never have to wait for a save.
     pub holds_back: bool = false,
+    /// Whether this one follows another broker. Then a reader who asks for more than it has isn't wrong:
+    /// it may have read there before.
+    pub follows: bool = false,
     /// Signs delegation tokens. Whoever makes the broker sets it to random bytes.
     pub token_secret: Vec<u8> = [],
     next_token_seq: u64 = 0,
@@ -2853,7 +2856,7 @@ pub fn BrokerEngine.fetch(
     let hwm = seen.0
     let lso = seen.1
     let log_start = p.log_start_offset
-    if fetch_offset < log_start || fetch_offset > p.next_offset {
+    if fetch_offset < log_start || (fetch_offset > p.next_offset && !e.follows) {
         return FetchResult {
             error_code: tailbird_types.ERR_OFFSET_OUT_OF_RANGE,
             batches: [],

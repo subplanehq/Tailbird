@@ -1,0 +1,281 @@
+namespace tailbird_server
+
+// The leader tells the other servers at once what it has written, so that they needn't ask the bucket.
+// One thread does it for all of them. It never waits for a server that is slow: that one loses its
+// connection, and catches up from the bucket.
+
+const FEED_LISTENS: u64 = 1
+const BEAT_NS: u64 = 500000000
+const MAX_FEED_BACKLOG: u64 = 67108864
+/// A leader that couldn't write for this long lets others try.
+const TROUBLE_NS: u64 = 5000000000
+/// How many threads connect pipes.
+const CALLERS: u64 = 4
+
+/// What the threads that work with other servers hand to each other.
+pub struct Switchboard {
+    /// This server.
+    me: ClusterNode
+    /// The term in which it leads, or 0, and the last log object it wrote.
+    lead: u64 = 0
+    number: u64 = 0
+    /// Log objects for the feeds, and how many of these there are.
+    fresh: Vec<(u64, Vec<u8>)> = []
+    feeds: u64 = 0
+    joined: Vec<(LinkSeat, ClusterNode)> = []
+    /// Since when nothing can be written to the bucket, or 0.
+    trouble: u64 = 0
+    /// Whether somebody noticed that another server leads.
+    overtaken: bool = false
+    calls: Vec<PipeCall> = []
+}
+
+/// A worker's wish for a pipe to the leader.
+pub struct PipeCall {
+    worker: u64
+    conn: u64
+    serial: u64
+    user: Option<str>
+}
+
+priv struct Feed {
+    fd: i32
+    keys: LinkKeys
+    out: std.bytes.Bytes
+    sent: u64
+    node: ClusterNode
+    watched: u8
+    /// Whether it ends once everything is sent.
+    last: bool
+}
+
+priv fn Feed.tell(mut f: Feed, w: FeedWord) -> bool { f.keys.seal_one(0, w.encode(), mut f.out) }
+
+/// False means that the connection is over.
+priv fn Feed.flush(mut f: Feed) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(f.fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    while f.sent < f.out.len() {
+        let n: Option<u64> = try { .Some(std.sys.Net.send_from(fd, f.out, f.sent)?) } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { return f.out.len() - f.sent < MAX_FEED_BACKLOG }
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(took) = n else { return false }
+        f.sent += took
+    }
+    f.out.clear()
+    f.sent = 0
+    if f.out.cap() > 1048576 { f.out = std.bytes.Bytes.with_capacity(0) }
+    !f.last
+}
+
+/// Watches for room if something is unsent, else for the end: nothing else ever comes from there.
+priv fn Feed.watch(mut f: Feed, mut poller: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    let want: u8 = if f.sent < f.out.len() { 2 } else { 1 }
+    if want == f.watched { return true }
+    let interest = std.sys.Interest.of(if want == 2 { .Writable } else { .Readable })
+    let token = std.sys.Token { raw: FEED_LISTENS + f.fd.to_u64() }
+    let ok = try {
+        if f.watched == 0 { std.sys.Poll.register(mut poller, f.fd, token, interest)? } else { std.sys.Poll.modify(mut poller, f.fd, token, interest)? }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    f.watched = want
+    ok
+}
+
+priv fn Feed.close(f: Feed, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    if f.watched != 0 { let _ = try { std.sys.Poll.deregister(mut poller, f.fd)?; true } catch { std.sys.IoError { .. } => false } }
+    std.sys.Net.close_quiet(std.os.from_raw(f.fd))
+}
+
+/// Feeds the other servers for good, while this one leads.
+fn run_feeds(
+    move shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    move switch: std.sync.Shared<std.sync.Mutex<Switchboard>>,
+    move poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll } {
+    defer std.sync.Shared.release_mutex(move shared)
+    defer std.sync.Shared.release_mutex(move switch)
+    let me = std.sync.Shared.with_mutex(switch, { mut s => s.me.clone() })
+    let feeds: Vec<Feed> = []
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
+    let beat_at: u64 = 0
+    let term: u64 = 0
+    while true {
+        let now = std.perf.now_ns()
+        let wait: Option<u64> = if feeds.len() > 0 { .Some(beat_at.saturating_sub(now)) } else { .None }
+        let ok = try { std.sys.Poll.wait(mut poller, mut events, wait)?; true } catch { std.sys.IoError { .. } => false }
+        if !ok { events.clear() }
+        now = std.perf.now_ns()
+        let news = std.sync.Shared.with_mutex(switch, {
+            mut s => {
+                let leads = if s.trouble > 0 && now - s.trouble > TROUBLE_NS { 0 } else { s.lead }
+                (leads, s.number, std.mem.take(mut s.fresh), std.mem.take(mut s.joined))
+            }
+        })
+        let ended: Vec<i32> = []
+        for e in events { if e.token.raw >= FEED_LISTENS && e.readable { ended.push((e.token.raw - FEED_LISTENS).to_i32()) } }
+        let changed = false
+        if news.0 != term {
+            // what these servers were told was in another term
+            for f in feeds { f.close(mut poller) }
+            feeds.clear()
+            term = news.0
+            changed = true
+        }
+        for j in move news.3 {
+            let (seat, node) = move j
+            if term == 0 {
+                std.sys.Net.close_quiet(std.os.from_raw(seat.fd))
+                continue
+            }
+            let f = Feed { fd: seat.fd, keys: seat.keys, out: std.bytes.Bytes.with_capacity(0), sent: 0, node: node, watched: 0, last: false }
+            let taken = f.node.id == me.id
+            for o in feeds {
+                if o.node.id != f.node.id || o.last { continue }
+                if o.node.host == f.node.host && o.node.kafka_port == f.node.kafka_port { ended.push(o.fd) } else { taken = true }
+            }
+            if taken {
+                let _ = f.tell(.Refused { why: "another server has the number ${f.node.id} already, so this one needs another --node-id" })
+                f.last = true
+            }
+            feeds.push(f)
+            changed = true
+        }
+        let nodes: Vec<ClusterNode> = [me.clone()]
+        for f in feeds { if !f.last && !ended.contains(f.fd) { nodes.push(f.node.clone()) } }
+        let beat = changed || ended.len() > 0 || now >= beat_at
+        if beat { beat_at = now + BEAT_NS }
+        let left: Vec<Feed> = []
+        for f in move feeds {
+            let going = !ended.contains(f.fd)
+            if going && !f.last {
+                for o in news.2 { going = going && f.tell(.Object { number: o.0, data: o.1.clone() }) }
+                if beat { going = going && f.tell(.Beat { number: news.1, nodes: nodes.clone() }) }
+            }
+            if going && f.flush() && f.watch(mut poller) { left.push(f) } else {
+                f.close(mut poller)
+                // the others learn it with the next round
+                beat_at = now
+            }
+        }
+        feeds = left
+        std.sync.Shared.with_mutex(switch, { mut s => s.feeds = feeds.len() })
+        if beat && term != 0 {
+            std.sync.Shared.with_mutex(shared, {
+                mut st => if st.log.lead == term && std.mem.take(mut st.cluster) is .Some(view) {
+                    view.nodes = nodes
+                    st.cluster = .Some(view)
+                }
+            })
+        }
+    }
+}
+
+/// Lets other servers in: their feeds, and the pipes of their clients.
+fn run_door(
+    raw_listener: i32,
+    move shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    move switch: std.sync.Shared<std.sync.Mutex<Switchboard>>,
+    move inboxes: std.sync.Shared<std.sync.Mutex<Inboxes>>,
+    move writer: std.sync.Shared<std.sync.Mutex<LogWriter>>,
+    move board: std.sync.Shared<std.sync.Mutex<SaveBoard>>,
+    wakers: Vec<std.sys.Waker>,
+    move feed_waker: std.sys.Waker,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    defer std.sys.Waker.release(move feed_waker)
+    defer std.sync.Shared.release_mutex(move writer)
+    defer std.sync.Shared.release_mutex(move board)
+    defer std.sync.Shared.release_mutex(move shared)
+    defer std.sync.Shared.release_mutex(move switch)
+    defer std.sync.Shared.release_mutex(move inboxes)
+    let listener = std.os.from_raw(raw_listener)
+    defer std.sys.Net.close_quiet(move listener)
+    let pending = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+    let next: u64 = 0
+    scope {
+        loop {
+            let raw = try { accept_next(listener, true)? } catch { std.tasks.Cancelled { .. } => -1 }
+            if raw < 0 { break }
+            pending = reap_finished_tasks(move pending)
+            // strangers may hold connections open, but not without limit
+            if pending.len() >= MAX_CALLERS {
+                std.sys.Net.close_quiet(std.os.from_raw(raw))
+                continue
+            }
+            let to = next % (wakers.len() - 1)
+            next += 1
+            pending.push_linear(fork { let_in(raw, to, shared.share(), switch.share(), inboxes.share(), writer.share(), board.share(), wakers, feed_waker.share()) })
+        }
+        pending.drain_with({ move t => std.tasks.Task.cancel(move t) })
+    }
+}
+
+priv fn let_in(
+    raw: i32,
+    to: u64,
+    move shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    move switch: std.sync.Shared<std.sync.Mutex<Switchboard>>,
+    move inboxes: std.sync.Shared<std.sync.Mutex<Inboxes>>,
+    move writer: std.sync.Shared<std.sync.Mutex<LogWriter>>,
+    move board: std.sync.Shared<std.sync.Mutex<SaveBoard>>,
+    wakers: Vec<std.sys.Waker>,
+    move feed_waker: std.sys.Waker,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    defer std.sys.Waker.release(move feed_waker)
+    defer std.sync.Shared.release_mutex(move writer)
+    defer std.sync.Shared.release_mutex(move board)
+    defer std.sync.Shared.release_mutex(move shared)
+    defer std.sync.Shared.release_mutex(move switch)
+    defer std.sync.Shared.release_mutex(move inboxes)
+    let secret = std.sync.Shared.with_mutex(shared, { mut st => st.broker.token_secret.clone() })
+    if greet_link(raw, secret, .None) is .Some(got) {
+        let (seat, hello) = move got
+        let serves = std.sync.Shared.with_mutex(shared, { mut st => st.log.lead != 0 })
+        if serves && hello is .Some(.Pipe { user }) {
+            std.sync.Shared.with_mutex(shared, { mut st => st.admin.metrics.active_connections += 1 })
+            std.sync.Shared.with_mutex(inboxes, { mut b => b.waiting[to].push(Accepted { fd: raw, handshake: 0, pipe: .Some(PipeSeat { seat: move seat, user: user.clone() }) }) })
+            wakers[to].wake()
+            return
+        }
+        if serves && hello is .Some(.Web) {
+            let fd = std.os.from_raw(raw)
+            let ok = try { std.sys.Net.set_nonblocking(fd, false)?; true } catch { std.sys.IoError { .. } => false }
+            let _ = std.os.into_raw(move fd)
+            // from here on it is like any other HTTP connection, and what it takes over closes it
+            if ok {
+                handle_http_connection(shared.share(), writer.share(), board.share(), raw, Secure.of_link(move seat))
+                return
+            }
+        } else if serves && hello is .Some(.Feed { node }) {
+            std.sync.Shared.with_mutex(switch, { mut s => s.joined.push((move seat, node.clone())) })
+            feed_waker.wake()
+            return
+        }
+    }
+    std.sys.Net.close_quiet(std.os.from_raw(raw))
+}
+
+/// Connects pipes to the leader for the workers, for good.
+fn run_caller(
+    move shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    move switch: std.sync.Shared<std.sync.Mutex<Switchboard>>,
+    move inboxes: std.sync.Shared<std.sync.Mutex<Inboxes>>,
+    move called: std.sync.Shared<std.sync.Semaphore>,
+    wakers: Vec<std.sys.Waker>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random } {
+    defer std.sync.Shared.release_mutex(move shared)
+    defer std.sync.Shared.release_mutex(move switch)
+    defer std.sync.Shared.release_mutex(move inboxes)
+    defer std.sync.Shared.release(move called)
+    while true {
+        std.sync.Shared.with(called, { s => s.acquire(1) })
+        let job = std.sync.Shared.with_mutex(switch, { mut s => { let first: Option<PipeCall> = try { .Some(s.calls.remove(0)?) } catch { std.NotFound { .. } => .None }; first } })
+        let .Some(call) = job else { continue }
+        let to = std.sync.Shared.with_mutex(shared, { mut st => (st.leader_node(), st.broker.token_secret.clone()) })
+        let seat: Option<LinkSeat> = .None
+        if to.0 is .Some(node) && call_server(node, to.1, .Pipe { user: call.user.clone() }) is .Open(s) { seat = .Some(move s) }
+        std.sync.Shared.with_mutex(inboxes, { mut b => b.pipes[call.worker].push(PipeReady { conn: call.conn, serial: call.serial, seat: move seat }) })
+        wakers[call.worker].wake()
+    }
+}

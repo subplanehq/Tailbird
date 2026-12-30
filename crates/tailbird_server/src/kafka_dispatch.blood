@@ -93,6 +93,25 @@ fn any_server_answers(p: PreparedKafkaFrame) -> bool {
         || key == tailbird_proto.API_METADATA || key == tailbird_proto.API_FIND_COORDINATOR || key == tailbird_proto.API_DESCRIBE_CLUSTER
 }
 
+/// Whether a server that follows the leader's log can answer this. `wrote` says whether the client has
+/// sent something to the leader through this connection: then only the leader knows all of its messages.
+fn mirror_answers(state: ServerState, p: PreparedKafkaFrame, wrote: bool) -> bool {
+    if p.fast is .Fetch(_) { return true }
+    let .Some(req) = p.request else { return any_server_answers(p) }
+    // the leader may have to make a topic
+    if req.body is .Metadata(m) && m.topics is .Some(list) {
+        for t in list { if t.name is .Some(name) && state.broker.describe_topic(name).error_code != tailbird_types.ERR_NONE { return false } }
+    }
+    let key = req.header.api_key
+    any_server_answers(p) || key == tailbird_proto.API_FETCH || (key == tailbird_proto.API_LIST_OFFSETS && !wrote)
+}
+
+/// Whether the client expects no answer.
+fn wants_no_answer(p: PreparedKafkaFrame) -> bool {
+    if p.fast is .Produce(f) { return f.acks == 0 }
+    p.request is .Some(req) && req.body is .Produce(r) && r.acks == 0
+}
+
 struct AclContext {
     enabled: bool
     principal: str
@@ -663,7 +682,7 @@ fn metadata_auto_create_topic(mut state: ServerState, name: str) -> tailbird_bro
 }
 
 @inline(never)
-fn metadata_partitions(state: ServerState, desc: tailbird_broker.TopicDescription) -> Vec<tailbird_proto.MetadataResponsePartition> {
+fn metadata_partitions(state: ServerState, desc: tailbird_broker.TopicDescription, zone: str) -> Vec<tailbird_proto.MetadataResponsePartition> {
     if desc.error_code != tailbird_types.ERR_NONE {
         return []
     }
@@ -672,7 +691,7 @@ fn metadata_partitions(state: ServerState, desc: tailbird_broker.TopicDescriptio
         parts.push(tailbird_proto.MetadataResponsePartition {
             error_code: if state.leader_id() < 0 { ERR_LEADER_NOT_AVAILABLE } else { tailbird_types.ERR_NONE }
             partition_index: p.partition
-            leader_id: state.leader_id()
+            leader_id: state.partition_home(desc.config.name, p.partition, zone)
             leader_epoch: 0
             replica_nodes: state.server_ids()
             isr_nodes: state.server_ids()
@@ -682,7 +701,7 @@ fn metadata_partitions(state: ServerState, desc: tailbird_broker.TopicDescriptio
     parts
 }
 
-fn handle_metadata(mut state: ServerState, mreq: tailbird_proto.MetadataRequest) -> tailbird_proto.MetadataResponse {
+fn handle_metadata(mut state: ServerState, mreq: tailbird_proto.MetadataRequest, zone: str) -> tailbird_proto.MetadataResponse {
     let allow_auto = mreq.allow_auto_topic_creation
     let requested: Vec<tailbird_proto.MetadataRequestTopic> = match mreq.topics {
         .Some(list) => list,
@@ -735,7 +754,7 @@ fn handle_metadata(mut state: ServerState, mreq: tailbird_proto.MetadataRequest)
                     name: .Some(name.clone())
                     topic_id: topic_uuid(name)
                     is_internal: false
-                    partitions: metadata_partitions(state, desc)
+                    partitions: metadata_partitions(state, desc, zone)
                     topic_authorized_operations: UNKNOWN_AUTHORIZED_OPS
                 })
             }
@@ -1214,7 +1233,7 @@ fn direct_fetch_data(
     if partition < 0 || partition >= ts.config.partitions { return .None }
     let p = ts.partitions[partition.to_u64()]
     let log_start = p.log_start_offset
-    if fetch_offset < log_start || fetch_offset > p.next_offset { return .None }
+    if fetch_offset < log_start || (fetch_offset > p.next_offset && !state.broker.follows) { return .None }
     let seen = state.broker.visible(p)
     let hwm = seen.0
     let lso = seen.1
@@ -1369,7 +1388,7 @@ fn handle_fetch_single(
                 let fetch_bytes: u64 = rec_bytes.len()
                 if data.pieces.len() > 0 {
                     fetch_bytes = pieces_size(data.pieces)
-                    state.reads.push(DiskRead { topic: 0, partition: 0, pieces: data.pieces })
+                    state.reads.push(DiskRead { topic: 0, partition: 0, pieces: data.pieces, epoch: state.log.epoch })
                 }
                 state.admin.metrics.bytes_out = state.admin.metrics.bytes_out.wrapping_add(fetch_bytes)
                 let throttle_ms = fetch_throttle_ms(mut state, client_id, fetch_bytes)
@@ -2064,7 +2083,7 @@ fn handle_describe_configs(mut state: ServerState, dreq: tailbird_proto.Describe
         let err_code: i16 = tailbird_types.ERR_NONE
         let configs: Vec<tailbird_proto.DescribeConfigsConfig> = []
         if r.resource_type == 4 {
-            if r.resource_name.is_empty() || r.resource_name == "${state.config.node_id}" {
+            if r.resource_name.is_empty() || state.is_server(r.resource_name) {
                 configs = configs_from_broker(state.config, r.configuration_keys)
             } else {
                 err_code = tailbird_types.ERR_INVALID_REQUEST
@@ -2383,7 +2402,7 @@ fn handle_alter_partition_reassignments(
             {
                 tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
             } else if p.replicas is .Some(replicas) {
-                if replicas.len() == 1 && replicas[0] == state.config.node_id {
+                if replicas.len() == 1 && state.is_server("${replicas[0]}") {
                     tailbird_types.ERR_NONE
                 } else {
                     ERR_INVALID_REPLICA_ASSIGNMENT
@@ -3969,7 +3988,7 @@ fn share_fetch_records(
         })
     }
     if pieces.len() > 0 {
-        state.reads.push(DiskRead { topic: topic, partition: partition, pieces: pieces })
+        state.reads.push(DiskRead { topic: topic, partition: partition, pieces: pieces, epoch: state.log.epoch })
     }
     (.Some(all_payload), acquired)
 }
@@ -5507,7 +5526,7 @@ fn execute_prepared_request_frame(
             api_keys: tailbird_proto.supported_api_versions()
             throttle_time_ms: 0
         })
-        .Metadata(mreq) => .Metadata(handle_metadata(mut state, mreq))
+        .Metadata(mreq) => .Metadata(handle_metadata(mut state, mreq, client_zone(client_id)))
         .CreateTopics(creq) => .CreateTopics(handle_create_topics(mut state, creq, auth))
         .DeleteTopics(dreq) => .DeleteTopics(handle_delete_topics(mut state, dreq, auth))
         .DeleteRecords(dreq) => .DeleteRecords(handle_delete_records(mut state, dreq))

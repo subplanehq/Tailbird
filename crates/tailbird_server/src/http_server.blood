@@ -466,6 +466,13 @@ pub fn http_response_keeps_alive(resp: [u8]) -> bool {
     false
 }
 
+/// Whether this is about the server itself, and not about what all servers have together.
+fn is_about_this_server(raw_req: [u8]) -> bool {
+    let scan = scan_http_head(raw_req)
+    for path in ["/health", "/livez", "/readyz", "/metrics"] { if target_matches_path(raw_req, scan, path) { return true } }
+    scan.status != 0u16
+}
+
 priv fn target_matches_path(raw_req: [u8], scan: HttpHeadScan, path: str) -> bool {
     let len = scan.target_end - scan.target_start
     let plen = path.len()

@@ -38,12 +38,14 @@ fn run_janitor(
     move shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
     move board: std.sync.Shared<std.sync.Mutex<SaveBoard>>,
     place: tailbird_storage.BucketPlace,
+    move switch: std.sync.Shared<std.sync.Mutex<Switchboard>>,
     author: LogAuthor,
     every_ns: u64,
     wakers: Vec<std.sys.Waker>,
 ) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     defer std.sync.Shared.release_mutex(move shared)
     defer std.sync.Shared.release_mutex(move board)
+    defer std.sync.Shared.release_mutex(move switch)
     let c = tailbird_storage.S3Client.new(place)
     defer c.close()
     let j = Janitor { author: author.clone(), every_ns: every_ns, empty: Map.new(), unused: Map.new(), round: 0, copies: 0 }
@@ -51,10 +53,18 @@ fn run_janitor(
     while true {
         let slept = try { std.tasks.sleep(std.time.millis((every_ns / 1000000).to_i64()))?; true } catch { std.tasks.Cancelled { .. } => false }
         if !slept { return }
+        // only the leader cleans up, and what it noted down is worth nothing in another term
+        let lead = std.sync.Shared.with_mutex(shared, { mut st => st.log.lead })
+        if lead == 0 { continue }
+        if lead != j.author.term {
+            j.author.term = lead
+            j.empty.clear()
+            j.unused.clear()
+        }
         j.round += 1
         let now_ms = std.time.wall_ns() / 1000000
         let changed = std.sync.Shared.with_mutex(shared, {
-            mut st => {
+            mut st => if st.log.lead != lead { false } else {
                 let before = st.log.queued
                 st.forget_old(now_ms)
                 st.drop_empty(mut j.empty)
@@ -64,18 +74,18 @@ fn run_janitor(
         if changed { save_soon(board, wakers) }
         try {
             while true {
-                let plan = std.sync.Shared.with_mutex(shared, { mut st => st.plan_merge() })
+                let plan = std.sync.Shared.with_mutex(shared, { mut st => if st.log.lead == lead { st.plan_merge() } else { MergePlan { pieces: [], from: Map.new() } } })
                 if plan.pieces.len() == 0 { break }
                 let body = collect(mut c, plan)?
                 j.copies += 1
                 let key = "data/${tailbird_storage.hex(author.nonce)}-m${padded(j.copies)}"
                 let _ = c.put(key, body, [], false)?
-                std.sync.Shared.with_mutex(shared, { mut st => st.merge(key, plan.pieces) })
+                std.sync.Shared.with_mutex(shared, { mut st => if st.log.lead == lead { st.merge(key, plan.pieces) } })
                 save_soon(board, wakers)
             }
             if !j.sweep(mut c, shared)? {
-                std.sys.Stdio.eprintln("tailbird stopped: another server took over the bucket")
-                std.sys.Process.exit(1)
+                std.sync.Shared.with_mutex(switch, { mut s => { if s.lead == lead { s.overtaken = true } } })
+                wakers[wakers.len() - 1].wake()
             }
             told = false
         } catch {
@@ -238,7 +248,9 @@ priv fn Janitor.sweep(mut j: Janitor, mut c: tailbird_storage.S3Client, shared: 
     let found = c.list_all("data/", "")?
     if done > 0 { found.append_move(c.list_all("log/", log_key(done + 1))?) }
     // whatever another server writes from here on isn't in `found`
-    let from = std.sync.Shared.with_mutex(shared, { mut st => st.log.saved_number + 1 })
+    let look = std.sync.Shared.with_mutex(shared, { mut st => (st.log.saved_number + 1, st.log.lead) })
+    if look.1 != j.author.term { return true }
+    let from = look.0
     if !log_is_ours(mut c, from, j.author)? { return false }
     let needed: Map<str, bool> = Map.new()
     std.sync.Shared.with_mutex(shared, { mut st => { for h in st.log.segments.values_view() { needed.insert(h.key.clone(), true) } } })

@@ -31,6 +31,8 @@ pub struct MessageLog {
     /// The log up to this object is in the bucket, and with it all segments before this one.
     saved_number: u64 = 0
     saved_segment: u32 = 0
+    /// Counts how often the state was read anew, as a segment may have got another meaning then.
+    epoch: u64 = 0
 }
 
 priv struct QueuedEntry {
@@ -51,6 +53,7 @@ pub struct DiskRead {
     pub topic: u64
     pub partition: u64
     pub pieces: Vec<DiskPiece>
+    epoch: u64 = 0
 }
 
 pub struct DiskPiece {
@@ -247,7 +250,7 @@ fn batch_records(mut state: ServerState, batches: Vec<tailbird_types.StoredBatch
             raw: b.raw_bytes.clone()
         })
     }
-    state.reads.push(DiskRead { topic: topic, partition: partition, pieces: pieces })
+    state.reads.push(DiskRead { topic: topic, partition: partition, pieces: pieces, epoch: state.log.epoch })
     []
 }
 

@@ -164,7 +164,7 @@ fn MessageLog.take_flight(mut log: MessageLog, number: u64, author: LogAuthor) -
     let segment: Option<Segment> = .None
     let apart = body.len() > INLINE_BYTES
     if body.len() > 0 {
-        let key = if apart { "data/${tailbird_storage.hex(author.nonce)}-${padded(log.segment.to_u64())}" } else { "" }
+        let key = if apart { "data/${tailbird_storage.hex(author.nonce)}-${author.term}-${padded(log.segment.to_u64())}" } else { "" }
         segment = .Some(Segment { id: log.segment, key: key, len: body.len(), crc: std.hash.crc32c(body) })
     }
     let object = encode_log_head(number, author, segment, entries)

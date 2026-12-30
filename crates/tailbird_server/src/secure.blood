@@ -20,6 +20,10 @@ pub struct Secure {
     /// Records to send, and how many bytes of them are sent.
     out: std.bytes.Bytes
     sent: u64
+    /// The keys of a pipe from another server, which has no TLS.
+    link: Option<LinkKeys> = .None
+    /// What the frames of a pipe say about how far the log is written.
+    number: u64 = 0
 }
 
 /// Reads the certificate chain and the key that `--tls-cert` and `--tls-key` name.
@@ -112,9 +116,28 @@ priv fn Secure.read_records(mut s: Secure, move session: tls.Session, mut plain:
     .None
 }
 
+/// The leader's end of a link.
+fn Secure.of_link(move seat: LinkSeat) -> Secure {
+    let s = Secure.new(0)
+    s.on = true
+    s.link = .Some(seat.keys)
+    s.arrived = seat.arrived
+    s
+}
+
 /// Goes on with what is in `arrived` and appends what the client sent to `plain`. Answers of TLS
 /// itself go to `out`. False means that the connection is over, once `out` is sent.
 fn Secure.receive(mut s: Secure, mut plain: std.bytes.Bytes) -> bool {
+    if std.mem.take(mut s.link) is .Some(keys) {
+        defer { s.link = .Some(move keys) }
+        while true {
+            match keys.open(mut s.arrived) {
+                .More => { return true }
+                .Broken => { return false }
+                .Frame { body, .. } => plain.push_bytes(body)
+            }
+        }
+    }
     let .Some(held) = claim(s.handle) else { return false }
     let (lease, state) = move held
     let next: Option<TlsState> = match move state {
@@ -133,6 +156,10 @@ fn Secure.receive(mut s: Secure, mut plain: std.bytes.Bytes) -> bool {
 
 /// Appends `plain` to `out` as records. False means that nothing more can be sent.
 fn Secure.seal(mut s: Secure, plain: [u8]) -> bool {
+    if std.mem.take(mut s.link) is .Some(keys) {
+        defer { s.link = .Some(move keys) }
+        return keys.seal(s.number, plain, mut s.out)
+    }
     let .Some(held) = claim(s.handle) else { return false }
     let (lease, state) = move held
     let next: Option<TlsState> = match move state {
