@@ -10,7 +10,7 @@ fn say(s: str) -> () needs { std.sys.Stdio } {
 }
 
 pub fn usage_text() -> str {
-    "tailbird - Blood Kafka-compatible broker\n\nusage:\n  tailbird start [--host HOST] [--port 9092] [--http-port 8080] [--data-dir DIR] [--node-id 1] [--durable] [--sasl-user USER:PASS] [--require-auth]\n  tailbird storage check [--dir DIR]\n  tailbird storage move --from DIR --to DIR\n  tailbird sim [--seeds 100] [--ops 200] [--bug none|ack-before-flush|commit-old-term|drop-idempotence|premature-object-delete|allow-split-brain-commit]\n  tailbird version\n  tailbird help | --help | -h\n\nflags:\n  --require-auth  require SASL authentication before other Kafka APIs are allowed\n"
+    "tailbird - Blood Kafka-compatible broker\n\nusage:\n  tailbird start [--host HOST] [--port 9092] [--http-port 8080] [--data-dir DIR] [--node-id 1] [--durable] [--sasl-user USER:PASS] [--require-auth] [--tls-cert FILE --tls-key FILE]\n  tailbird storage check [--dir DIR]\n  tailbird storage move --from DIR --to DIR\n  tailbird sim [--seeds 100] [--ops 200] [--bug none|ack-before-flush|commit-old-term|drop-idempotence|premature-object-delete|allow-split-brain-commit]\n  tailbird version\n  tailbird help | --help | -h\n\nflags:\n  --sasl-user     a login for Kafka clients, and for the console and its API; repeat it for more\n  --require-auth  refuse Kafka clients and HTTP requests without a login\n  --tls-cert      certificate chain in PEM; with it, both ports accept only TLS 1.3\n  --tls-key       the key of the certificate in PEM, without a password\n"
 }
 
 fn flag_present(args: Vec<str>, start: u64, flag: str) -> bool {
@@ -111,7 +111,27 @@ fn cmd_start(args: Vec<str>) -> u8 needs { Cpu, std.sys.Stdio, std.sys.Fs, std.s
         http_port: http_port
         data_dir: data_dir
     }
-    say("tailbird server listening on kafka=${host}:${kafka_port} http=${host}:${http_port}\n")
+    let cert_path = flag_str(args, 1, "--tls-cert", "", "")
+    let key_path = flag_str(args, 1, "--tls-key", "", "")
+    if cert_path.is_empty() != key_path.is_empty() {
+        say("tailbird server failed: --tls-cert and --tls-key need each other\n")
+        return 2
+    }
+    let loaded: Option<tls.TlsServer> = if cert_path.is_empty() { .None } else {
+        try { .Some(load_tls(cert_path, key_path)?) } catch {
+            std.sys.IoError { kind, path } => { say("tailbird server failed: $path: ${kind}\n"); .None }
+            err => { say("tailbird server failed: the certificate or its key can't be used: ${err}\n"); .None }
+        }
+    }
+    let refused = loaded is .None && !cert_path.is_empty()
+    let server = std.sync.Shared.new_mutex<Option<tls.TlsServer>>(move loaded)
+    defer release_tls(move server)
+    if refused { return 1 }
+    let scheme = if !cert_path.is_empty() { "https" } else { "http" }
+    say("tailbird server listening on kafka=${host}:${kafka_port} $scheme=${host}:${http_port}\n")
+    if require_auth && scheme == "http" && host != "127.0.0.1" && host != "localhost" && host != "::1" {
+        say("warning: without --tls-cert, others on the network can read the passwords\n")
+    }
     let ok: bool = try {
         let state = if durable {
             ServerState.open_durable(config)?
@@ -123,9 +143,9 @@ fn cmd_start(args: Vec<str>) -> u8 needs { Cpu, std.sys.Stdio, std.sys.Fs, std.s
         }
         state.require_auth = require_auth
         for entry in sasl_users {
-            let _ = register_sasl_user(mut state, entry.0, entry.1)
+            if register_sasl_user(mut state, entry.0, entry.1) { state.http_users.push(entry.0.clone()) }
         }
-        serve_state(config, move state)?
+        serve_state(config, move state, server)?
         true
     } catch {
         std.sys.IoError { kind: .Invalid, path } => { say("tailbird server failed: $path is damaged or was overwritten, so it was left as it is\n"); false }

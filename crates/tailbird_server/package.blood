@@ -12,5 +12,6 @@ Package {
         Dep { name: "tailbird_broker", source: .Path { path: "../tailbird_broker" } }
         Dep { name: "tailbird_features", source: .Path { path: "../tailbird_features" } }
         Dep { name: "tailbird_sim", source: .Path { path: "../tailbird_sim" } }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

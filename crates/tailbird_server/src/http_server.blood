@@ -43,6 +43,8 @@ pub fn http_reason(status: u16) -> str {
     if status == 201 { return "Created" }
     if status == 204 { return "No Content" }
     if status == 400 { return "Bad Request" }
+    if status == 401 { return "Unauthorized" }
+    if status == 403 { return "Forbidden" }
     if status == 404 { return "Not Found" }
     if status == 405 { return "Method Not Allowed" }
     if status == 409 { return "Conflict" }
@@ -205,6 +207,11 @@ priv struct HttpHeadScan {
     method_end: u64 = 0
     target_start: u64 = 0
     target_end: u64 = 0
+    /// Where the value of the Authorization header is.
+    login_start: u64 = 0
+    login_end: u64 = 0
+    /// Whether a browser says that a page of another site sent this.
+    foreign: bool = false
 }
 
 priv fn scan_http_head(raw_req: [u8]) -> HttpHeadScan {
@@ -273,6 +280,9 @@ priv fn scan_http_head(raw_req: [u8]) -> HttpHeadScan {
     let seen_content_length = false
     let saw_keep_alive = false
     let saw_close = false
+    let login_start: u64 = 0
+    let login_end: u64 = 0
+    let foreign = false
     let cursor = if line_end < header_body_end { line_end + 2 } else { header_body_end }
     while cursor < header_body_end {
         let this_end = std.bytes.find(raw_req, cursor, header_body_end, b"\r\n")
@@ -331,6 +341,14 @@ priv fn scan_http_head(raw_req: [u8]) -> HttpHeadScan {
                 }
                 content_length = n
                 seen_content_length = true
+            } else if std.bytes.eq_ignore_ascii_case(raw_req, cursor, colon, "authorization") {
+                if login_end != 0 {
+                    return HttpHeadScan { status: 400u16, header_end: head_end, head_only: is_head }
+                }
+                login_start = colon + 1
+                login_end = this_end
+            } else if std.bytes.eq_ignore_ascii_case(raw_req, cursor, colon, "sec-fetch-site") {
+                foreign = std.bytes.find(raw_req, colon + 1, this_end, b"-site") < this_end
             } else if std.bytes.eq_ignore_ascii_case(raw_req, cursor, colon, "connection") {
                 let vs = colon + 1
                 let ve = this_end
@@ -380,6 +398,9 @@ priv fn scan_http_head(raw_req: [u8]) -> HttpHeadScan {
         method_end: sp1
         target_start: target_start
         target_end: sp2
+        login_start: login_start
+        login_end: login_end
+        foreign: foreign
     }
 }
 
@@ -458,6 +479,19 @@ priv fn target_matches_path(raw_req: [u8], scan: HttpHeadScan, path: str) -> boo
     raw_req[scan.target_start + plen] == 63
 }
 
+/// Whether the header names one of the users who may use the HTTP side, with the right password.
+priv fn http_login_ok(state: ServerState, header: [u8]) -> bool {
+    let text: str = try { std.text.from_utf8_slice(header)?.trim() } catch { std.Malformed => "" }
+    if text.len() < 6 || std.text.ascii_lower_str(text[0..6].clone()) != "basic " { return false }
+    let pair: str = try {
+        std.text.from_utf8_slice(std.enc.base64_decode_vec(text[6..text.len()].trim(), .Standard)?)?
+    } catch { _ => "" }
+    let .Some(login) = parse_sasl_user_pair(pair) else { return false }
+    let known = false
+    for u in state.http_users { known = known || u == login.0 }
+    known && state.broker.sasl.verify_plain(login.0, login.1)
+}
+
 pub fn handle_http_bytes_into(
     mut state: ServerState,
     raw_req: [u8],
@@ -503,6 +537,23 @@ pub fn handle_http_bytes_into(
             push_readyz_response(mut tx, state.admin.ready, is_head, keep_alive)
             return keep_alive
         }
+    }
+    if state.require_auth {
+        if !http_login_ok(state, raw_req[scan.login_start..scan.login_end]) {
+            let body = b"{\"error_code\":401,\"message\":\"Login required\"}"
+            tx.push_str("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"tailbird\", charset=\"UTF-8\"\r\nContent-Type: application/json\r\nContent-Length: ")
+            tx.push_u64(body.len())
+            tx.push_str("\r\nConnection: close\r\n\r\n")
+            if !is_head { tx.push_bytes(body) }
+            return false
+        }
+        // a browser adds the login by itself, also to what a page of another site makes it send
+        if scan.foreign && !is_get && !is_head {
+            write_error_into(mut tx, 403u16, b"{\"error_code\":403,\"message\":\"Forbidden\"}", scan.head_only)
+            return false
+        }
+    }
+    if is_get || is_head {
         if target_matches_path(raw_req, scan, "/metrics") {
             sync_admin(mut state)
             state.admin.recompute_gauges()
