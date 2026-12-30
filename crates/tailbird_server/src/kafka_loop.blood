@@ -61,6 +61,8 @@ priv struct Conn {
     watches: Vec<u64>
     until: u64
     closing: bool
+    /// Whether answers were lost, so that none may follow.
+    cut: bool = false
     secure: Secure
     /// Answers in order, the first of which waits for messages from the bucket, or for the leader.
     line: Vec<Filling>
@@ -683,15 +685,19 @@ priv fn Worker.settle(mut w: Worker, i: u64, shared: std.sync.Shared<std.sync.Mu
 /// Everything these answers refer to is saved, so they can go out.
 priv fn Worker.answer(mut w: Worker, links: Links, move answers: Vec<Answer>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
     for a in move answers {
+        if w.conns[a.conn].cut {
+            if a.resp.reads.len() > 0 { w.unpin += 1 }
+            continue
+        }
         if a.forward is .Some(f) {
-            let answered = f.answered
-            w.pass_on(links, a.conn, move f)
-            if answered {
+            // first of all, so that it is known who waits if this fails at once
+            if f.answered {
                 let waits = Filling.new(a.conn, no_response())
                 waits.remote = true
                 w.conns[a.conn].line.push(move waits)
                 if w.conns[a.conn].line.len() == 1 { w.lines.push(a.conn) }
             }
+            w.pass_on(links, a.conn, move f)
             continue
         }
         if w.in_bucket && (a.resp.reads.len() > 0 || w.conns[a.conn].line.len() > 0) {
@@ -1060,6 +1066,7 @@ priv fn Worker.lose_pipe(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Pol
     for f in w.conns[i].line { if f.reads.len() > 0 { w.unpin += 1 } }
     w.conns[i].line.clear()
     w.conns[i].closing = true
+    w.conns[i].cut = true
     w.list(i)
 }
 
@@ -1126,6 +1133,8 @@ priv fn Worker.round(mut w: Worker, links: Links, wakers: Vec<std.sys.Waker>) ne
     }
     if jobs.len() > 0 || joins.len() > 0 {
         let answers: Vec<Answer> = []
+        // without a leader to tell about crates, messages go the usual way
+        if w.ships { w.ships = std.sync.Shared.with_mutex(links.ship, { mut d => d.term != 0 }) }
         let target = std.sync.Shared.with_mutex(links.shared, {
             mut st => {
                 answers = run_jobs(mut st, mut w, move jobs, now)
