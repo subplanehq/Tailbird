@@ -302,7 +302,7 @@ priv fn conn_receive(mut c: Conn) needs { std.sys.Net } {
         let want: u64 = 65536
         if c.rx.len() - c.pos >= 4 {
             let whole = 4 + std.num.min(kafka_frame_length(c.rx, c.pos), MAX_KAFKA_FRAME_BYTES)
-            if whole > c.rx.len() - c.pos { want = std.num.max(want, whole - (c.rx.len() - c.pos)) }
+            if whole > c.rx.len() - c.pos { want = std.num.clamp(whole - (c.rx.len() - c.pos), want, FRAME_STEP_BYTES) }
         }
         let got: Option<u64> = try {
             .Some(if c.secure.on {

@@ -1,6 +1,9 @@
 namespace tailbird_server
 
-pub const MAX_KAFKA_FRAME_BYTES: u64 = 16777216
+/// As in Kafka, where it is `socket.request.max.bytes`.
+pub const MAX_KAFKA_FRAME_BYTES: u64 = 104857600
+/// A request gets memory in steps of this, so that its length alone claims no more.
+const FRAME_STEP_BYTES: u64 = 16777216
 pub const MAX_HTTP_HEADER_BYTES: u64 = 65536
 pub const MAX_HTTP_BODY_BYTES: u64 = 16777216
 pub const MAX_HTTP_REQUESTS_PER_CONNECTION: u32 = 1024
