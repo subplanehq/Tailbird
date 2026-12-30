@@ -1896,6 +1896,12 @@ priv fn handle_compatibility_route(r: SchemaRegistry, segs: Vec<str>, body: str)
     }
 }
 
+/// Whether a request to this path that isn't a GET may change the registry.
+pub fn changes_schemas(path: str) -> bool {
+    let segs = schema_path_segments(path)
+    segs.len() > 0 && (segs[0] == "subjects" || segs[0] == "config")
+}
+
 pub fn SchemaRegistry.handle_http(mut r: SchemaRegistry, method: str, path: str, body: str) -> HttpReply {
     let m = std.text.ascii_upper_str(method.trim())
     let segs = schema_path_segments(path)

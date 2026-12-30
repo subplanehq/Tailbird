@@ -405,6 +405,47 @@ fn journal_txn_offset_commit_payload(tid: str, pid: i64, epoch: i16, group_id: s
     w.into_vec()
 }
 
+/// What happened to messages of a share group: ranges of offsets, their state and number of deliveries.
+fn journal_share_payload(group: str, topic: str, partition: i32, notes: Vec<ShareNote>) -> Vec<u8> {
+    let w = journal_header(28, 64 + notes.len() * 24)
+    w.write_string(group)
+    w.write_string(topic)
+    w.write_i32(partition)
+    w.write_u32(notes.len().to_u32())
+    for n in notes {
+        w.write_i64(n.first)
+        w.write_i64(n.last)
+        w.write_i32(n.state)
+        w.write_i32(n.count)
+    }
+    w.into_vec()
+}
+
+fn journal_alter_share_payload(group: str, topic: str, partition: i32, start: i64) -> Vec<u8> {
+    let w = journal_header(29, 64)
+    w.write_string(group)
+    w.write_string(topic)
+    w.write_i32(partition)
+    w.write_i64(start)
+    w.into_vec()
+}
+
+fn journal_delete_share_payload(group: str, topic: str) -> Vec<u8> {
+    let w = journal_header(30, 64)
+    w.write_string(group)
+    w.write_string(topic)
+    w.into_vec()
+}
+
+/// A request that changed the schema registry.
+fn journal_schema_payload(method: str, path: str, body: str) -> Vec<u8> {
+    let w = journal_header(31, 64 + body.len())
+    w.write_string(method)
+    w.write_bytes(std.bytes.of_str(path))
+    w.write_bytes(std.bytes.of_str(body))
+    w.into_vec()
+}
+
 fn journal_end_txn_payload(tid: str, pid: i64, epoch: i16, committed: bool) -> Vec<u8> {
     let w = journal_txn_header(23, tid, pid, epoch)
     w.write_bool(committed)
@@ -669,6 +710,34 @@ fn replay_journal_payload(mut state: ServerState, payload: [u8], at: u64) -> boo
         } else {
             let _ = state.broker.end_txn(tid, pid, epoch, r.read_bool()?)
         }
+    } else if tag == 28 {
+        let group = r.read_string()?
+        let topic = r.read_string()?
+        let partition = r.read_i32()?
+        for _ in 0..r.read_u32()? {
+            let first = r.read_i64()?
+            let last = r.read_i64()?
+            let what = r.read_i32()?
+            state.broker.share_note(group, topic, partition, first, last, what, r.read_i32()?)
+            if what == 3 && state.broker.topics.contains_str("$topic.dlq") { journal_refresh_produced_topic(mut state, "$topic.dlq") }
+        }
+        if !state.admin.groups.contains_str(group) { upsert_group(mut state.admin, group, "Empty", 0, []) }
+    } else if tag == 29 {
+        let group = r.read_string()?
+        let topic = r.read_string()?
+        let partition = r.read_i32()?
+        if !state.broker.share_groups.contains_str(group) { let _ = state.broker.configure_share_group(group, 3) }
+        let _ = state.broker.alter_share_group_offsets(group, topic, partition, r.read_i64()?)
+    } else if tag == 30 {
+        let group = r.read_string()?
+        let _ = state.broker.delete_share_group_offsets(group, r.read_string()?)
+    } else if tag == 31 {
+        let method = r.read_string()?
+        let path_bytes = r.read_bytes()?
+        let path = try { std.text.from_utf8_slice(path_bytes)? } catch { std.Malformed => { return false } }
+        let body_bytes = r.read_bytes()?
+        let body = try { std.text.from_utf8_slice(body_bytes)? } catch { std.Malformed => { return false } }
+        let _ = state.admin.schemas.handle_http(method, path, body)
     } else if tag == 27 {
         let number = r.read_u32()?
         let key = r.read_string()?

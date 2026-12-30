@@ -608,10 +608,11 @@ pub fn handle_http_bytes_into(
         || std.bytes.eq_ignore_ascii_case(raw_req, scan.method_start, scan.method_end, "PATCH")
     let dispatch_method = if is_head { "GET" } else { method }
     let reply = tailbird_features.handle_http(mut state.admin, tailbird_features.HttpRequest {
-        method: dispatch_method
-        path: target
-        body: body
+        method: dispatch_method.clone()
+        path: target.clone()
+        body: body.clone()
     })
+    if mutating && reply.status < 300 && tailbird_features.changes_schemas(target) { journal_persist(mut state, journal_schema_payload(method, target, body)) }
     if mutating {
         reconcile_admin_topics(mut state)
     }

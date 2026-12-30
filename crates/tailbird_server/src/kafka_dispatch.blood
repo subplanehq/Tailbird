@@ -491,6 +491,14 @@ fn share_ack_type_of(v: i8) -> tailbird_broker.ShareAckType {
     .Accept
 }
 
+/// What happened to the messages from `first` to `last`.
+struct ShareNote {
+    first: i64
+    last: i64
+    state: i32
+    count: i32
+}
+
 fn apply_share_acks(
     mut state: ServerState,
     gid: str,
@@ -500,6 +508,8 @@ fn apply_share_acks(
     batches: Vec<tailbird_proto.ShareAcknowledgementBatch>,
 ) -> i16 {
     let first_err: i16 = tailbird_types.ERR_NONE
+    let notes: Vec<ShareNote> = []
+    let buried = false
     for b in batches {
         let first = b.first_offset
         let last = b.last_offset
@@ -522,9 +532,26 @@ fn apply_share_acks(
                 if ar.error_code != tailbird_types.ERR_NONE && first_err == tailbird_types.ERR_NONE {
                     first_err = ar.error_code
                 }
+                if ar.error_code == tailbird_types.ERR_NONE {
+                    let to: i32 = if ar.dead_lettered { 3 } else if ack_code == 2 { 0 } else { 2 }
+                    buried = buried || ar.dead_lettered
+                    let n = notes.len()
+                    if n > 0 && notes[n - 1].last + 1 == off && notes[n - 1].state == to && notes[n - 1].count == ar.delivery_count {
+                        notes[n - 1].last = off
+                    } else { notes.push(ShareNote { first: off, last: off, state: to, count: ar.delivery_count }) }
+                }
                 off += 1
             }
         }
+    }
+    if notes.len() > 0 && state.log.durable { journal_persist(mut state, journal_share_payload(gid, topic_name, partition_index, notes)) }
+    if buried {
+        let dlq = "$topic_name.dlq"
+        if state.broker.topics.contains_str(dlq) && !state.admin.topics.contains_str(dlq) {
+            let _ = register_topic_id(mut state, dlq)
+            refresh_admin_topic(mut state, dlq)
+        }
+        if !state.broker.holds_back { state.news.tell(dlq, 0) }
     }
     first_err
 }
@@ -4486,6 +4513,7 @@ fn handle_alter_share_group_offsets(
                 p.partition_index,
                 p.start_offset,
             )
+            if err_code == tailbird_types.ERR_NONE { journal_persist(mut state, journal_alter_share_payload(group_id, topic_name, p.partition_index, p.start_offset)) }
             partitions.push(tailbird_proto.AlterShareGroupOffsetsResponsePartition {
                 partition_index: p.partition_index
                 error_code: err_code
@@ -4516,6 +4544,7 @@ fn handle_delete_share_group_offsets(
         let t = dreq.topics[ti]
         let topic_name = t.topic_name.clone()
         let err_code = state.broker.delete_share_group_offsets(group_id, topic_name)
+        if err_code == tailbird_types.ERR_NONE { journal_persist(mut state, journal_delete_share_payload(group_id, topic_name)) }
         responses.push(tailbird_proto.DeleteShareGroupOffsetsResponseTopic {
             topic_name: topic_name.clone()
             topic_id: topic_uuid(topic_name)

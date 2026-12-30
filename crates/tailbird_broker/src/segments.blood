@@ -40,12 +40,6 @@ pub fn BrokerEngine.segment_use(e: BrokerEngine) -> Map<u32, u64> {
             }
         }
     }
-    // a share group may still hand out messages that the partition has forgotten
-    for sg in e.share_groups.values_view() {
-        for entry in sg.partitions {
-            for b in entry.state.payloads { add_use(mut out, b.place.file, b.place.len) }
-        }
-    }
     add_use(mut out, last, sum)
     out
 }
@@ -84,18 +78,6 @@ pub fn BrokerEngine.move_batches(mut e: BrokerEngine, from: Vec<tailbird_types.B
                 if place.len > 0 && files.contains(place.file) && moved.get_cloned(place_key(place)) is .Some(to) {
                     topics[t].partitions[i].batches[n].place.file = file
                     topics[t].partitions[i].batches[n].place.at = to
-                }
-            }
-        }
-    }
-    let groups = e.share_groups.values_view_mut()
-    for g in 0..groups.len() {
-        for i in 0..groups[g].partitions.len() {
-            for n in 0..groups[g].partitions[i].state.payloads.len() {
-                let place = groups[g].partitions[i].state.payloads[n].place
-                if place.len > 0 && moved.get_cloned(place_key(place)) is .Some(to) {
-                    groups[g].partitions[i].state.payloads[n].place.file = file
-                    groups[g].partitions[i].state.payloads[n].place.at = to
                 }
             }
         }

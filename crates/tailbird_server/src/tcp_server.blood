@@ -94,6 +94,7 @@ priv fn wait_saved(
     shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
     writer: std.sync.Shared<std.sync.Mutex<LogWriter>>,
     board: std.sync.Shared<std.sync.Mutex<SaveBoard>>,
+    wakers: Vec<std.sys.Waker>,
 ) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     let need = std.sync.Shared.with_mutex(shared, { mut st => (st.log.queued, st.log.lead, st.cluster is .Some(_)) })
     if !need.2 {
@@ -101,6 +102,9 @@ priv fn wait_saved(
         return true
     }
     if need.1 == 0 { return true }
+    // whoever saves only does it if somebody waits
+    let ask = std.sync.Shared.with_mutex(board, { mut b => { let more = b.term == need.1 && b.saved < need.0; if more { b.waiting += 1 }; more } })
+    if ask { wakers[wakers.len() - 1].wake() }
     while true {
         let now = std.sync.Shared.with_mutex(board, { mut b => (b.saved, b.term) })
         if now.1 != need.1 { return false }
@@ -125,6 +129,8 @@ pub fn handle_http_connection(
     move board: std.sync.Shared<std.sync.Mutex<SaveBoard>>,
     raw_fd: i32,
     move secure: Secure,
+    // the last one is the saver's
+    wakers: Vec<std.sys.Waker>,
 ) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     defer std.sync.Shared.release_mutex(move writer)
     defer std.sync.Shared.release_mutex(move board)
@@ -201,7 +207,7 @@ pub fn handle_http_connection(
             close_conn = true
         }
         if tx.len() > 0 {
-            if !wait_saved(shared, writer, board) { break }
+            if !wait_saved(shared, writer, board, wakers) { break }
             if !send_bytes(fd, mut secure, tx.view_of()) {
                 close_conn = true
             }
@@ -276,6 +282,7 @@ fn http_accept_loop(
     move board: std.sync.Shared<std.sync.Mutex<SaveBoard>>,
     raw_listener: i32,
     move server: std.sync.Shared<std.sync.Mutex<Option<tls.TlsServer>>>,
+    wakers: Vec<std.sys.Waker>,
 ) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let listener = std.os.from_raw(raw_listener)
     defer release_tls(move server)
@@ -290,7 +297,7 @@ fn http_accept_loop(
             if raw < 0 { break }
             pending = reap_finished_tasks(move pending)
             let .Some(handshake) = begin_secure(server, raw) else { continue }
-            pending.push_linear(fork { handle_http_connection(shared.share(), writer.share(), board.share(), raw, Secure.new(handshake)) })
+            pending.push_linear(fork { handle_http_connection(shared.share(), writer.share(), board.share(), raw, Secure.new(handshake), wakers) })
         }
         pending.drain_with({ move t => std.tasks.Task.cancel(move t) })
     }
@@ -467,7 +474,7 @@ pub fn serve_state(config: tailbird_types.ClusterConfig, move state: ServerState
             let slept = try { std.tasks.sleep(std.time.millis(1))?; true } catch { std.tasks.Cancelled { .. } => false }
             if !slept { break }
         }
-        tasks.push_linear(fork { http_accept_loop(shared.share(), writer.share(), board.share(), ports.http, server.share()) })
+        tasks.push_linear(fork { http_accept_loop(shared.share(), writer.share(), board.share(), ports.http, server.share(), wakers) })
         kafka_accept_loop(shared, inboxes, wakers, ports.kafka, server)
         tasks.drain_with({ move t => std.tasks.Task.cancel(move t) })
     }

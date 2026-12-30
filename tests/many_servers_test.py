@@ -313,14 +313,7 @@ def the_web_side_is_the_same_everywhere():
     store = Bucket()
     nodes = group(store, "w1", "w2")
 
-    def web(n, method, path, body=None):
-        c = http.client.HTTPConnection("127.0.0.1", n.web, timeout=10)
-        c.request(method, path, body and json.dumps(body), {"Content-Type": "application/json"})
-        r = c.getresponse()
-        data = r.read()
-        c.close()
-        return r.status, data
-
+    web = lambda n, *args: globals()["web"](n.web, *args)
     status, data = web(nodes[1], "POST", "/subjects/s/versions", {"schema": '{"type": "string"}'})
     assert status == 200, data
     for n in nodes:
@@ -333,6 +326,20 @@ def the_web_side_is_the_same_everywhere():
     wait_for(nodes[1].leads, "nobody took over")
     assert web(nodes[1], "GET", "/subjects")[0] == 200
     nodes[1].stop()
+
+
+def schemas_and_shares_are_everywhere():
+    store = Bucket()
+    nodes = group(store, "k1", "k2")
+    leave_schemas_and_shares(nodes[1], nodes[1].web)
+    nodes[0].process.kill()
+    wait_for(nodes[1].leads, "nobody took over")
+    nodes[1].wait()
+    find_schemas_and_shares(nodes[1], nodes[1].web)
+    stop(nodes[1:])
+    late = Node(store, "k3")
+    find_schemas_and_shares(late, late.web)
+    late.stop()
 
 
 def two_servers_with_one_number_are_refused():
@@ -434,6 +441,48 @@ def large_sends_go_out_in_parts():
             got.update(new)
         assert got == confirmed[p], "messages are lost or changed"
     stop(nodes[1:])
+
+
+def nobody_waits_for_ever():
+    """A server that follows starts to upload messages itself just when the leader, which can't write, falls silent. Its clients get an answer or lose their connection."""
+    store = Bucket()
+    nodes = group(store, "e1", "e2")
+    nodes[0].create("t")
+    batch, stuck, answered = build_record_batch([(None, b"m" * 300_000)]), [], []
+    clients = [KafkaClient("127.0.0.1", nodes[1].port, 9) for _ in range(16)]
+    ready = threading.Barrier(len(clients) + 1)
+
+    def send(c):
+        c.connect()
+        try:
+            for i in range(5):
+                if i < 2:
+                    ready.wait()
+                answered.append(parse_produce_response(c.request(API_PRODUCE, 9, encode_produce_request("t", 0, batch)))[0][0]["error_code"])
+        except (KafkaTransportError, OSError) as e:
+            if "timed out" in str(e):
+                stuck.append(str(e))
+        finally:
+            c.close()
+
+    threads = [threading.Thread(target=send, args=(c,)) for c in clients]
+    for t in threads:
+        t.start()
+    ready.wait()
+    wait_for(lambda: len(answered) == len(clients), "the first messages aren't stored")
+    time.sleep(0.04)
+    store.down = True
+    ready.wait()
+    time.sleep(5.5)  # after 5 the leader sends everyone away
+    store.down = False
+    for t in threads:
+        t.join()
+    assert not stuck, f"{len(stuck)} of {len(threads)} clients never heard anything: {stuck[0]}"
+    assert not any(answered)
+    s = nodes[1]
+    s.wait()
+    s.send("t", b"goes on")
+    stop(nodes)
 
 
 class pressed:
@@ -610,7 +659,7 @@ def client_suite(nodes):
 if __name__ == "__main__":
     failed = run_tests(every_server_takes_everything, waiting_fetches_hear_at_once_everywhere, partitions_are_spread_over_the_servers, answers_keep_their_order, the_leader_dies_under_load,
                        a_silent_leader_is_replaced_and_follows, many_start_at_once_and_one_leads, logins_and_rights_hold_on_every_server,
-                       strangers_get_nothing, the_web_side_is_the_same_everywhere, two_servers_with_one_number_are_refused, an_outage_of_the_store_passes, a_server_waits_for_a_store_that_is_not_ready, large_sends_go_out_in_parts, followers_outlive_clean_ups,
+                       strangers_get_nothing, the_web_side_is_the_same_everywhere, schemas_and_shares_are_everywhere, two_servers_with_one_number_are_refused, an_outage_of_the_store_passes, a_server_waits_for_a_store_that_is_not_ready, large_sends_go_out_in_parts, nobody_waits_for_ever, followers_outlive_clean_ups,
                        one_request_may_be_as_large_as_in_kafka, a_busy_server_uploads_for_its_clients, the_client_suite_passes_through_a_busy_follower,
                        the_client_suite_passes_through_a_follower)
     for process in started:

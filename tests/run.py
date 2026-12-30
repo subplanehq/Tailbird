@@ -11,7 +11,7 @@ TESTS = {  # name: server flags (None: the script starts its own), script, its f
     "Kafka fuzzing": ([], "kafka_fuzz_bench.py", ["--port", "{kafka}", "--mode", "fuzz"]),
     "compression and admin": ([], "kafka_fuzz_bench.py", ["--port", "{kafka}", "--mode", "interop"]),
     "restarts and full disks": (None, "restart_test.py", ["{kafka}", "{http}", "{folder}"], [
-        "everything_survives", "waiting_fetches_hear_at_once", "created_topics_list_their_settings", "large_batches_in_memory", "senders_that_share_a_sync_all_get_answers",
+        "everything_survives", "schemas_and_shares_survive", "waiting_fetches_hear_at_once", "created_topics_list_their_settings", "large_batches_in_memory", "senders_that_share_a_sync_all_get_answers",
         "full_disk_confirms_nothing", "deleted_messages_free_the_disk", "damage_is_refused"]),
     "restarts under load": (None, "restart_test.py", ["{kafka}", "{http}", "{folder}"], ["many_senders_lose_nothing"]),
     "TLS and logins": (None, "tls_test.py", ["{kafka}", "{http}", "{folder}"]),
@@ -23,11 +23,11 @@ TESTS = {  # name: server flags (None: the script starts its own), script, its f
     "without a disk, clean-ups": (None, "diskless_test.py", ["{kafka}", "{http}", "{folder}"], [
         "the_bucket_stays_small", "an_old_server_cannot_go_on", "a_server_that_slept_through_everything_confirms_nothing"]),
     "one bucket, many servers": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], [
-        "every_server_takes_everything", "waiting_fetches_hear_at_once_everywhere", "partitions_are_spread_over_the_servers", "answers_keep_their_order", "the_web_side_is_the_same_everywhere",
+        "every_server_takes_everything", "waiting_fetches_hear_at_once_everywhere", "partitions_are_spread_over_the_servers", "answers_keep_their_order", "the_web_side_is_the_same_everywhere", "schemas_and_shares_are_everywhere",
         "many_start_at_once_and_one_leads", "logins_and_rights_hold_on_every_server", "strangers_get_nothing", "two_servers_with_one_number_are_refused",
         "the_client_suite_passes_through_a_follower", "followers_outlive_clean_ups", "large_sends_go_out_in_parts"]),
     "one bucket, takeovers": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], ["the_leader_dies_under_load", "a_silent_leader_is_replaced_and_follows"]),
-    "one bucket, outages": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], ["an_outage_of_the_store_passes", "a_server_waits_for_a_store_that_is_not_ready"]),
+    "one bucket, outages": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], ["an_outage_of_the_store_passes", "a_server_waits_for_a_store_that_is_not_ready", "nobody_waits_for_ever"]),
     "one bucket, busy servers": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], [
         "one_request_may_be_as_large_as_in_kafka", "a_busy_server_uploads_for_its_clients", "the_client_suite_passes_through_a_busy_follower"]),
     "one bucket, crashes at random": (None, "chaos.py", ["8", "3", "{folder}", str(here.parent / "tailbird")]),

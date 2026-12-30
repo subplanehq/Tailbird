@@ -244,7 +244,7 @@ priv fn let_in(
             let _ = std.os.into_raw(move fd)
             // from here on it is like any other HTTP connection, and what it takes over closes it
             if ok {
-                handle_http_connection(shared.share(), writer.share(), board.share(), raw, Secure.of_link(move seat))
+                handle_http_connection(shared.share(), writer.share(), board.share(), raw, Secure.of_link(move seat), wakers)
                 return
             }
         } else if serves && hello is .Some(.Feed { node }) {

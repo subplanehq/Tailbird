@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """restart_test.py KAFKA_PORT HTTP_PORT FOLDER [SERVER]: kills and restarts servers and checks that nothing confirmed is lost."""
-import os, pathlib, re, resource, socket, subprocess, sys, threading, time, traceback
+import http.client, os, pathlib, re, resource, socket, subprocess, sys, threading, time, traceback
 from e2e_kafka_test import *
 
 kafka, web_port, folder = int(sys.argv[1]), int(sys.argv[2]), pathlib.Path(sys.argv[3])
@@ -86,6 +86,86 @@ class Server:
     def committed(self, group, topic):
         r = self.ask(API_OFFSET_FETCH, 7, encode_offset_fetch_request(group, [(topic, [0])]), parse_offset_fetch_response)
         return r["topics"][0]["partitions"][0]["committed_offset"]
+
+
+FIRST_FLEXIBLE_VERSION.update({78: 0, 79: 0})  # to fetch and to acknowledge for a share group
+
+
+def share_offsets(s, group="workers", topic="jobs"):
+    """The first message that isn't done, and the ID of the topic."""
+    r = s.ask(API_DESCRIBE_SHARE_GROUP_OFFSETS, 0, encode_describe_share_group_offsets_v0_request([(group, [(topic, [0])])]), parse_describe_share_group_offsets_v0_response)
+    (t,) = r["groups"][0]["responses"]
+    return t["partitions"][0]["start_offset"], t["topic_id"]
+
+
+def share_fetch(s, topic_id, count, member="m", group="workers"):
+    """Gets messages for a member: their offsets, and how often each was delivered."""
+    w = Writer().compact_nullable_string(group).compact_nullable_string(member).i32(0).i32(0).i32(1).i32(1 << 20)
+    w.compact_array_len(1).raw(topic_id).compact_array_len(1).i32(0).i32(count).compact_array_len(0).tags().tags().compact_array_len(0).tags()
+    r = s.client.request(78, 0, w.to_bytes())
+    assert (r.read_i32(), r.read_i16(), r.read_compact_nullable_string()) == (0, 0, None)
+    out = r.read_tagged_array(lambda: (r.read_raw(16), r.read_tagged_array(lambda: (
+        r.read_i32(), r.read_i16(), r.read_compact_nullable_string(), r.read_i16(), r.read_compact_nullable_string(), (r.read_i32(), r.read_i32(), r.skip_tagged_fields()),
+        r.read_compact_nullable_bytes(), r.read_tagged_array(lambda: (r.read_i64(), r.read_i64(), r.read_i16()))))))
+    (part,) = out[0][1]
+    assert part[1] == 0, part
+    return {o: n for first, last, n in part[7] for o in range(first, last + 1)}
+
+
+def share_answer(s, topic_id, offset, what, member="m", group="workers"):
+    """Accepts (1), gives back (2) or refuses (3) a message."""
+    w = Writer().compact_nullable_string(group).compact_nullable_string(member).i32(0).compact_array_len(1).raw(topic_id).compact_array_len(1).i32(0)
+    w.compact_array_len(1).i64(offset).i64(offset).compact_array_len(1).i8(what).tags().tags().tags().tags()
+    r = s.client.request(79, 0, w.to_bytes())
+    assert (r.read_i32(), r.read_i16(), r.read_compact_nullable_string()) == (0, 0, None)
+    out = r.read_tagged_array(lambda: (r.read_raw(16), r.read_tagged_array(lambda: (
+        r.read_i32(), r.read_i16(), r.read_compact_nullable_string(), (r.read_i32(), r.read_i32(), r.skip_tagged_fields())))))
+    assert out[0][1][0][1] == 0, out
+
+
+def web(port, method, path, body=None):
+    c = http.client.HTTPConnection("127.0.0.1", int(port), timeout=10)
+    c.request(method, path, body and json.dumps(body), {"Content-Type": "application/json"})
+    r = c.getresponse()
+    out = r.status, r.read()
+    c.close()
+    return out
+
+
+def leave_schemas_and_shares(s, port):
+    s.create("jobs")
+    for i in range(10):
+        s.send("jobs", b"job %d" % i)
+    s.ask(API_SHARE_GROUP_HEARTBEAT, 0, encode_share_group_heartbeat_v0_request("workers", subscribed_topic_names=["jobs"]), parse_share_group_heartbeat_v0_response)
+    _, id = share_offsets(s)
+    assert share_fetch(s, id, 6) == dict.fromkeys(range(6), 1)
+    for offset, what in (0, 1), (1, 1), (2, 2), (3, 3), (4, 1):  # nobody says what became of 5
+        share_answer(s, id, offset, what)
+    fields = [{"name": "a", "type": "string"}, {"name": "b", "type": "string", "default": "é"}]
+    for n in 1, 2:
+        assert web(port, "POST", "/subjects/s/versions", {"schema": json.dumps({"type": "record", "name": "r", "fields": fields[:n]})})[0] == 200
+    assert web(port, "PUT", "/config/s", {"compatibility": "FULL"})[0] == 200
+    assert web(port, "POST", "/subjects/gone/versions", {"schema": '"string"'})[0] == web(port, "DELETE", "/subjects/gone")[0] == 200
+
+
+def find_schemas_and_shares(s, port):
+    start, id = share_offsets(s)
+    assert start == 2, f"the share group starts at {start}"
+    assert share_fetch(s, id, 100) == {2: 2, 5: 1, 6: 1, 7: 1, 8: 1, 9: 1}, "the share group is somewhere else"
+    assert len(s.read("jobs.dlq")[0]) == 1, "the refused message is lost"
+    got = [web(port, "GET", p)[1] for p in ("/subjects", "/subjects/s/versions", "/config/s", "/config")]
+    assert got[:2] == [b'["s"]', b"[1,2]"] and b"FULL" in got[2] and b"BACKWARD" in got[3], got
+    assert "é" in json.loads(json.loads(web(port, "GET", "/subjects/s/versions/2")[1])["schema"])["fields"][1]["default"]
+
+
+def schemas_and_shares_survive():
+    s = Server("registry", "--durable")
+    leave_schemas_and_shares(s, web_port)
+    for _ in range(2):
+        s.stop()
+        s = Server("registry", "--durable")
+        find_schemas_and_shares(s, web_port)
+    s.stop()
 
 
 def everything_survives():
@@ -330,5 +410,5 @@ def run_tests(*tests):
 
 
 if __name__ == "__main__":
-    sys.exit(run_tests(everything_survives, waiting_fetches_hear_at_once, created_topics_list_their_settings, large_batches_in_memory, senders_that_share_a_sync_all_get_answers, full_disk_confirms_nothing,
+    sys.exit(run_tests(everything_survives, schemas_and_shares_survive, waiting_fetches_hear_at_once, created_topics_list_their_settings, large_batches_in_memory, senders_that_share_a_sync_all_get_answers, full_disk_confirms_nothing,
                        many_senders_lose_nothing, deleted_messages_free_the_disk, damage_is_refused))

@@ -3,7 +3,7 @@ namespace tailbird_server
 // Now and then a server stores its whole state, so that the next one doesn't have to read the log from
 // its beginning. Snapshot N holds what log objects 1 to N say.
 //
-//   "TBS1" | number | term | segments | broker | CRC-32C of all before
+//   "TBS1" | number | term | segments | broker | schemas | CRC-32C of all before
 
 const SNAPSHOT_MAGIC: [u8; 4] = b"TBS1"
 /// A snapshot comes after this many log objects,
@@ -47,6 +47,7 @@ fn ServerState.snapshot(state: ServerState, number: u64, term: u64) -> Vec<u8> {
         tailbird_broker.put_u64(mut out, h.len)
     }
     state.broker.save_state(mut out)
+    save_schemas(state.admin.schemas, mut out)
     let sum = std.hash.crc32c(out.view_of())
     out.push_u32_be(sum)
     std.bytes.Bytes.into_vec(move out)
@@ -71,6 +72,7 @@ fn ServerState.load_snapshot(mut state: ServerState, number: u64, data: [u8]) ->
             state.log.segments.insert(id, SegmentHome { key: key, at: r.u64()?, len: r.u64()? })
         }
         state.broker.load_state(mut r)?
+        state.admin.schemas = load_schemas(mut r)?
         if !r.at_end() { return .None }
         term
     } catch { std.Malformed { .. } => { return .None } }
@@ -78,8 +80,91 @@ fn ServerState.load_snapshot(mut state: ServerState, number: u64, data: [u8]) ->
     for t in state.broker.list_topics() { let _ = register_topic_id(mut state, t.name) }
     let groups: Vec<str> = []
     for g in state.broker.group_offsets.keys_view() { groups.push(g.clone()) }
+    for g in state.broker.share_groups.keys_view() { if !groups.contains(g) { groups.push(g.clone()) } }
     for g in groups { upsert_group(mut state.admin, g, "Empty", 0, []) }
     .Some(term)
+}
+
+priv fn put_versions(mut out: std.bytes.Bytes, versions: Vec<tailbird_features.SubjectVersion>) {
+    tailbird_broker.put_u64(mut out, versions.len())
+    for v in versions {
+        tailbird_broker.put_u64(mut out, v.version.to_u64())
+        tailbird_broker.put_u64(mut out, v.schema_id)
+    }
+}
+
+priv fn read_versions(mut r: tailbird_broker.StateReader) -> Vec<tailbird_features.SubjectVersion> fails { std.Malformed } {
+    let out: Vec<tailbird_features.SubjectVersion> = []
+    for _ in 0..r.count()? { out.push(tailbird_features.SubjectVersion { version: r.u64()?.to_u32(), schema_id: r.u64()? }) }
+    out
+}
+
+const COMPATIBILITY: [tailbird_features.CompatibilityMode; 7] = [.None, .Backward, .Forward, .Full, .BackwardTransitive, .ForwardTransitive, .FullTransitive]
+const SCHEMA_TYPES: [tailbird_features.SchemaType; 3] = [.Avro, .Protobuf, .Json]
+
+priv fn put_mode(mut out: std.bytes.Bytes, mode: tailbird_features.CompatibilityMode) {
+    for i in 0..COMPATIBILITY.len() { if COMPATIBILITY[i] == mode { tailbird_broker.put_u64(mut out, i) } }
+}
+
+priv fn read_mode(mut r: tailbird_broker.StateReader) -> tailbird_features.CompatibilityMode fails { std.Malformed } {
+    let i = r.u64()?
+    if i >= COMPATIBILITY.len() { fail std.Malformed { at: 0 } }
+    COMPATIBILITY[i]
+}
+
+priv fn save_schemas(s: tailbird_features.SchemaRegistry, mut out: std.bytes.Bytes) {
+    tailbird_broker.put_u64(mut out, s.schemas.len())
+    for x in s.schemas {
+        tailbird_broker.put_u64(mut out, x.id)
+        for i in 0..SCHEMA_TYPES.len() { if SCHEMA_TYPES[i] == x.schema_type { tailbird_broker.put_u64(mut out, i) } }
+        tailbird_broker.put_str(mut out, x.schema)
+    }
+    for deleted in [false, true] {
+        let subjects = if deleted { s.soft_deleted_subjects.values_view() } else { s.subjects.values_view() }
+        tailbird_broker.put_u64(mut out, subjects.len())
+        for x in subjects {
+            tailbird_broker.put_str(mut out, x.name)
+            put_versions(mut out, x.versions)
+            put_versions(mut out, x.deleted_versions)
+        }
+    }
+    put_mode(mut out, s.global_compat)
+    tailbird_broker.put_u64(mut out, s.subject_compat.len())
+    let modes = s.subject_compat.values_view()
+    let n: u64 = 0
+    for name in s.subject_compat.keys_view() {
+        tailbird_broker.put_str(mut out, name)
+        put_mode(mut out, modes[n])
+        n += 1
+    }
+    tailbird_broker.put_u64(mut out, s.next_schema_id)
+    tailbird_broker.put_u64(mut out, s.removed_ids.len())
+    for id in s.removed_ids { tailbird_broker.put_u64(mut out, id) }
+}
+
+priv fn load_schemas(mut r: tailbird_broker.StateReader) -> tailbird_features.SchemaRegistry fails { std.Malformed } {
+    let s = tailbird_features.SchemaRegistry.new()
+    for _ in 0..r.count()? {
+        let id = r.u64()?
+        let kind = r.u64()?
+        if kind >= SCHEMA_TYPES.len() { fail std.Malformed { at: 0 } }
+        s.schemas.push(tailbird_features.SchemaRecord { id: id, schema_type: SCHEMA_TYPES[kind], schema: r.str()? })
+    }
+    for deleted in [false, true] {
+        for _ in 0..r.count()? {
+            let name = r.str()?
+            let x = tailbird_features.SchemaSubject { name: name.clone(), versions: read_versions(mut r)?, deleted_versions: read_versions(mut r)? }
+            if deleted { s.soft_deleted_subjects.insert(name, move x) } else { s.subjects.insert(name, move x) }
+        }
+    }
+    s.global_compat = read_mode(mut r)?
+    for _ in 0..r.count()? {
+        let name = r.str()?
+        s.subject_compat.insert(name, read_mode(mut r)?)
+    }
+    s.next_schema_id = r.u64()?
+    for _ in 0..r.count()? { s.removed_ids.push(r.u64()?) }
+    s
 }
 
 /// Decides when a snapshot is due.
@@ -163,6 +248,18 @@ test "a server that loads a snapshot goes on like the one that made it" {
     let _ = t_fill(mut a, "large", INLINE_BYTES + 1, 4, 4)
     journal_persist(mut a, journal_offset_commit_payload("g", "small", 0, 2, "note"))
     let _ = a.broker.offset_commit("g", "small", 0, 2, "note")
+    // a share group: one message done, one given back, one given up, one that somebody has
+    for step in [0i64, 1, 2] {
+        if step == 0 { let _ = a.broker.configure_share_group("w", 3); let _ = a.broker.share_fetch("w", "m", "large", 0, 4) }
+        let how: tailbird_broker.ShareAckType = if step == 0 { .Accept } else if step == 1 { .Release } else { .Reject }
+        let _ = a.broker.share_acknowledge("w", "m", "large", 0, step, how)
+        let what: i32 = if step == 0 { 2 } else if step == 1 { 0 } else { 3 }
+        journal_persist(mut a, journal_share_payload("w", "large", 0, [ShareNote { first: step, last: step, state: what, count: 1 }]))
+    }
+    for q in [("POST", "/subjects/s/versions", "{\"schema\":\"{\\\"type\\\":\\\"string\\\"}\"}"), ("PUT", "/config/s", "{\"compatibility\":\"FULL\"}"), ("POST", "/subjects/x/versions", "{\"schema\":\"{\\\"type\\\":\\\"int\\\"}\"}"), ("DELETE", "/subjects/x", "")] {
+        assert a.admin.schemas.handle_http(q.0, q.1, q.2).status == 200
+        journal_persist(mut a, journal_schema_payload(q.0, q.1, q.2))
+    }
     let .Some(two) = a.log.take_flight(2, t_log_author()) else { return assert false }
     let data = a.snapshot(2, 7)
     let b = ServerState.new(tailbird_types.ClusterConfig {})
@@ -170,6 +267,10 @@ test "a server that loads a snapshot goes on like the one that made it" {
     assert b.load_snapshot(2, data) == .Some(7)
     assert b.log.segment == a.log.segment && b.log.segments == a.log.segments && b.log.segments.len() == 2
     assert b.snapshot(2, 7) == data
+    assert b.admin.schemas.subjects == a.admin.schemas.subjects && b.admin.schemas.soft_deleted_subjects == a.admin.schemas.soft_deleted_subjects
+    assert b.admin.schemas.subject_compat == a.admin.schemas.subject_compat && b.admin.schemas.schemas.len() == 2 && b.admin.schemas.next_schema_id == 3
+    let again = b.broker.share_fetch("w", "other", "large", 0, 10)
+    assert again.records.len() == 2 && again.records[0].offset == 1 && again.records[0].delivery_count == 2 && again.records[1].offset == 3 && again.records[1].delivery_count == 1
     assert find_topic_by_uuid(b, topic_uuid("large")) == .Some("large") && b.admin.groups.contains_str("g")
     // it is what the log says, too
     let c = t_bucket_state()
