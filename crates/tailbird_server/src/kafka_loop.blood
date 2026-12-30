@@ -353,6 +353,8 @@ pub fn Worker.adopt(mut w: Worker, move fresh: Accepted) needs { Kernel, std.sys
     }
     if fresh.pipe is .Some(p) {
         w.conns[i].secure.on = true
+        // both servers have proven who they are, so there is no login to wait for
+        w.conns[i].secure.ready = true
         w.conns[i].secure.link = .Some(p.seat.keys)
         w.conns[i].secure.arrived = p.seat.arrived
         w.conns[i].user = p.user
