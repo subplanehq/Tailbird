@@ -21,6 +21,8 @@ pub struct ServerState {
     pub member_metadata: Map<str, Vec<u8>>
     pub scram_pending: Map<str, ScramPending>
     pub require_auth: bool = false
+    /// What fetches wait for.
+    pub news: News = News {}
     /// Who may use the HTTP side of a server that requires a login.
     pub http_users: Vec<str> = []
 }

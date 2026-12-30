@@ -301,14 +301,17 @@ priv fn BucketLog.land(mut log: BucketLog, links: BucketLinks, move t: Trip, mov
         std.sync.Shared.with(links.ready, { s => s.release(1) })
     }
     if t.flight.inline is .Some(id) { std.sync.Shared.with_mutex(links.cache, { mut c => c.add_segment(id, object[t.flight.body_at..]) }) }
-    std.sync.Shared.with_mutex(links.shared, {
+    let news = std.sync.Shared.with_mutex(links.shared, {
         mut st => {
             st.broker.confirm(t.marks)
+            for m in t.marks { st.news.tell(m.topic, m.partition.to_i32()) }
             st.log.saved_number = number
             st.log.saved_segment = t.segment
             st.log.saved_shipments = t.shipments
+            st.news.take()
         }
     })
+    spread(news, links.board, wakers, std.u64.MAX)
     let fed = std.sync.Shared.with_mutex(links.switch, {
         mut s => {
             s.number = number

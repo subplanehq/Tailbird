@@ -985,6 +985,7 @@ fn produce_and_persist_at(
         }
         state.admin.metrics.record_produce(len)
         state.admin.metrics.inc_wal_flush()
+        if !state.broker.holds_back { state.news.tell(topic, partition) }
         let _ = state.raft.commit_single_local(0, [], 1024)
         if state.log.on {
             // clients get these bytes as they are on disk
@@ -5500,7 +5501,7 @@ fn execute_frame(
                 && fresp.error_code == tailbird_types.ERR_NONE
                 && fetch_response_should_wait(fresp)
             {
-                fetch_retry_wait_ms = std.num.min(max_wait_ms, 25)
+                fetch_retry_wait_ms = max_wait_ms
             }
             return PreparedKafkaResponse {
                 correlation_id: correlation_id
@@ -5568,7 +5569,7 @@ fn execute_prepared_request_frame(
                 && fresp.error_code == tailbird_types.ERR_NONE
                 && fetch_response_should_wait(fresp)
             {
-                fetch_retry_wait_ms = std.num.min(max_wait_ms, 25)
+                fetch_retry_wait_ms = max_wait_ms
             }
             .Fetch(fresp)
         }
@@ -5636,6 +5637,7 @@ fn execute_prepared_request_frame(
             })
         }
         .EndTxn(ereq) => {
+            state.news.tell_all()
             let res = state.broker.end_txn(
                 ereq.transactional_id,
                 ereq.producer_id,

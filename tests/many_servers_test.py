@@ -125,6 +125,18 @@ def partitions_are_spread_over_the_servers():
     nodes[2].stop()
 
 
+def waiting_fetches_hear_at_once_everywhere():
+    nodes = group(Bucket(), "h1", "h2", flush=0)
+    nodes[0].create("t")
+    nodes[0].send("t", b"first")
+    wait_for(lambda: values(nodes[1]) == [b"first"], "the other server doesn't have the message")
+    for sender in nodes:
+        for reader in nodes:
+            hears_at_once(sender, reader)
+            wait_for(lambda: values(nodes[0]) == values(nodes[1]), "the servers don't agree")
+    stop(nodes)
+
+
 def answers_keep_their_order():
     """A connection sends many requests at once: some are for the leader, others the server answers itself."""
     store = Bucket()
@@ -596,7 +608,7 @@ def client_suite(nodes):
 
 
 if __name__ == "__main__":
-    failed = run_tests(every_server_takes_everything, partitions_are_spread_over_the_servers, answers_keep_their_order, the_leader_dies_under_load,
+    failed = run_tests(every_server_takes_everything, waiting_fetches_hear_at_once_everywhere, partitions_are_spread_over_the_servers, answers_keep_their_order, the_leader_dies_under_load,
                        a_silent_leader_is_replaced_and_follows, many_start_at_once_and_one_leads, logins_and_rights_hold_on_every_server,
                        strangers_get_nothing, the_web_side_is_the_same_everywhere, two_servers_with_one_number_are_refused, an_outage_of_the_store_passes, a_server_waits_for_a_store_that_is_not_ready, large_sends_go_out_in_parts, followers_outlive_clean_ups,
                        one_request_may_be_as_large_as_in_kafka, a_busy_server_uploads_for_its_clients, the_client_suite_passes_through_a_busy_follower,

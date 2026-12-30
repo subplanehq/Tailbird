@@ -194,11 +194,14 @@ priv fn BucketLog.take_object(mut log: BucketLog, links: BucketLinks, number: u6
         // who reads along gets the messages from memory
         for s in o.segments { if s.key.is_empty() { std.sync.Shared.with_mutex(links.cache, { mut c => c.add_segment(s.id, data[o.body_at..]) }) } }
         let arrived: Vec<(str, u32)> = []
+        let news = Bulletin { places: [], workers: [] }
         ok = std.sync.Shared.with_mutex(links.shared, {
             mut st => {
                 let known = st.apply_log_object(o)
                 let all = st.broker.unconfirmed()
                 st.broker.confirm(all)
+                for m in all { st.news.tell(m.topic, m.partition.to_i32()) }
+                news = st.news.take()
                 st.log.saved_number = number
                 st.log.saved_segment = st.log.segment
                 st.log.saved_shipments = st.log.shipments
@@ -209,6 +212,7 @@ priv fn BucketLog.take_object(mut log: BucketLog, links: BucketLinks, number: u6
         for a in arrived {
             if std.sync.Shared.with_mutex(links.ship, { mut d => d.take_kept(a.0) }) is .Some(data) { std.sync.Shared.with_mutex(links.cache, { mut c => c.add_segment(a.1, data) }) }
         }
+        spread(news, links.board, wakers, std.u64.MAX)
         log.passed(o)
     }
     if !ok {
@@ -321,6 +325,7 @@ priv fn BucketLog.start_over(mut log: BucketLog, links: BucketLinks, wakers: Vec
                 mut st => {
                     fresh.log.epoch = st.log.epoch + 1
                     fresh.log.readers = st.log.readers
+                    fresh.news = std.mem.replace(mut st.news, News {})
                     fresh.admin.metrics = std.mem.replace(mut st.admin.metrics, tailbird_features.MetricsRegistry.new())
                     st = move fresh
                     st.log.epoch

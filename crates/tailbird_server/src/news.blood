@@ -1,0 +1,109 @@
+namespace tailbird_server
+
+// A fetch that finds nothing waits until there is something, as long as its client wants. Whoever makes
+// messages visible notes in which partitions, and afterwards tells the workers that have such fetches.
+// Partitions are told apart by a hash: if two have the same one, a fetch only looks in vain.
+
+/// A waiting fetch looks again after this long in any case, as not everything that it waits for is news.
+const RECHECK_NS: u64 = 250000000
+/// Stands for all partitions.
+const EVERYWHERE: u64 = 0
+
+/// Part of the state.
+pub struct News {
+    /// Which workers have fetches that wait.
+    watchers: Vec<bool> = []
+    watching: u64 = 0
+    fresh: Vec<u64> = []
+}
+
+/// News, and the workers that want to know.
+pub struct Bulletin {
+    places: Vec<u64>
+    workers: Vec<u64>
+}
+
+fn place_hash(topic: str, partition: i32) -> u64 {
+    let h: u64 = 14695981039346656037
+    for b in std.bytes.of_str(topic) { h = (h ^ b.to_u64()).wrapping_mul(1099511628211) }
+    h = (h ^ (partition.to_i64() & 4294967295).to_u64()).wrapping_mul(1099511628211)
+    std.num.max(h, 1)
+}
+
+fn News.watch(mut n: News, worker: u64, on: bool) {
+    while n.watchers.len() <= worker { n.watchers.push(false) }
+    if n.watchers[worker] == on { return }
+    n.watchers[worker] = on
+    if on { n.watching += 1 } else { n.watching -= 1 }
+}
+
+fn News.tell(mut n: News, topic: str, partition: i32) { if n.watching > 0 { n.add(place_hash(topic, partition)) } }
+
+fn News.tell_all(mut n: News) { if n.watching > 0 { n.add(EVERYWHERE) } }
+
+priv fn News.add(mut n: News, place: u64) {
+    if holds(n.fresh, place) { return }
+    // so many that it is easier if everyone looks
+    if n.fresh.len() >= 64 { n.fresh = [EVERYWHERE] } else { n.fresh.push(place) }
+}
+
+fn News.take(mut n: News) -> Bulletin {
+    if n.fresh.len() == 0 { return Bulletin { places: [], workers: [] } }
+    let workers: Vec<u64> = []
+    for i in 0..n.watchers.len() { if n.watchers[i] { workers.push(i) } }
+    Bulletin { places: std.mem.take(mut n.fresh), workers: workers }
+}
+
+priv fn holds(places: Vec<u64>, place: u64) -> bool {
+    for p in places { if p == place { return true } }
+    false
+}
+
+/// Whether one of the places in `watched` has news.
+fn is_news(places: Vec<u64>, watched: Vec<u64>) -> bool {
+    for p in places {
+        if p == EVERYWHERE { return true }
+        if holds(watched, p) { return true }
+    }
+    false
+}
+
+/// Which partitions a fetch without messages waits for.
+fn watched_places(resp: PreparedKafkaResponse) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if resp.response is .Some(.Fetch(f)) { for t in f.responses { for p in t.partitions { out.push(place_hash(t.topic, p.partition_index)) } } }
+    out
+}
+
+/// Leaves news for all workers that want it but `except`, and wakes them.
+fn spread(b: Bulletin, board: std.sync.Shared<std.sync.Mutex<SaveBoard>>, wakers: Vec<std.sys.Waker>, except: u64) {
+    if b.workers.len() == 0 { return }
+    std.sync.Shared.with_mutex(board, {
+        mut s => {
+            for i in b.workers {
+                if i == except || i >= s.news.len() { continue }
+                for p in b.places { if !holds(s.news[i], p) { s.news[i].push(p) } }
+            }
+        }
+    })
+    for i in b.workers { if i != except && i < wakers.len() { wakers[i].wake() } }
+}
+
+test "news go to the workers that wait, and once" {
+    let n = News {}
+    n.tell("t", 0)
+    assert n.take().places.len() == 0
+    n.watch(2, true)
+    n.watch(2, true)
+    n.tell("t", 0)
+    n.tell("t", 0)
+    n.tell("t", 1)
+    let b = n.take()
+    assert b.workers == [2] && b.places.len() == 2 && n.take().places.len() == 0
+    assert is_news(b.places, [place_hash("t", 1)]) && !is_news(b.places, [place_hash("u", 1), place_hash("t", 2)])
+    for i in 0i32..70 { n.tell("t", i) }
+    assert is_news(n.take().places, [place_hash("other", 0)])
+    n.watch(2, false)
+    n.tell_all()
+    assert n.watching == 0 && n.take().places.len() == 0
+}

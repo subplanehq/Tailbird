@@ -17,7 +17,7 @@ class Server:
         self.process = subprocess.Popen([binary, "start", "--port", str(kafka), "--http-port", str(web_port), "--data-dir", folder / name, *flags],
                                         stdout=self.log.open("w"), stderr=subprocess.STDOUT, preexec_fn=limit, restore_signals=False)
         started.append(self.process)
-        self.client = KafkaClient("127.0.0.1", kafka, 20)
+        self.port, self.client = kafka, KafkaClient("127.0.0.1", kafka, 20)
         for _ in range(200):
             if self.process.poll() is not None:
                 return
@@ -125,6 +125,62 @@ def created_topics_list_their_settings():  # Kafka's Java client fails without t
     settings = s.create("t")["configs"] or []
     assert "retention.ms" in [c["name"] for c in settings] and all(c["config_source"] > 0 for c in settings), settings
     s.stop()
+
+
+def hears_at_once(sender, reader):
+    """Fetches that wait on `reader` get what `sender` is sent as soon as it is there, and otherwise wait as long as they may."""
+    c = KafkaClient("127.0.0.1", int(reader.port), 20)
+    c.connect()
+    at = sender.send("t", b"before") + 1
+
+    def fetch(wait, committed=False):
+        body = encode_fetch_request("t", 0, at, max_wait_ms=wait)
+        c.send(API_FETCH, 12, body[:17] + b"\1" + body[18:] if committed else body)
+
+    def answer():
+        r = Reader(c._recv_exact(int.from_bytes(c._recv_exact(4), "big")))
+        r.read_i32(), r.skip_tagged_fields()
+        return decode_record_batches(parse_fetch_response(r)["responses"][0]["partitions"][0]["records"] or b"")
+
+    times = []
+    for i in range(20):
+        fetch(10_000)
+        time.sleep(0.03)
+        sent = time.monotonic()
+        sender.send("t", b"news %d" % i)
+        got = answer()
+        assert [v for _, _, v in got] == [b"news %d" % i], (i, at, got)
+        times.append(time.monotonic() - sent)
+        at += 1
+    began = time.monotonic()
+    fetch(600)
+    assert answer() == [] and 0.55 < time.monotonic() - began < 1.2, f"a fetch waited {time.monotonic() - began:.2f} s and not 0.6"
+    # who reads only what is committed hears of the commit
+    p = sender.producer("hears")
+    body = encode_add_partitions_to_txn_v3_request("hears", *p.values(), [("t", [0])])
+    sender.ask(API_ADD_PARTITIONS_TO_TXN, 3, body, parse_add_partitions_to_txn_v3_response)
+    fetch(10_000, committed=True)
+    sender.send("t", b"later", base_sequence=0, attributes=0x10, **p)
+    time.sleep(0.1)
+    sent = time.monotonic()
+    sender.ask(API_END_TXN, 3, encode_end_txn_v3_request("hears", *p.values(), True), parse_end_txn_v3_response)
+    assert answer()[0][2] == b"later"
+    times.append(time.monotonic() - sent)
+    # one who leaves while waiting is forgotten
+    at += 5
+    fetch(20_000)
+    c.close()
+    times.sort()
+    assert times[len(times) // 2] < 0.03 and times[-1] < 0.2, f"a waiting fetch heard of a message after {times[len(times) // 2] * 1000:.0f} ms, once after {times[-1] * 1000:.0f} ms"
+
+
+def waiting_fetches_hear_at_once():
+    for flags in [], ["--durable"]:
+        s = Server(f"hears{len(flags)}", *flags)
+        s.create("t")
+        s.send("t", b"first")
+        hears_at_once(s, s)
+        s.stop()
 
 
 def large_batches_in_memory():
@@ -274,5 +330,5 @@ def run_tests(*tests):
 
 
 if __name__ == "__main__":
-    sys.exit(run_tests(everything_survives, created_topics_list_their_settings, large_batches_in_memory, senders_that_share_a_sync_all_get_answers, full_disk_confirms_nothing,
+    sys.exit(run_tests(everything_survives, waiting_fetches_hear_at_once, created_topics_list_their_settings, large_batches_in_memory, senders_that_share_a_sync_all_get_answers, full_disk_confirms_nothing,
                        many_senders_lose_nothing, deleted_messages_free_the_disk, damage_is_refused))

@@ -57,6 +57,9 @@ priv struct Conn {
     unsaved: u64
     readable: bool
     ended: bool
+    /// What a fetch waits for, and how long at most.
+    watches: Vec<u64>
+    until: u64
     closing: bool
     secure: Secure
     /// Answers in order, the first of which waits for messages from the bucket, or for the leader.
@@ -131,7 +134,10 @@ priv struct Job {
     prepared: PreparedKafkaFrame
     start: u64
     end: u64
+    /// Whether it has waited as long as it may.
     retry: bool
+    /// How long it may wait, if it does already.
+    until: u64 = 0
     sasl: Option<Vec<u8>>
     join: Option<(str, str)>
 }
@@ -233,6 +239,8 @@ pub struct Worker {
     later: Vec<u64> = []
     /// Whether there is something new to upload.
     packed: bool = false
+    /// Whether others tell this worker about new messages.
+    told: bool = false
 }
 
 /// Events of pipes have the number of their connection and this.
@@ -264,6 +272,8 @@ priv fn conn_new(fd: i32, handshake: u64) -> Conn {
         unsaved: 0
         readable: false
         ended: false
+        watches: []
+        until: 0
         closing: false
         secure: Secure.new(handshake)
         line: []
@@ -454,7 +464,9 @@ priv fn run_jobs(mut st: ServerState, mut w: Worker, move jobs: Vec<Job>, now: u
         let resp = execute_prepared_kafka_frame_with_auth(mut st, move job.prepared, w.conns[i].user, "127.0.0.1")
         if resp.fetch_retry_wait_ms > 0 && resp.retry_max_attempts > 0 && !job.retry {
             w.conns[i].phase = .FetchWait
-            w.conns[i].due = now + resp.fetch_retry_wait_ms.to_u64() * 1000000
+            w.conns[i].until = if job.until > 0 { job.until } else { now + resp.fetch_retry_wait_ms.to_u64() * 1000000 }
+            w.conns[i].watches = watched_places(resp)
+            w.conns[i].due = if w.conns[i].watches.len() > 0 { std.num.min(w.conns[i].until, now + RECHECK_NS) } else { w.conns[i].until }
             w.conns[i].wait_start = job.start
             w.conns[i].wait_end = job.end
             w.waiting += 1
@@ -479,6 +491,8 @@ priv fn run_jobs(mut st: ServerState, mut w: Worker, move jobs: Vec<Job>, now: u
         }
         answers.push(Answer { conn: i, resp: resp })
     }
+    w.told = w.waiting > 0
+    st.news.watch(w.number, w.told)
     answers
 }
 
@@ -656,7 +670,9 @@ priv fn Worker.settle(mut w: Worker, i: u64, shared: std.sync.Shared<std.sync.Mu
     let idle = w.conns[i].phase is .Ready && !unsent
     let more = w.conns[i].phase is .Ready && w.conns[i].unsent() == 0 && !w.conns[i].closing && !w.conns[i].is_stuffed()
         && next_frame(mut w.conns[i]) is .Some(_)
-    if (w.conns[i].closing && !unsent) || (w.conns[i].ended && idle && !more) {
+    // nobody is left to hear what a fetch finds
+    let gone = w.conns[i].ended && w.conns[i].phase is .FetchWait && !unsent
+    if (w.conns[i].closing && !unsent) || (w.conns[i].ended && idle && !more) || gone {
         w.drop_conn(i)
         std.sync.Shared.with_mutex(shared, { mut st => st.admin.metrics.active_connections -= 1 })
     } else if more {
@@ -1104,7 +1120,7 @@ priv fn Worker.round(mut w: Worker, links: Links, wakers: Vec<std.sys.Waker>) ne
                 let prepared = prepare_kafka_frame(w.conns[i].rx.view_range(start, end))
                 w.conns[i].phase = .Ready
                 w.waiting -= 1
-                jobs.push(Job { conn: i, prepared: prepared, start: start, end: end, retry: true, sasl: .None, join: .None })
+                jobs.push(Job { conn: i, prepared: prepared, start: start, end: end, retry: now >= w.conns[i].until, until: w.conns[i].until, sasl: .None, join: .None })
             }
         }
     }
@@ -1125,9 +1141,11 @@ priv fn Worker.round(mut w: Worker, links: Links, wakers: Vec<std.sys.Waker>) ne
                         answers.push(Answer { conn: i, resp: resp })
                     }
                 }
-                (if st.serves() { st.log.queued } else { 0 }, st.log.lead)
+                (if st.serves() { st.log.queued } else { 0 }, st.log.lead, st.news.take())
             }
         })
+        spread(target.2, links.board, wakers, w.number)
+        w.hear(target.2.places)
         w.answer_saved(links, wakers, target.0, target.1, move answers)
         if w.came > 0 {
             w.ships = std.sync.Shared.with_mutex(links.ship, { mut d => d.note(w.came, now) })
@@ -1138,17 +1156,35 @@ priv fn Worker.round(mut w: Worker, links: Links, wakers: Vec<std.sys.Waker>) ne
     for i in work { w.settle(i, links.shared) }
 }
 
+/// Lets the fetches look again that wait for messages in one of these places.
+priv fn Worker.hear(mut w: Worker, places: Vec<u64>) {
+    if places.len() == 0 || w.waiting == 0 { return }
+    for i in 0..w.conns.len() {
+        if w.conns[i].open && w.conns[i].phase is .FetchWait && is_news(places, w.conns[i].watches) {
+            w.conns[i].due = 0
+            w.list(i)
+        }
+    }
+}
+
 priv fn Worker.note(
     mut w: Worker,
     events: Vec<std.sys.PollEvent>,
-    inboxes: std.sync.Shared<std.sync.Mutex<Inboxes>>,
+    links: Links,
 ) needs { std.sys.Net, std.sys.Poll } {
     for e in events {
         if e.token.raw == WAKE_TOKEN {
-            let fresh = std.sync.Shared.with_mutex(inboxes, { mut b => std.mem.take(mut b.waiting[w.number]) })
+            if w.told {
+                w.hear(std.sync.Shared.with_mutex(links.board, { mut b => if w.number < b.news.len() { std.mem.take(mut b.news[w.number]) } else { [] } }))
+                if w.waiting == 0 {
+                    w.told = false
+                    std.sync.Shared.with_mutex(links.shared, { mut st => st.news.watch(w.number, false) })
+                }
+            }
+            let fresh = std.sync.Shared.with_mutex(links.inboxes, { mut b => std.mem.take(mut b.waiting[w.number]) })
             for a in move fresh { w.adopt(move a) }
             if w.in_bucket {
-                for p in move std.sync.Shared.with_mutex(inboxes, { mut b => std.mem.take(mut b.pipes[w.number]) }) { w.connect_pipe(move p) }
+                for p in move std.sync.Shared.with_mutex(links.inboxes, { mut b => std.mem.take(mut b.pipes[w.number]) }) { w.connect_pipe(move p) }
             }
         } else if e.token.raw > PIPE_TOKEN {
             w.hear_pipe(e.token.raw - PIPE_TOKEN - 1)
@@ -1192,7 +1228,7 @@ pub fn Worker.run(
         let polled = try { std.sys.Poll.wait(mut w.poller, mut events, timeout)?; true } catch { std.sys.IoError { .. } => false }
         if !polled { events.clear() }
         if events.len() == 0 && timeout is .Some(IDLE_NS) { may_shrink = w.shrink() }
-        w.note(events, links.inboxes)
+        w.note(events, links)
         if w.waiting > 0 {
             let at = std.perf.now_ns()
             for i in 0..w.conns.len() {
