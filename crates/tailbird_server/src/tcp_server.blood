@@ -5,12 +5,25 @@ pub const MAX_HTTP_HEADER_BYTES: u64 = 65536
 pub const MAX_HTTP_BODY_BYTES: u64 = 16777216
 pub const MAX_HTTP_REQUESTS_PER_CONNECTION: u32 = 1024
 
-@inline
-fn recv_chunk(fd: std.os.Fd, mut buf: std.bytes.Bytes, want: u64) -> Option<u64> needs { std.sys.Net } {
-    try { .Some(std.sys.Net.recv_upto(fd, mut buf, want)?) } catch { std.sys.IoError { .. } => .None }
+/// Waits for more of what the client sends and returns how much there is, 0 at the end.
+fn recv_chunk(fd: std.os.Fd, mut secure: Secure, mut buf: std.bytes.Bytes, want: u64) -> u64 needs { std.sys.Net } {
+    let before = buf.len()
+    let open = true
+    while open && buf.len() == before {
+        let got: u64 = try {
+            if secure.on { std.sys.Net.recv_upto(fd, mut secure.arrived, want)? } else { std.sys.Net.recv_upto(fd, mut buf, want)? }
+        } catch { std.sys.IoError { .. } => 0 }
+        if got == 0 { return 0 }
+        if secure.on {
+            open = secure.receive(mut buf)
+            open = secure.flush(fd) && open
+        }
+    }
+    buf.len() - before
 }
 
-fn send_bytes(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+fn send_bytes(fd: std.os.Fd, mut secure: Secure, data: [u8]) -> bool needs { std.sys.Net } {
+    if secure.on { return secure.seal(data) && secure.flush(fd) }
     try {
         std.sys.Net.send(fd, data)?
         true
@@ -56,7 +69,7 @@ pub fn handle_kafka_connection(
     let poller = std.sys.Poll.open()?
     let require_auth = std.sync.Shared.with_mutex(shared, { mut st => { st.admin.metrics.active_connections += 1; st.require_auth } })
     let w = Worker.new(0, move poller, require_auth, false)
-    w.adopt(raw_fd)
+    w.adopt(Accepted { fd: raw_fd, handshake: 0 })
     let wakers = Vec.new_linear<std.sys.Waker>()
     w.run(links, wakers, false)
     wakers.drain_with({ move k => std.sys.Waker.release(move k) })
@@ -71,12 +84,18 @@ pub fn handle_http_connection(
     move shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
     move writer: std.sync.Shared<std.sync.Mutex<LogWriter>>,
     raw_fd: i32,
+    handshake: u64,
 ) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let secure = Secure.new(handshake)
     defer std.sync.Shared.release_mutex(move writer)
     let fd = std.os.from_raw(raw_fd)
     defer std.sync.Shared.release_mutex(move shared)
     defer std.sync.Shared.with_mutex(shared, { mut st => if st.admin.metrics.active_connections > 0 { st.admin.metrics.active_connections -= 1 } })
     defer std.sys.Net.close_quiet(move fd)
+    defer {
+        secure.close()
+        let _ = secure.flush(fd)
+    }
     std.sync.Shared.with_mutex(shared, { mut st => st.admin.metrics.active_connections += 1 })
     let rx = std.bytes.Bytes.with_capacity(8192)
     let tx = std.bytes.Bytes.with_capacity(8192)
@@ -137,7 +156,7 @@ pub fn handle_http_connection(
         }
         if tx.len() > 0 {
             save_up_to(shared, writer, std.sync.Shared.with_mutex(shared, { st => st.log.queued }))
-            if !send_bytes(fd, tx.view_of()) {
+            if !send_bytes(fd, mut secure, tx.view_of()) {
                 close_conn = true
             }
             tx.clear()
@@ -152,15 +171,13 @@ pub fn handle_http_connection(
             rx.consume(pos)
             pos = 0
         }
-        let got_opt = recv_chunk(fd, mut rx, 8192)
-        let got: u64 = if got_opt is .Some(n) { n } else { 0 }
-        if got == 0 {
+        if recv_chunk(fd, mut secure, mut rx, 8192) == 0 {
             if rx.len() > 0 {
                 let _ = std.sync.Shared.with_mutex(shared, {
                     mut st => handle_http_bytes_into(mut st, rx.view_of(), false, mut tx)
                 })
                 if tx.len() > 0 {
-                    let _ = send_bytes(fd, tx.view_of())
+                    let _ = send_bytes(fd, mut secure, tx.view_of())
                     tx.clear()
                 }
             }
@@ -196,12 +213,25 @@ priv fn accept_next(listener: std.os.Fd, nonblocking: bool) -> i32 needs { std.s
     }
 }
 
+/// The handshake for a new connection, or 0 if the server has no certificate. Without a result there
+/// is no randomness for one, and the connection is closed.
+priv fn begin_secure(server: std.sync.Shared<std.sync.Mutex<Option<tls.TlsServer>>>, raw: i32) -> Option<u64> needs { std.sys.Net, std.sys.Random } {
+    let begun: Option<u64> = std.sync.Shared.with_mutex(server, { mut s => if s is .Some(t) { .Some(begin_tls(t)) } else { .None } })
+    if begun is .Some(0) {
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+        return .None
+    }
+    .Some(begun ?? 0)
+}
+
 fn http_accept_loop(
     move shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
     move writer: std.sync.Shared<std.sync.Mutex<LogWriter>>,
     raw_listener: i32,
-) needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    move server: std.sync.Shared<std.sync.Mutex<Option<tls.TlsServer>>>,
+) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let listener = std.os.from_raw(raw_listener)
+    defer release_tls(move server)
     defer std.sync.Shared.release_mutex(move shared)
     defer std.sync.Shared.release_mutex(move writer)
     defer std.sys.Net.close_quiet(move listener)
@@ -211,7 +241,8 @@ fn http_accept_loop(
             let raw = try { accept_next(listener, false)? } catch { std.tasks.Cancelled { .. } => -1 }
             if raw < 0 { break }
             pending = reap_finished_tasks(move pending)
-            pending.push_linear(fork { handle_http_connection(shared.share(), writer.share(), raw) })
+            let .Some(handshake) = begin_secure(server, raw) else { continue }
+            pending.push_linear(fork { handle_http_connection(shared.share(), writer.share(), raw, handshake) })
         }
         pending.drain_with({ move t => std.tasks.Task.cancel(move t) })
     }
@@ -223,16 +254,18 @@ fn kafka_accept_loop(
     // One for each worker, then the saver's.
     wakers: Vec<std.sys.Waker>,
     raw_listener: i32,
-) needs { std.sys.Net, std.tasks.Tasks } {
+    server: std.sync.Shared<std.sync.Mutex<Option<tls.TlsServer>>>,
+) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks } {
     let listener = std.os.from_raw(raw_listener)
     defer std.sys.Net.close_quiet(move listener)
     let next: u64 = 0
     loop {
         let raw = try { accept_next(listener, true)? } catch { std.tasks.Cancelled { .. } => -1 }
         if raw < 0 { break }
+        let .Some(handshake) = begin_secure(server, raw) else { continue }
         std.sync.Shared.with_mutex(shared, { mut st => st.admin.metrics.active_connections += 1 })
         let to = next % (wakers.len() - 1)
-        std.sync.Shared.with_mutex(inboxes, { mut b => b.waiting[to].push(raw) })
+        std.sync.Shared.with_mutex(inboxes, { mut b => b.waiting[to].push(Accepted { fd: raw, handshake: handshake }) })
         wakers[to].wake()
         next += 1
     }
@@ -253,7 +286,7 @@ priv fn run_worker(n: u64, move links: Links, wakers: Vec<std.sys.Waker>) needs 
     }
 }
 
-pub fn serve_state(config: tailbird_types.ClusterConfig, move state: ServerState) -> () needs { Cpu, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+pub fn serve_state(config: tailbird_types.ClusterConfig, move state: ServerState, server: std.sync.Shared<std.sync.Mutex<Option<tls.TlsServer>>>) -> () needs { Cpu, std.sys.Random, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     let options = std.sys.ListenOptions {}
     let kaddr = parse_bind_addr(config.host, config.kafka_port)?
     let haddr = parse_bind_addr(config.host, config.http_port)?
@@ -266,7 +299,7 @@ pub fn serve_state(config: tailbird_types.ClusterConfig, move state: ServerState
     let workers: Vec<Option<Worker>> = Vec.with_capacity(count)
     let wakers = Vec.new_linear<std.sys.Waker>()
     defer wakers.drain_with({ move k => std.sys.Waker.release(move k) })
-    let waiting: Vec<Vec<i32>> = []
+    let waiting: Vec<Vec<Accepted>> = []
     for n in 0..count {
         let poller = std.sys.Poll.open()?
         wakers.push_linear(poller.waker(std.sys.Token { raw: WAKE_TOKEN })?)
@@ -298,8 +331,8 @@ pub fn serve_state(config: tailbird_types.ClusterConfig, move state: ServerState
                 run_saver(shared.share(), writer.share(), board.share(), move poller, wakers)
             }
         }) }
-        tasks.push_linear(fork { http_accept_loop(shared.share(), writer.share(), hraw) })
-        kafka_accept_loop(shared, inboxes, wakers, kraw)
+        tasks.push_linear(fork { http_accept_loop(shared.share(), writer.share(), hraw, server.share()) })
+        kafka_accept_loop(shared, inboxes, wakers, kraw, server)
         tasks.drain_with({ move t => std.tasks.Task.cancel(move t) })
     }
 }

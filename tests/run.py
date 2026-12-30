@@ -10,6 +10,7 @@ TESTS = {  # name: server flags (None: the script starts its own), script, its f
     "Kafka fuzzing": ([], "kafka_fuzz_bench.py", ["--port", "{kafka}", "--mode", "fuzz"]),
     "compression and admin": ([], "kafka_fuzz_bench.py", ["--port", "{kafka}", "--mode", "interop"]),
     "restarts and full disks": (None, "restart_test.py", ["{kafka}", "{http}", "{folder}"]),
+    "TLS and logins": (None, "tls_test.py", ["{kafka}", "{http}", "{folder}"]),
 }
 
 

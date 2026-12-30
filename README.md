@@ -33,6 +33,7 @@ can't afford to lose. [Status](#status) lists the limits.
 | **Transactions** | Idempotent producers, commit and abort, and reads that skip what was aborted. |
 | **Compression** | gzip, snappy, lz4 and zstd batches are stored and returned as they were sent. |
 | **Access control** | SASL logins with PLAIN and SCRAM-SHA-256, access rules for each topic, and client quotas. |
+| **Encryption** | TLS 1.3 for Kafka clients, the console and the APIs. |
 | **Schema registry** | Register schemas and check their compatibility over HTTP, on the same port as the console. |
 | **Console and metrics** | A web console at `/` and Prometheus metrics at `/metrics`. |
 | **Fault simulator** | `tailbird sim` runs random faults against a model of the design and looks for lost data. |
@@ -73,13 +74,31 @@ bin/kafka-console-consumer.sh --bootstrap-server 127.0.0.1:9092 --topic orders -
 It prints `first order`. The topic is created by the first message. Open
 <http://127.0.0.1:8080> to see it in the console.
 
-To ask clients for a login, start it with
-`--sasl-user USER:PASS --require-auth`. `tailbird help` lists all commands.
+`tailbird help` lists all commands.
+
+### Logins and TLS
+
+This asks Kafka clients for a login, and also the console and everything else
+on the HTTP port except the health checks:
+
+```sh
+./tailbird start --sasl-user USER:PASS --require-auth
+```
+
+Without TLS, others on the network can read what is sent, logins included. Add
+`--tls-cert FILE --tls-key FILE`, both in PEM, and both ports accept only
+TLS 1.3. To try it, make a certificate that signs itself:
+
+```sh
+openssl req -x509 -nodes -newkey rsa:2048 -keyout key.pem -out cert.pem -days 30 \
+  -subj /CN=localhost -addext subjectAltName=DNS:localhost -addext basicConstraints=critical,CA:FALSE
+```
 
 ## What tailbird is not
 
-Not a cluster: it runs as one server with one copy of the data. Not safe on an open network: there is no TLS and the HTTP side
-has no login. No Kafka Connect and no Kafka Streams server parts.
+Not a cluster: it runs as one server with one copy of the data. Not ready
+for the open internet: see its [limits](#status). No Kafka Connect and no Kafka
+Streams server parts.
 
 ## Status
 
@@ -89,6 +108,8 @@ v0.1 is a preview. Known limits:
 - **`--durable` is new.** It syncs each message to disk before confirming it. A restart brings back topics, messages, offsets, transactions, logins and access rules, but not schemas or the progress of share groups. If a write to disk fails, the server stops.
 - **`--durable` uses more CPU.** While a sync runs, the server's threads check for its end instead of sleeping, for up to 3 ms at a time.
 - **With `--durable`, `journal.log` only grows.** Deleting messages doesn't make it smaller, and a start reads all of it.
+- **The TLS code has had no security audit.** It is [Blood's own](https://github.com/anomalyco/blood/tree/dev/pkg/tls), and its authors call it early. For the open internet, put a proxy you trust in front. It has no client certificates, and a new certificate needs a restart.
+- **A login gives full control.** Access rules limit topics for Kafka clients, but not the HTTP side or admin requests such as changing the rules.
 - **Raft and object storage are written but not connected.** The server uses Raft with itself as the only member.
 
 The full tests run on macOS with Apple silicon. Linux builds start and work with

@@ -1,0 +1,189 @@
+namespace tailbird_server
+
+// TLS 1.3 for both ports. A connection's keys live in a box of their own, so that the connection
+// only holds a number: the thread that accepts it starts the handshake and any other can go on.
+
+priv enum TlsState {
+    Handshaking { hs: tls.ServerHandshake }
+    Open { session: tls.Session }
+}
+
+priv const TLS_KEY: std.hot.BoxKey<TlsState> = std.hot.box_key<TlsState>()
+
+/// The TLS side of a connection, which does nothing if the connection is plain.
+pub struct Secure {
+    pub on: bool
+    /// The box with the keys, or 0 once they are gone.
+    handle: u64
+    /// Bytes from the network that aren't a whole record yet.
+    arrived: std.bytes.Bytes
+    /// Records to send, and how many bytes of them are sent.
+    out: std.bytes.Bytes
+    sent: u64
+}
+
+/// Reads the certificate chain and the key that `--tls-cert` and `--tls-key` name.
+pub fn load_tls(cert_path: str, key_path: str) -> tls.TlsServer needs { std.sys.Fs } fails { std.sys.IoError, tls.ServerConfigError } {
+    let chain = std.sys.Fs.read(cert_path)?
+    let key = std.sys.Fs.read(key_path)?
+    let identity = tls.ServerIdentity.from_pem(chain, key, [])?
+    let identities = Vec.new_linear<tls.ServerIdentity>()
+    identities.push_linear(move identity)
+    tls.TlsServer.from_config(tls.ServerConfig { identities: move identities, fallback: .Some(0) })?
+}
+
+fn release_tls(move server: std.sync.Shared<std.sync.Mutex<Option<tls.TlsServer>>>) {
+    std.sync.Shared.release_mutex_with(move server) { move s =>
+        match move s {
+            .Some(t) => t.close()
+            .None => {}
+        }
+    }
+}
+
+/// Starts to wait for a client's hello. The result is the handle for `Secure.new`, 0 if it failed.
+fn begin_tls(server: tls.TlsServer) -> u64 needs { std.sys.Random } {
+    let random: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => [] }
+    if random.len() != 32 { return 0 }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = random[i] }
+    match std.hot.try_box_new_shared_with_key<TlsState>(.Handshaking { hs: server.handshake(seed) }, TLS_KEY) {
+        .Ok(handle) => handle
+        .Err(back) => {
+            end_tls(move back)
+            0
+        }
+    }
+}
+
+priv fn end_tls(move state: TlsState) {
+    match move state {
+        .Handshaking { hs } => { let _ = hs.abort() }
+        .Open { session } => session.abort()
+    }
+}
+
+/// `handle` is from `begin_tls`, or 0 for a plain connection.
+fn Secure.new(handle: u64) -> Secure {
+    Secure { on: handle != 0, handle: handle, arrived: std.bytes.Bytes.with_capacity(0), out: std.bytes.Bytes.with_capacity(0), sent: 0 }
+}
+
+priv fn claim(handle: u64) -> Option<(std.hot.BoxLease<TlsState>, TlsState)> {
+    if handle == 0 { return .None }
+    match std.hot.try_box_ticket<TlsState>(handle, TLS_KEY) {
+        .Claimed(ticket) => .Some(std.hot.box_open<TlsState>(move ticket))
+        .Busy | .Invalid => .None
+    }
+}
+
+/// Puts the state back, or forgets the keys if it is over.
+priv fn Secure.keep(mut s: Secure, move lease: std.hot.BoxLease<TlsState>, move state: Option<TlsState>) -> bool {
+    match move state {
+        .Some(st) => {
+            std.hot.box_restore<TlsState>(move lease, move st)
+            true
+        }
+        .None => {
+            std.hot.box_retire_wipe<TlsState>(move lease)
+            s.handle = 0
+            false
+        }
+    }
+}
+
+/// Opens every whole record in `arrived`. Without a result the connection is over.
+priv fn Secure.read_records(mut s: Secure, move session: tls.Session, mut plain: std.bytes.Bytes) -> Option<TlsState> {
+    while true {
+        let got: Option<tls.Opened> = try { .Some(session.open(mut s.arrived, mut plain, mut s.out)?) } catch { _ => .None }
+        match got {
+            .Some(.Data) | .Some(.Handled) => {}
+            .Some(.NeedMore) => { return .Some(.Open { session: move session }) }
+            .Some(.PeerClosed) => {
+                session.close_notify(mut s.out)
+                return .None
+            }
+            .None => {
+                session.abort()
+                return .None
+            }
+        }
+    }
+    session.abort()
+    .None
+}
+
+/// Goes on with what is in `arrived` and appends what the client sent to `plain`. Answers of TLS
+/// itself go to `out`. False means that the connection is over, once `out` is sent.
+fn Secure.receive(mut s: Secure, mut plain: std.bytes.Bytes) -> bool {
+    let .Some(held) = claim(s.handle) else { return false }
+    let (lease, state) = move held
+    let next: Option<TlsState> = match move state {
+        .Open { session } => s.read_records(move session, mut plain)
+        .Handshaking { hs } => {
+            let step: Option<tls.ServerProgress> = try { .Some(hs.step(mut s.arrived, mut s.out)?) } catch { _ => .None }
+            match move step {
+                .None => .None
+                .Some(.NeedMore { hs: waiting }) => .Some(.Handshaking { hs: move waiting })
+                .Some(.Established { session, .. }) => s.read_records(move session, mut plain)
+            }
+        }
+    }
+    s.keep(move lease, move next)
+}
+
+/// Appends `plain` to `out` as records. False means that nothing more can be sent.
+fn Secure.seal(mut s: Secure, plain: [u8]) -> bool {
+    let .Some(held) = claim(s.handle) else { return false }
+    let (lease, state) = move held
+    let next: Option<TlsState> = match move state {
+        .Handshaking { hs } => {
+            let _ = hs.abort()
+            .None
+        }
+        .Open { session } => {
+            s.out.reserve(tls.sealed_len(plain.len()))
+            match session.seal(plain, mut s.out) {
+                .Ok(()) => .Some(.Open { session: move session })
+                .Err(_) => {
+                    session.abort()
+                    .None
+                }
+            }
+        }
+    }
+    s.keep(move lease, move next)
+}
+
+/// Forgets the keys. A client that was connected gets a last record that says so.
+fn Secure.close(mut s: Secure) {
+    let .Some(held) = claim(s.handle) else { return }
+    let (lease, state) = move held
+    match move state {
+        .Handshaking { hs } => { let _ = hs.abort() }
+        .Open { session } => session.close_notify(mut s.out)
+    }
+    let _ = s.keep(move lease, .None)
+}
+
+fn Secure.unsent(s: Secure) -> u64 { s.out.len() - s.sent }
+
+/// Sends as much of `out` as the socket takes. False means that the connection is broken.
+fn Secure.flush(mut s: Secure, fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    let ok = true
+    while ok && s.sent < s.out.len() {
+        let n: Option<u64> = try { .Some(std.sys.Net.send_from(fd, s.out, s.sent)?) } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None
+            std.sys.IoError { .. } => {
+                ok = false
+                .None
+            }
+        }
+        let .Some(took) = n else { break }
+        s.sent += took
+    }
+    if !ok || s.sent == s.out.len() {
+        s.out.clear()
+        s.sent = 0
+    }
+    ok
+}

@@ -58,6 +58,7 @@ priv struct Conn {
     readable: bool
     ended: bool
     closing: bool
+    secure: Secure
 }
 
 /// `len` bytes of a file that belong before byte `pos` of `tx`.
@@ -110,11 +111,18 @@ pub struct Links {
 
 /// Connections that were accepted and that no worker has taken yet, by worker.
 pub struct Inboxes {
-    pub waiting: Vec<Vec<i32>>
+    pub waiting: Vec<Vec<Accepted>>
     /// The workers themselves, until their threads have started.
     pub workers: Vec<Option<Worker>>
     /// The same for the saver's queue.
     pub saver: Option<std.sys.Poller>
+}
+
+/// A new connection, and its TLS handshake or 0.
+@derive(Copy)
+pub struct Accepted {
+    pub fd: i32
+    pub handshake: u64
 }
 
 pub struct Worker {
@@ -140,7 +148,7 @@ pub fn Worker.new(number: u64, move poller: std.sys.Poller, require_auth: bool, 
     Worker { number, poller: move poller, conns: [], free: [], work: [], waiting: 0, live: 0, unpin: 0, saved: 0, require_auth, has_saver, parked: [] }
 }
 
-priv fn conn_new(fd: i32) -> Conn {
+priv fn conn_new(fd: i32, handshake: u64) -> Conn {
     Conn {
         open: true
         fd: fd
@@ -163,6 +171,7 @@ priv fn conn_new(fd: i32) -> Conn {
         readable: false
         ended: false
         closing: false
+        secure: Secure.new(handshake)
     }
 }
 
@@ -173,14 +182,14 @@ priv fn Worker.list(mut w: Worker, i: u64) {
     }
 }
 
-pub fn Worker.adopt(mut w: Worker, fd: i32) {
+pub fn Worker.adopt(mut w: Worker, fresh: Accepted) {
     let i = w.conns.len()
     if w.free.len() > 0 {
         i = w.free[w.free.len() - 1]
         w.free.truncate(w.free.len() - 1)
-        w.conns[i] = conn_new(fd)
+        w.conns[i] = conn_new(fresh.fd, fresh.handshake)
     } else {
-        w.conns.push(conn_new(fd))
+        w.conns.push(conn_new(fresh.fd, fresh.handshake))
     }
     w.live += 1
     w.conns[i].readable = true
@@ -215,7 +224,11 @@ priv fn conn_receive(mut c: Conn) needs { std.sys.Net } {
             if whole > c.rx.len() - c.pos { want = std.num.max(want, whole - (c.rx.len() - c.pos)) }
         }
         let got: Option<u64> = try {
-            .Some(std.sys.Net.recv_upto(fd, mut c.rx, want)?)
+            .Some(if c.secure.on {
+                std.sys.Net.recv_upto(fd, mut c.secure.arrived, want)?
+            } else {
+                std.sys.Net.recv_upto(fd, mut c.rx, want)?
+            })
         } catch {
             std.sys.IoError { kind: .WouldBlock, .. } => .None
             std.sys.IoError { .. } => {
@@ -229,6 +242,10 @@ priv fn conn_receive(mut c: Conn) needs { std.sys.Net } {
             return
         }
         total += n
+        if c.secure.on && !c.secure.receive(mut c.rx) {
+            c.closing = true
+            return
+        }
         if n < want { return }
     }
 }
@@ -353,7 +370,7 @@ priv fn poll_join(mut st: ServerState, mut c: Conn, now: u64) -> Option<Prepared
 }
 
 priv fn Conn.unsent(c: Conn) -> u64 {
-    let n = c.tx.len() - c.sent
+    let n = c.tx.len() - c.sent + c.secure.unsent()
     for i in c.part..c.parts.len() { n += c.parts[i].len }
     n
 }
@@ -362,9 +379,15 @@ priv fn Conn.unsent(c: Conn) -> u64 {
 priv fn conn_send(mut c: Conn) -> u64 needs { std.sys.Net, std.sys.Fs } {
     let finished: u64 = 0
     let broken = false
-    if c.tx.len() == 0 { return 0 }
+    if c.tx.len() == 0 && c.secure.unsent() == 0 { return 0 }
     let fd = std.os.from_raw(c.fd)
     defer { let _ = std.os.into_raw(move fd) }
+    if c.secure.on {
+        let ok = c.tx.len() == 0 || c.secure.seal(c.tx.view_of())
+        c.tx.clear()
+        if !c.secure.flush(fd) || !ok { c.closing = true }
+        return 0
+    }
     while !broken && (c.sent < c.tx.len() || c.part < c.parts.len()) {
         let from_file = c.part < c.parts.len() && c.parts[c.part].pos == c.sent
         let until = if c.part < c.parts.len() { c.parts[c.part].pos } else { c.tx.len() }
@@ -451,12 +474,15 @@ priv fn Worker.drop_conn(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Pol
     if w.conns[i].watched != 0 {
         let _ = try { std.sys.Poll.deregister(mut w.poller, w.conns[i].fd)?; true } catch { std.sys.IoError { .. } => false }
     }
-    std.sys.Net.close_quiet(std.os.from_raw(w.conns[i].fd))
+    let fd = std.os.from_raw(w.conns[i].fd)
+    w.conns[i].secure.close()
+    let _ = w.conns[i].secure.flush(fd)
+    std.sys.Net.close_quiet(move fd)
     if !(w.conns[i].phase is .Ready) { w.waiting -= 1 }
     for n in w.conns[i].part..w.conns[i].parts.len() {
         if w.conns[i].parts[n].last { w.unpin += 1 }
     }
-    w.conns[i] = conn_new(-1)
+    w.conns[i] = conn_new(-1, 0)
     w.conns[i].open = false
     w.free.push(i)
     w.live -= 1
@@ -468,6 +494,10 @@ priv fn Worker.shrink(mut w: Worker) -> bool {
     for i in 0..w.conns.len() {
         if w.conns[i].tx.cap() > KEPT_BUFFER_BYTES && w.conns[i].tx.len() == 0 {
             w.conns[i].tx = std.bytes.Bytes.with_capacity(1024)
+            shrunk = true
+        }
+        if w.conns[i].secure.out.cap() > KEPT_BUFFER_BYTES && w.conns[i].secure.out.len() == 0 {
+            w.conns[i].secure.out = std.bytes.Bytes.with_capacity(0)
             shrunk = true
         }
         if w.conns[i].rx.cap() > KEPT_BUFFER_BYTES && w.conns[i].pos == w.conns[i].rx.len() && w.conns[i].phase is .Ready {
@@ -501,7 +531,8 @@ priv fn Worker.answer(mut w: Worker, move answers: Vec<Answer>) needs { std.sys.
     for a in move answers {
         let resp = a.resp
         let has_reads = resp.reads.len() > 0
-        let pieces = if has_reads { leave_gaps(mut resp) } else { [] }
+        // what TLS sends has to be sealed first, so it can't come straight from a file
+        let pieces = if has_reads && !w.conns[a.conn].secure.on { leave_gaps(mut resp) } else { [] }
         if pieces.len() > 0 {
             let gaps = encode_with_gaps(resp, true, mut w.conns[a.conn].tx)
             let n: u64 = 0
@@ -627,7 +658,7 @@ priv fn Worker.note(
     for e in events {
         if e.token.raw == WAKE_TOKEN {
             let fresh = std.sync.Shared.with_mutex(inboxes, { mut b => std.mem.take(mut b.waiting[w.number]) })
-            for fd in fresh { w.adopt(fd) }
+            for a in fresh { w.adopt(a) }
         } else {
             let i = e.token.raw - 1
             if e.readable { w.conns[i].readable = true }
