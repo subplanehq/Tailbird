@@ -251,8 +251,8 @@ v0.1 is a preview. Known limits:
 - **Deleted messages can stay in the bucket for a while.** Up to 16 MB of them are only removed once more messages arrive.
 - **Only `--bucket` compacts topics.** Otherwise they keep all messages.
 
-Every push runs the full tests on Linux, on x86-64 and arm64, and on macOS with
-Apple silicon.
+`./check.sh` runs the full tests on your own computer. Nothing runs them on GitHub
+for a push or a pull request, so run it before you merge.
 
 ## Documentation
 
