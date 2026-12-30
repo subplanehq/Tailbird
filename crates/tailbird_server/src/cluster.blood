@@ -190,6 +190,7 @@ pub struct Cluster {
     users: tailbird_broker.SaslAuth
     http_users: Vec<str>
     require_auth: bool
+    admins: Vec<str> = []
 }
 
 /// What the thread shares with others.
@@ -326,6 +327,7 @@ pub fn Cluster.keep_users(mut c: Cluster, state: ServerState) {
     c.users = state.broker.sasl.clone()
     c.http_users = state.http_users.clone()
     c.require_auth = state.require_auth
+    c.admins = state.admins.clone()
 }
 
 /// Goes on without what this server ran as the leader but others didn't confirm, by starting the
@@ -339,6 +341,7 @@ priv fn Cluster.start_afresh(c: Cluster, mut st: ServerState) {
     fresh.broker.sasl = c.users.clone()
     fresh.http_users = c.http_users.clone()
     fresh.require_auth = c.require_auth
+    fresh.admins = c.admins.clone()
     st = move fresh
 }
 

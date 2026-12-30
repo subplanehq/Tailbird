@@ -5865,7 +5865,7 @@ test "CLI help flags return zero and usage documents require-auth" {
     let s4: Vec<str> = ["storage", "check", "-h"]
     let s5: Vec<str> = ["sim", "--help"]
     let s6: Vec<str> = ["sim", "-h"]
-    provide { Cpu } {
+    provide { Kernel } {
         assert cmd_start(s1) == 0
         assert cmd_start(s2) == 0
     }
@@ -5957,7 +5957,7 @@ test "pipelined kafka frames execute in one batch and preserve response order" {
     std.sys.Net.send(client, write_buf.view_of())?
     std.sys.Net.shutdown_write(client)?
     let server_fd = std.sys.Net.accept(listener)?
-    provide { Cpu } { handle_kafka_connection(shared, std.os.into_raw(move server_fd))? }
+    provide { Kernel } { handle_kafka_connection(shared, std.os.into_raw(move server_fd))? }
     let out = std.bytes.Bytes.with_capacity(65536)
     loop {
         let got = try {

@@ -8,6 +8,7 @@ class Bucket:
         self.objects, self.lock, self.log = {}, threading.Lock(), []
         self.delay = 0  # seconds that every request takes
         self.rate = 0  # bytes per second that one connection gets, 0 for no limit
+        self.encrypts, self.plain = True, 0  # whether it can encrypt, and how many objects came without asking for it
         self.down = False  # answer 503 to everything
         self.lose = 0  # how many of the next writes go through without their answer
         store = self
@@ -53,11 +54,13 @@ class Bucket:
                         if self.headers.get("If-None-Match") == "*" and key in store.objects:
                             return self.refuse(412, "PreconditionFailed")
                         store.objects[key] = body
+                        sealed = self.headers.get("x-amz-server-side-encryption")
+                        store.plain += not sealed
                         if store.lose:
                             store.lose -= 1
                             self.close_connection = True
                             return self.connection.shutdown(socket.SHUT_RDWR)
-                        return self.answer(200)
+                        return self.answer(200, **({"x_amz_server_side_encryption": sealed} if sealed and store.encrypts else {}))
                     if self.command == "DELETE":
                         store.objects.pop(key, None)
                         return self.answer(204)

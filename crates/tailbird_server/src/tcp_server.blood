@@ -2,6 +2,8 @@ namespace tailbird_server
 
 /// As in Kafka, where it is `socket.request.max.bytes`.
 pub const MAX_KAFKA_FRAME_BYTES: u64 = 104857600
+/// A stranger can't make a server hold more than this for them.
+const LONGEST_BEFORE_LOGIN: u64 = 524288
 /// A request gets memory in steps of this, so that its length alone claims no more.
 const FRAME_STEP_BYTES: u64 = 16777216
 pub const MAX_HTTP_HEADER_BYTES: u64 = 65536
@@ -57,7 +59,7 @@ fn kafka_frame_length(rx: std.bytes.Bytes, at: u64) -> u64 {
 pub fn handle_kafka_connection(
     shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
     raw_fd: i32,
-) needs { Cpu, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+) needs { Kernel, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
     let links = Links {
         shared: shared.share()
         writer: std.sync.Shared.new_mutex(take_writer(shared))
@@ -339,7 +341,7 @@ fn links_release(move links: Links) {
     std.sync.Shared.release_mutex(move board)
 }
 
-priv fn run_worker(n: u64, move links: Links, wakers: Vec<std.sys.Waker>) needs { Cpu, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+priv fn run_worker(n: u64, move links: Links, wakers: Vec<std.sys.Waker>) needs { Kernel, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     defer links_release(move links)
     if std.sync.Shared.with_mutex(links.inboxes, { mut b => std.mem.take(mut b.workers[n]) }) is .Some(w) {
         w.run(links, wakers, true)
@@ -372,7 +374,7 @@ pub fn open_door(host: str, port: i32) -> (i32, i32) needs { std.sys.Net } fails
 
 /// Serves for good. `config` says where to listen, `cluster` is this server's part of one, and `bucket`
 /// is where it keeps everything if not on disk.
-pub fn serve_state(config: tailbird_types.ClusterConfig, move state: ServerState, move cluster: Option<Cluster>, move bucket: Option<BucketLog>, ports: Ports, server: std.sync.Shared<std.sync.Mutex<Option<tls.TlsServer>>>) -> () needs { Cpu, std.sys.Clock, std.sys.TlsRoots, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+pub fn serve_state(config: tailbird_types.ClusterConfig, move state: ServerState, move cluster: Option<Cluster>, move bucket: Option<BucketLog>, ports: Ports, server: std.sync.Shared<std.sync.Mutex<Option<tls.TlsServer>>>) -> () needs { Kernel, std.sys.Clock, std.sys.TlsRoots, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     let options = std.sys.ListenOptions {}
     let others: Vec<ClusterNode> = []
     let craw: i32 = -1

@@ -43,6 +43,8 @@ pub struct AclAuthQuery {
     pub resource_type: str,
     pub resource_name: str,
     pub operation: str,
+    /// The address of the client, or empty if it isn't known.
+    pub host: str = "",
 }
 
 @derive(Eq, Show)
@@ -760,10 +762,11 @@ pub fn AclStore.authorize(
         } else {
             acl_match(rule.resource_name, query.resource_name)
         }
-        if acl_match(rule.principal, query.principal)
+        if is_principal(rule.principal, query.principal)
             && acl_match(rule.resource_type, query.resource_type)
             && name_ok
-            && acl_match(rule.operation, query.operation)
+            && (acl_match(rule.operation, query.operation) || rule.operation == "ALL" || (rule.allow && implies(rule.operation, query.operation)))
+            && rule.is_for(query.host)
         {
             if !rule.allow {
                 return false
@@ -772,6 +775,32 @@ pub fn AclStore.authorize(
         }
     }
     allowed
+}
+
+/// Whether some rule allows this for at least one resource of a type, and none forbids it for all.
+pub fn AclStore.may_some(a: AclStore, principal: str, host: str, resource_type: str, operation: str) -> bool {
+    let allowed = false
+    for r in a.rules {
+        if !is_principal(r.principal, principal) || !acl_match(r.resource_type, resource_type) || !(acl_match(r.operation, operation) || r.operation == "ALL") || !r.is_for(host) { continue }
+        if r.allow { allowed = true } else if r.resource_name == "*" { return false }
+    }
+    allowed
+}
+
+/// Whether a rule is for clients at this address. If it isn't known, what is forbidden for one is
+/// forbidden, and what is allowed for one isn't allowed.
+priv fn AclRule.is_for(r: AclRule, host: str) -> bool {
+    if r.host == "*" || r.host == host { return true }
+    if host.is_empty() { return !r.allow }
+    let same: str = try { std.sys.IpAddr.parse(r.host)?.text() } catch { std.Malformed { .. } => "" }
+    same == host
+}
+
+priv fn is_principal(rule: str, who: str) -> bool { rule == "User:*" || acl_match(rule, who) }
+
+/// Whoever may do something to a resource may also know about it, as in Kafka.
+priv fn implies(has: str, wants: str) -> bool {
+    (wants == "DESCRIBE" && (has == "READ" || has == "WRITE" || has == "DELETE" || has == "ALTER")) || (wants == "DESCRIBE_CONFIGS" && has == "ALTER_CONFIGS")
 }
 
 @inline

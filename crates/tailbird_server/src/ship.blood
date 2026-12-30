@@ -425,11 +425,11 @@ fn MessageLog.seal(mut log: MessageLog, key: str) {
 
 /// Does what another server asks for. Nothing if it asks for something from another term, or an object
 /// that may be gone: then it has to end its client's connection.
-fn execute_shipped(mut state: ServerState, r: ShippedRequest, user: Option<str>) -> Option<PreparedKafkaResponse> {
+fn execute_shipped(mut state: ServerState, r: ShippedRequest, user: Option<str>, host: str) -> Option<PreparedKafkaResponse> {
     if state.log.lead == 0 || state.log.lead != r.term { return .None }
     let .Some(file) = state.take_in(r.key, r.len) else { return .None }
     state.log.hurry = true
-    let auth = make_acl_context(state, user, "127.0.0.1")
+    let auth = make_acl_context(state, user, host)
     let bytes: u64 = 0
     let topics: Vec<tailbird_proto.ProduceTopicResponse> = []
     for t in r.topics {
@@ -487,13 +487,13 @@ test "the leader takes shipped messages in its term, and none that it may delete
     let st = t_bucket_state()
     let copy = t_bucket_state()
     let r = t_shipped()
-    assert execute_shipped(mut st, r, .None) is .None
+    assert execute_shipped(mut st, r, .None, "") is .None
     st.log.lead = 7
-    let .Some(a) = execute_shipped(mut st, r, .None) else { return assert false }
+    let .Some(a) = execute_shipped(mut st, r, .None, "") else { return assert false }
     let .Some(.Produce(p)) = a.response else { return assert false }
     let parts = p.responses[0].partitions
     assert parts[0].error_code == 0 && parts[0].base_offset == 0 && parts[1].error_code == tailbird_types.ERR_CORRUPT_MESSAGE
-    let .Some(b) = execute_shipped(mut st, r, .None) else { return assert false }
+    let .Some(b) = execute_shipped(mut st, r, .None, "") else { return assert false }
     let .Some(.Produce(q)) = b.response else { return assert false }
     assert q.responses[0].partitions[0].base_offset == 6 && st.log.shipments == 1 && st.log.hurry
     let .Some(t) = st.broker.topics.get_view_str("t") else { return assert false }
@@ -507,9 +507,9 @@ test "the leader takes shipped messages in its term, and none that it may delete
     assert u.partitions[0].batches == t.partitions[0].batches && copy.log.segments == st.log.segments && copy.snapshot(1, 1) == st.snapshot(1, 1)
     // from here on, crate 1 and all before it are too late, but not the next
     st.log.seal(r.key)
-    assert execute_shipped(mut st, r, .None) is .None
+    assert execute_shipped(mut st, r, .None, "") is .None
     r.key = shipped_key(std.slice.to_vec(b"0123456789abcdef"), 7, 2)
-    assert execute_shipped(mut st, r, .None) is .Some(_)
+    assert execute_shipped(mut st, r, .None, "") is .Some(_)
 }
 
 test "a desk packs what comes in time, and forgets it when the leader changes" {

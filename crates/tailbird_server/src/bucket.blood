@@ -36,6 +36,7 @@ pub struct BucketLog {
     /// The logins from the command line, which every new state gets.
     pub users: Vec<(str, str)> = []
     pub require_auth: bool = false
+    pub admins: Vec<str> = []
     /// Becomes the secret of the bucket if this server is its first.
     secret: Vec<u8>
     author: LogAuthor

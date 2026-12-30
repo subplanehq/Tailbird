@@ -21,6 +21,10 @@ pub struct ServerState {
     pub member_metadata: Map<str, Vec<u8>>
     pub scram_pending: Map<str, ScramPending>
     pub require_auth: bool = false
+    /// Users that may do everything, whatever the rules say.
+    pub admins: Vec<str> = []
+    /// Who sent the request that is being handled.
+    asker: AclContext = AclContext {}
     /// What fetches wait for.
     pub news: News = News {}
     /// Who may use the HTTP side of a server that requires a login.

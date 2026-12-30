@@ -36,6 +36,7 @@ pub struct PipeCall {
     conn: u64
     serial: u64
     user: Option<str>
+    host: str
 }
 
 priv struct Feed {
@@ -232,9 +233,9 @@ priv fn let_in(
     if greet_link(raw, secret, .None) is .Some(got) {
         let (seat, hello) = move got
         let serves = std.sync.Shared.with_mutex(shared, { mut st => st.log.lead != 0 })
-        if serves && hello is .Some(.Pipe { user }) {
+        if serves && hello is .Some(.Pipe { user, host }) {
             std.sync.Shared.with_mutex(shared, { mut st => st.admin.metrics.active_connections += 1 })
-            std.sync.Shared.with_mutex(inboxes, { mut b => b.waiting[to].push(Accepted { fd: raw, handshake: 0, pipe: .Some(PipeSeat { seat: move seat, user: user.clone() }) }) })
+            std.sync.Shared.with_mutex(inboxes, { mut b => b.waiting[to].push(Accepted { fd: raw, handshake: 0, pipe: .Some(PipeSeat { seat: move seat, user: user.clone(), host: host.clone() }) }) })
             wakers[to].wake()
             return
         }
@@ -274,7 +275,7 @@ fn run_caller(
         let .Some(call) = job else { continue }
         let to = std.sync.Shared.with_mutex(shared, { mut st => (st.leader_node(), st.broker.token_secret.clone()) })
         let seat: Option<LinkSeat> = .None
-        if to.0 is .Some(node) && call_server(node, to.1, .Pipe { user: call.user.clone() }) is .Open(s) { seat = .Some(move s) }
+        if to.0 is .Some(node) && call_server(node, to.1, .Pipe { user: call.user.clone(), host: call.host.clone() }) is .Open(s) { seat = .Some(move s) }
         std.sync.Shared.with_mutex(inboxes, { mut b => b.pipes[call.worker].push(PipeReady { conn: call.conn, serial: call.serial, seat: move seat }) })
         wakers[call.worker].wake()
     }

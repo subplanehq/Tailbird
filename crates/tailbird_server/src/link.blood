@@ -14,7 +14,7 @@ const LINK_WAIT_NS: u64 = 1500000000
 /// How long the leader may take to answer an HTTP request.
 const WEB_WAIT_NS: u64 = 30000000000
 const HELLO_BYTES: u64 = 4096
-const LINK_VERSION: u8 = 1
+const LINK_VERSION: u8 = 2
 
 /// The two keys of a connection, and how many frames went each way.
 pub struct LinkKeys {
@@ -64,8 +64,8 @@ fn LinkKeys.open(mut k: LinkKeys, mut arrived: std.bytes.Bytes) -> LinkRead {
 
 /// The first frame of a connection: who calls, and what for.
 pub enum LinkHello {
-    /// A connection of a client, and who logged in on it.
-    Pipe { user: Option<str> }
+    /// A connection of a client, who logged in on it, and its address.
+    Pipe { user: Option<str>, host: str }
     Feed { node: ClusterNode }
     /// One HTTP request.
     Web
@@ -75,9 +75,10 @@ fn LinkHello.encode(h: LinkHello) -> Vec<u8> {
     let w = tailbird_proto.WireWriter.with_capacity(64)
     w.write_u8(LINK_VERSION)
     match h {
-        .Pipe { user } => {
+        .Pipe { user, host } => {
             w.write_u8(1)
             w.write_nullable_string(user)
+            w.write_string(host)
         }
         .Feed { node } => {
             w.write_u8(2)
@@ -93,7 +94,7 @@ fn LinkHello.decode(body: [u8]) -> Option<LinkHello> {
         let r = tailbird_proto.WireReader.new(body)
         if r.read_u8()? != LINK_VERSION { return .None }
         let kind = r.read_u8()?
-        if kind == 1 { return .Some(.Pipe { user: r.read_nullable_string()? }) }
+        if kind == 1 { return .Some(.Pipe { user: r.read_nullable_string()?, host: r.read_string()? }) }
         if kind == 2 { return .Some(.Feed { node: read_node(mut r)? }) }
         if kind == 3 { return .Some(.Web) }
         .None
@@ -297,8 +298,8 @@ test "what servers tell each other comes back as it was" {
     let node = ClusterNode { id: 7, host: "h", kafka_port: 1, cluster_port: 2, zone: "z" }
     let .Some(.Feed { node: n }) = LinkHello.decode((LinkHello.Feed { node: node.clone() }).encode()) else { return assert false }
     assert n.id == 7 && n.host == "h" && n.kafka_port == 1 && n.cluster_port == 2 && n.zone == "z"
-    let .Some(.Pipe { user }) = LinkHello.decode((LinkHello.Pipe { user: .Some("ada") }).encode()) else { return assert false }
-    assert user == .Some("ada")
+    let .Some(.Pipe { user, host }) = LinkHello.decode((LinkHello.Pipe { user: .Some("ada"), host: "10.0.0.7" }).encode()) else { return assert false }
+    assert user == .Some("ada") && host == "10.0.0.7"
     let .Some(.Object { number, data }) = FeedWord.decode((FeedWord.Object { number: 9, data: [1, 2, 3] }).encode()) else { return assert false }
     assert number == 9 && data == [1u8, 2, 3]
     let .Some(.Beat { number: at, nodes }) = FeedWord.decode((FeedWord.Beat { number: 5, nodes: [node.clone(), node] }).encode()) else { return assert false }

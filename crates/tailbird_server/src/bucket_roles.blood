@@ -320,6 +320,7 @@ priv fn BucketLog.start_over(mut log: BucketLog, links: BucketLinks, wakers: Vec
         let ok = try {
             let fresh = log.load()?
             fresh.require_auth = log.require_auth
+            fresh.admins = log.admins.clone()
             for u in log.users { if register_sasl_user(mut fresh, u.0, u.1) { fresh.http_users.push(u.0.clone()) } }
             let epoch = std.sync.Shared.with_mutex(links.shared, {
                 mut st => {

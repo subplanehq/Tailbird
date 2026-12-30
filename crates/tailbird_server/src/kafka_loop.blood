@@ -18,14 +18,33 @@ const IDLE_NS: u64 = 1000000000
 const JOIN_POLL_NS: u64 = 10000000
 const JOIN_POLLS: i32 = 5
 
-pub shareable extern service Cpu {
+pub shareable extern service Kernel {
     fn yield_now() -> i32 = "sched_yield";
+    fn peer(fd: i32, @ptr mut address: [u8], mut len: u32) -> i32 = "getpeername";
 }
 
 /// Lets other threads on this core go first, above all the kernel's own for the network: without
 /// this, one that is due waits until the worker's time slice is over, and an answer with it.
-priv fn let_others_run() needs { Cpu } {
-    let _ = Cpu.yield_now()
+priv fn let_others_run() needs { Kernel } {
+    let _ = Kernel.yield_now()
+}
+
+/// The address of whoever is at the other end, or nothing if the connection is already gone.
+fn client_address(fd: i32) -> str needs { Kernel } {
+    let raw: [u8; 128] = [0; 128]
+    let len: u32 = 128
+    if Kernel.peer(fd, mut raw, mut len) != 0 { return "" }
+    if len == std.sys.SOCKADDR_IN_LEN { return std.sys.Ipv4Addr.from_octets([raw[4], raw[5], raw[6], raw[7]]).text() }
+    if len != std.sys.SOCKADDR_IN6_LEN { return "" }
+    let six: [u8; 16] = [0; 16]
+    let old = raw[18] == 255 && raw[19] == 255
+    for i in 0u64..16u64 {
+        six[i] = raw[8 + i]
+        if i < 10 && six[i] != 0 { old = false }
+    }
+    // an IPv4 client of a socket for both
+    if old { return std.sys.Ipv4Addr.from_octets([six[12], six[13], six[14], six[15]]).text() }
+    std.sys.Ipv6Addr.from_octets(six).text()
 }
 
 priv enum Phase { Ready, FetchWait, JoinWait }
@@ -70,6 +89,10 @@ priv struct Conn {
     serial: u64
     /// Whether another server vouches for who this is.
     trusted: bool
+    /// The address of the client, if rules may ask for it.
+    host: str
+    /// The longest request it may send. Little before a login.
+    longest: u64
     /// The way to the leader, for what this server can't answer.
     up: Option<Pipe>
 }
@@ -201,6 +224,7 @@ pub struct PipeReady {
 pub struct PipeSeat {
     seat: LinkSeat
     user: Option<str>
+    host: str
 }
 
 /// A new connection, and its TLS handshake or 0.
@@ -281,6 +305,8 @@ priv fn conn_new(fd: i32, handshake: u64) -> Conn {
         line: []
         serial: 0
         trusted: false
+        host: ""
+        longest: MAX_KAFKA_FRAME_BYTES
         up: .None
     }
 }
@@ -292,7 +318,7 @@ priv fn Worker.list(mut w: Worker, i: u64) {
     }
 }
 
-pub fn Worker.adopt(mut w: Worker, move fresh: Accepted) {
+pub fn Worker.adopt(mut w: Worker, move fresh: Accepted) needs { Kernel } {
     let i = w.conns.len()
     if w.free.len() > 0 {
         i = w.free[w.free.len() - 1]
@@ -304,11 +330,16 @@ pub fn Worker.adopt(mut w: Worker, move fresh: Accepted) {
     w.live += 1
     w.serials += 1
     w.conns[i].serial = w.serials
+    if w.require_auth && fresh.pipe is .None {
+        w.conns[i].longest = LONGEST_BEFORE_LOGIN
+        w.conns[i].host = client_address(fresh.fd)
+    }
     if fresh.pipe is .Some(p) {
         w.conns[i].secure.on = true
         w.conns[i].secure.link = .Some(p.seat.keys)
         w.conns[i].secure.arrived = p.seat.arrived
         w.conns[i].user = p.user
+        w.conns[i].host = p.host
         w.conns[i].trusted = true
     }
     w.conns[i].readable = true
@@ -319,7 +350,7 @@ pub fn Worker.adopt(mut w: Worker, move fresh: Accepted) {
 priv fn next_frame(mut c: Conn) -> Option<u64> {
     if c.rx.len() - c.pos < 4 { return .None }
     let len = kafka_frame_length(c.rx, c.pos)
-    if len == 0 || len > MAX_KAFKA_FRAME_BYTES {
+    if len == 0 || len > c.longest {
         c.closing = true
         return .None
     }
@@ -339,7 +370,7 @@ priv fn conn_receive(mut c: Conn) needs { std.sys.Net } {
     while total < ROUND_BYTES {
         let want: u64 = 65536
         if c.rx.len() - c.pos >= 4 {
-            let whole = 4 + std.num.min(kafka_frame_length(c.rx, c.pos), MAX_KAFKA_FRAME_BYTES)
+            let whole = 4 + std.num.min(kafka_frame_length(c.rx, c.pos), c.longest)
             if whole > c.rx.len() - c.pos { want = std.num.clamp(whole - (c.rx.len() - c.pos), want, FRAME_STEP_BYTES) }
         }
         let got: Option<u64> = try {
@@ -448,7 +479,7 @@ priv fn run_jobs(mut st: ServerState, mut w: Worker, move jobs: Vec<Job>, now: u
         if !(w.conns[i].phase is .Ready) || w.conns[i].closing { continue }
         w.conns[i].pos = job.end
         if job.prepared.shipped is .Some(r) {
-            if execute_shipped(mut st, r, w.conns[i].user) is .Some(resp) { answers.push(Answer { conn: i, resp: resp }) } else { w.conns[i].closing = true }
+            if execute_shipped(mut st, r, w.conns[i].user, w.conns[i].host) is .Some(resp) { answers.push(Answer { conn: i, resp: resp }) } else { w.conns[i].closing = true }
             continue
         }
         let mirrors = st.mirrors()
@@ -474,7 +505,7 @@ priv fn run_jobs(mut st: ServerState, mut w: Worker, move jobs: Vec<Job>, now: u
             w.conns[i].closing = true
             continue
         }
-        let resp = execute_prepared_kafka_frame_with_auth(mut st, move job.prepared, w.conns[i].user, "127.0.0.1")
+        let resp = execute_prepared_kafka_frame_with_auth(mut st, move job.prepared, w.conns[i].user, w.conns[i].host)
         if resp.fetch_retry_wait_ms > 0 && resp.retry_max_attempts > 0 && !job.retry {
             w.conns[i].phase = .FetchWait
             w.conns[i].until = if job.until > 0 { job.until } else { now + resp.fetch_retry_wait_ms.to_u64() * 1000000 }
@@ -487,6 +518,9 @@ priv fn run_jobs(mut st: ServerState, mut w: Worker, move jobs: Vec<Job>, now: u
         }
         if job.sasl is .Some(auth_bytes) && w.require_auth && w.conns[i].user is .None {
             note_login(mut w.conns[i], resp, auth_bytes)
+            if w.conns[i].user is .Some(_) { w.conns[i].longest = MAX_KAFKA_FRAME_BYTES }
+            // like in Kafka, whoever wants to try again has to connect again
+            if !prepared_sasl_authenticated(resp) { w.conns[i].ended = true }
         }
         if job.join is .Some(names) && prepared_join_member(resp) is .Some(member) && !join_wait_complete(st, names.0, member.1) {
             w.conns[i].phase = .JoinWait
@@ -876,7 +910,7 @@ priv fn Worker.pass_on(mut w: Worker, links: Links, i: u64, move f: Forward) nee
             fd: -1, user: w.conns[i].user.clone(), keys: .None, early: std.bytes.Bytes.with_capacity(0), out: std.bytes.Bytes.with_capacity(0), sent: 0
             arrived: std.bytes.Bytes.with_capacity(0), held: [], ready: std.bytes.Bytes.with_capacity(0), watched: 0
         })
-        let call = PipeCall { worker: w.number, conn: i, serial: w.conns[i].serial, user: w.conns[i].user.clone() }
+        let call = PipeCall { worker: w.number, conn: i, serial: w.conns[i].serial, user: w.conns[i].user.clone(), host: w.conns[i].host.clone() }
         std.sync.Shared.with_mutex(links.switch, { mut s => s.calls.push(move call) })
         std.sync.Shared.with(links.called, { s => s.release(1) })
     }
@@ -1191,7 +1225,7 @@ priv fn Worker.note(
     mut w: Worker,
     events: Vec<std.sys.PollEvent>,
     links: Links,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { Kernel, std.sys.Net, std.sys.Poll } {
     for e in events {
         if e.token.raw == WAKE_TOKEN {
             if w.told {
@@ -1223,7 +1257,7 @@ pub fn Worker.run(
     // One for each worker, and one for the saver if there is one.
     wakers: Vec<std.sys.Waker>,
     forever: bool,
-) needs { Cpu, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+) needs { Kernel, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(512)
     let spin_until: u64 = 0
     let may_shrink = false

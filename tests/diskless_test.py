@@ -495,12 +495,26 @@ def free_ports(n):
     return ports
 
 
+def the_store_encrypts_or_is_refused():
+    store = Bucket()
+    s = start(store, "sealed", "--encrypt")
+    s.create("t")
+    for i in range(20):
+        s.send("t", b"%d " % i * 20_000)
+    s.stop()
+    assert store.objects and store.plain == 0, f"{store.plain} objects came without asking for encryption"
+    store = Bucket()
+    store.encrypts = False
+    r = subprocess.run([binary, "storage", "check", "--bucket", "s3://box/here", "--s3-endpoint", store.url, "--encrypt"], capture_output=True, text=True)
+    assert r.returncode == 1 and "encrypt" in r.stdout, r.stdout
+
+
 if __name__ == "__main__":
     failed = run_tests(a_new_server_finds_everything_in_the_bucket, a_lost_answer_neither_loses_nor_repeats, nothing_is_confirmed_while_the_bucket_is_down,
                        readers_never_wait_and_see_only_what_is_confirmed,
                        an_old_server_cannot_go_on, a_server_without_its_port_leaves_the_bucket_alone, damage_in_the_bucket_is_refused,
                        a_long_log_is_not_read_twice, the_bucket_stays_small, old_messages_expire, joined_batches_read_like_single_ones, compacted_topics_keep_the_last_of_every_key,
-                       a_server_that_slept_through_everything_confirms_nothing)
+                       the_store_encrypts_or_is_refused, a_server_that_slept_through_everything_confirms_nothing)
     for process in started:
         if process.poll() is None:
             process.kill()
