@@ -106,7 +106,8 @@ The console and the HTTP APIs need the right to alter the cluster, and
 
 Without TLS, others on the network can read what is sent, logins included. Add
 `--tls-cert FILE --tls-key FILE`, both in PEM, and both ports accept only
-TLS 1.3. To try it, make a certificate that signs itself:
+TLS 1.3. To try it, make a certificate that signs itself, with OpenSSL 3 or
+newer, or the `openssl` of macOS:
 
 ```sh
 openssl req -x509 -nodes -newkey rsa:2048 -keyout key.pem -out cert.pem -days 30 \
