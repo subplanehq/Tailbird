@@ -16,7 +16,8 @@ const SPIN_NS: u64 = 50000
 const SAVE_SPIN_NS: u64 = 3000000
 const IDLE_NS: u64 = 1000000000
 const JOIN_POLL_NS: u64 = 10000000
-const JOIN_POLLS: i32 = 5
+/// How many times a member that waits for others looks that often.
+const JOIN_POLLS: i32 = 100
 
 pub shareable extern service Kernel {
     fn yield_now() -> i32 = "sched_yield";
@@ -150,7 +151,6 @@ priv struct PendingJoin {
     group_id: str
     protocol_type: str
     member_id: str
-    generation: i32
     polls: i32
 }
 
@@ -473,6 +473,7 @@ priv fn run_jobs(mut st: ServerState, mut w: Worker, move jobs: Vec<Job>, now: u
     let answers: Vec<Answer> = Vec.with_capacity(jobs.len())
     st.log.readers -= w.unpin
     w.unpin = 0
+    if st.serves() { st.look(now / 1000000) }
     for job in move jobs {
         let i = job.conn
         // an earlier request of this connection has to wait, so this one is read again later
@@ -510,7 +511,8 @@ priv fn run_jobs(mut st: ServerState, mut w: Worker, move jobs: Vec<Job>, now: u
             w.conns[i].phase = .FetchWait
             w.conns[i].until = if job.until > 0 { job.until } else { now + resp.fetch_retry_wait_ms.to_u64() * 1000000 }
             w.conns[i].watches = watched_places(resp)
-            w.conns[i].due = if w.conns[i].watches.len() > 0 { std.num.min(w.conns[i].until, now + RECHECK_NS) } else { w.conns[i].until }
+            let in_group = resp.response is .Some(.SyncGroup(_))
+            w.conns[i].due = if in_group { now + JOIN_POLL_NS } else if w.conns[i].watches.len() > 0 { std.num.min(w.conns[i].until, now + RECHECK_NS) } else { w.conns[i].until }
             w.conns[i].wait_start = job.start
             w.conns[i].wait_end = job.end
             w.waiting += 1
@@ -522,7 +524,7 @@ priv fn run_jobs(mut st: ServerState, mut w: Worker, move jobs: Vec<Job>, now: u
             // like in Kafka, whoever wants to try again has to connect again
             if !prepared_sasl_authenticated(resp) { w.conns[i].ended = true }
         }
-        if job.join is .Some(names) && prepared_join_member(resp) is .Some(member) && !join_wait_complete(st, names.0, member.1) {
+        if job.join is .Some(names) && prepared_join_member(resp) is .Some(member) && st.broker.join_answer(names.0, member.0) is .None {
             w.conns[i].phase = .JoinWait
             w.conns[i].due = now + JOIN_POLL_NS
             w.conns[i].join = .Some(PendingJoin {
@@ -530,7 +532,6 @@ priv fn run_jobs(mut st: ServerState, mut w: Worker, move jobs: Vec<Job>, now: u
                 group_id: names.0.clone()
                 protocol_type: names.1.clone()
                 member_id: member.0.clone()
-                generation: member.1
                 polls: 0
             })
             w.waiting += 1
@@ -543,20 +544,16 @@ priv fn run_jobs(mut st: ServerState, mut w: Worker, move jobs: Vec<Job>, now: u
     answers
 }
 
-/// Looks whether a consumer group is complete, and answers once it is or the time is up.
+/// Looks whether a consumer group is complete, and answers once it is.
 priv fn poll_join(mut st: ServerState, mut c: Conn, now: u64) -> Option<PreparedKafkaResponse> {
     let .Some(j) = std.mem.take(mut c.join) else { return .None }
-    j.polls += 1
-    let complete = join_wait_complete(st, j.group_id, j.generation)
-    if complete {
-        let fresh = refresh_join_group_response(mut st, j.group_id.clone(), j.member_id.clone(), j.generation, j.protocol_type.clone())
-        if fresh is .Some(r) { j.resp.response = .Some(.JoinGroup(r)) }
-    }
-    if complete || j.polls >= JOIN_POLLS {
+    if join_wait_answer(mut st, j.group_id, j.member_id, j.protocol_type) is .Some(r) {
+        j.resp.response = .Some(.JoinGroup(r))
         c.phase = .Ready
         return .Some(j.resp)
     }
-    c.due = now + JOIN_POLL_NS
+    j.polls += 1
+    c.due = now + (if j.polls < JOIN_POLLS { JOIN_POLL_NS } else { JOIN_POLL_NS * 5 })
     c.join = .Some(j)
     .None
 }
@@ -1250,6 +1247,22 @@ priv fn Worker.note(
     }
 }
 
+/// Has the server notice who is gone, also while nobody asks for anything.
+priv fn Worker.look(mut w: Worker, links: Links, wakers: Vec<std.sys.Waker>, now: u64) needs { std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Stdio } {
+    let target = std.sync.Shared.with_mutex(links.shared, {
+        mut st => if st.serves() {
+            let before = st.log.queued
+            st.look(now / 1000000)
+            if st.log.queued > before { st.log.queued } else { 0 }
+        } else { 0 }
+    })
+    if target == 0 { return }
+    if w.has_saver {
+        std.sync.Shared.with_mutex(links.board, { mut b => b.waiting += 1 })
+        wakers[wakers.len() - 1].wake()
+    } else { w.saved = save_up_to(links.shared, links.writer, target) }
+}
+
 /// Serves connections until there are none left, or for good if `inboxes` can bring new ones.
 pub fn Worker.run(
     mut w: Worker,
@@ -1261,6 +1274,7 @@ pub fn Worker.run(
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(512)
     let spin_until: u64 = 0
     let may_shrink = false
+    let next_look: u64 = 0
     while forever || w.live > 0 {
         let now = std.perf.now_ns()
         let due: u64 = std.u64.MAX
@@ -1277,6 +1291,13 @@ pub fn Worker.run(
             .Some(IDLE_NS)
         } else {
             .None
+        }
+        if w.number == 0 && forever {
+            if now >= next_look {
+                next_look = now + IDLE_NS
+                w.look(links, wakers, now)
+            }
+            timeout = .Some(std.num.min(timeout ?? IDLE_NS, next_look - now))
         }
         if timeout is .Some(0) { let_others_run() }
         let polled = try { std.sys.Poll.wait(mut w.poller, mut events, timeout)?; true } catch { std.sys.IoError { .. } => false }

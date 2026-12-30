@@ -776,16 +776,6 @@ fn replay_journal_payload(mut state: ServerState, payload: [u8], at: u64) -> boo
 pub fn cleanup_deleted_group(mut state: ServerState, gid: str) {
     let _ = state.admin.groups.remove(gid)
     state.admin.recompute_gauges()
-    let prefix = "${gid}:"
-    let stale: Vec<str> = []
-    for k in state.member_metadata.keys_view() {
-        if k.starts_with(prefix) {
-            stale.push(k.clone())
-        }
-    }
-    for k in stale {
-        let _ = state.member_metadata.remove(k)
-    }
 }
 
 /// What logs from before `journal.log` hold. They were a ring of fixed size, so one that was

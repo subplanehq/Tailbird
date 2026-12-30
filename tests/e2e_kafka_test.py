@@ -3552,7 +3552,12 @@ class E2ESuite:
             9,
             encode_produce_request("payments", 0, batch, acks=0),
         )
-        after = self._list_offsets("payments", 0, -1)
+        # nobody says when it is safe, and only then readers see it
+        for _ in range(100):
+            after = self._list_offsets("payments", 0, -1)
+            if after["error_code"] != 0 or after["offset"] != before["offset"]:
+                break
+            time.sleep(0.02)
         if after["error_code"] != 0 or after["offset"] != before["offset"] + 1:
             raise CheckError(
                 f"acks=0 produce latest offset on payments[0]: "
@@ -3788,7 +3793,7 @@ class E2ESuite:
         if (
             assign_version != 0
             or assigned != [("orders", [0, 1, 2])]
-            or assign_user_data is not None
+            or assign_user_data != b"e2e-assignment"
         ):
             raise CheckError(
                 f"ConsumerProtocolAssignment mismatch: version={assign_version}, "
@@ -3837,7 +3842,7 @@ class E2ESuite:
         return (
             f"coordinator={coordinator['node_id']}, member={member_id}, "
             f"generation={generation_id}, rejoined={rejoined}, "
-            f"assignment=orders[0,1,2], user_data=null, committed_offset=4"
+            f"assignment=orders[0,1,2], committed_offset=4"
         )
 
     def test_delete_topics(self) -> str:
@@ -3992,6 +3997,19 @@ class E2ESuite:
             member_id = join["member_id"]
             if not member_id:
                 raise CheckError(f"JoinGroup '{group_id}' returned empty member_id")
+            sync = parse_sync_group_response(
+                self._kafka_call(
+                    API_SYNC_GROUP,
+                    5,
+                    encode_sync_group_request(
+                        group_id,
+                        join["generation_id"],
+                        member_id,
+                        assignments=[(member_id, encode_consumer_assignment([("orders", [0])]))],
+                    ),
+                )
+            )
+            self._expect_ok(sync["error_code"], f"SyncGroup '{group_id}'")
             return member_id
 
         join_member(stable_group_id)

@@ -1,0 +1,517 @@
+namespace tailbird_broker
+
+// Consumer groups whose members decide who reads what: one of them gets a list of all, and hands in
+// everybody's part. The server only keeps those parts and never looks into them, as Kafka Streams and
+// Kafka Connect write something else there than plain consumers do.
+//
+// Who is in a group is only in memory. After the leader changed, members are told that nobody knows them,
+// and join again.
+
+const ERR_INCONSISTENT_GROUP_PROTOCOL: i16 = 23
+const ERR_REBALANCE_IN_PROGRESS: i16 = 27
+const ERR_FENCED_INSTANCE_ID: i16 = 82
+/// Sessions are looked at this often.
+const LOOK_MS: u64 = 200
+/// A server that stood still for longer than this didn't hear its members, so it can't blame them.
+const STALL_MS: u64 = 3000
+
+@derive(Eq, Show)
+pub struct JoinProtocol {
+    pub name: str
+    pub metadata: Vec<u8> = []
+}
+
+pub struct ClassicJoin {
+    pub group_id: str
+    /// Empty for a new one.
+    pub member_id: str = ""
+    /// A name that the member keeps when it restarts.
+    pub instance: Option<str> = .None
+    pub client_id: str = ""
+    pub client_host: str = ""
+    pub session_timeout_ms: i32
+    pub rebalance_timeout_ms: i32
+    pub protocol_type: str
+    pub protocols: Vec<JoinProtocol>
+}
+
+@derive(Eq, Show)
+pub struct GroupMemberSummary {
+    pub member_id: str
+    pub client_id: str
+    pub client_host: str
+    pub instance: Option<str> = .None
+    /// What it said about the protocol that was chosen.
+    pub metadata: Vec<u8> = []
+}
+
+@derive(Eq, Show)
+pub struct JoinGroupResult {
+    pub error_code: i16
+    pub generation_id: i32
+    pub protocol_type: str = ""
+    pub protocol_name: str
+    pub leader_id: str
+    pub member_id: str
+    pub members: Vec<GroupMemberSummary>
+    /// Whether the answer has to wait for others.
+    pub waiting: bool = false
+    /// Whether the leader came back so quickly that everybody keeps their part.
+    pub settled: bool = false
+}
+
+@derive(Eq, Show)
+pub struct SyncGroupResult {
+    pub error_code: i16
+    pub assignment: Vec<tailbird_types.TopicPartition>
+    /// The part as the leader wrote it.
+    pub raw: Vec<u8> = []
+    pub protocol_type: str = ""
+    pub protocol_name: str = ""
+}
+
+@derive(Eq, Show)
+pub struct GroupMemberDescription {
+    pub member_id: str
+    pub client_id: str
+    pub client_host: str
+    pub instance: Option<str> = .None
+    pub assignment: Vec<tailbird_types.TopicPartition>
+    pub metadata: Vec<u8> = []
+    pub raw: Vec<u8> = []
+}
+
+@derive(Eq, Show)
+pub struct GroupDescription {
+    pub error_code: i16
+    pub group_id: str
+    pub state: str
+    pub generation_id: i32
+    pub protocol_type: str
+    pub protocol: str
+    pub member_count: u32
+    pub members: Vec<GroupMemberDescription>
+    /// "classic", "consumer" or "streams"
+    pub kind: str = "classic"
+}
+
+priv struct ClassicMember {
+    member_id: str
+    client_id: str
+    client_host: str
+    instance: Option<str>
+    session_timeout_ms: i32
+    rebalance_timeout_ms: i32
+    protocols: Vec<JoinProtocol>
+    assignment: Vec<tailbird_types.TopicPartition> = []
+    raw: Vec<u8> = []
+    /// When it was last heard of.
+    seen: u64
+    /// Whether it asked to be in the current generation.
+    joined: bool = false
+}
+
+priv struct ClassicGroup {
+    group_id: str
+    /// "Empty", "PreparingRebalance" while members join, "CompletingRebalance" while the leader decides,
+    /// or "Stable"
+    state: str = "Empty"
+    generation_id: i32 = 0
+    protocol_type: str = ""
+    protocol_name: str = ""
+    leader_id: str = ""
+    next_member_seq: u64 = 0
+    members: Vec<ClassicMember> = []
+    /// Who hasn't joined by then is out.
+    join_by: u64 = 0
+    /// Members that were replaced under the same instance name.
+    fenced: Vec<str> = []
+}
+
+fn ClassicGroup.empty(group_id: str) -> ClassicGroup { ClassicGroup { group_id: group_id.clone() } }
+
+priv fn ClassicGroup.place(g: ClassicGroup, member_id: str) -> Option<u64> {
+    for i in 0..g.members.len() { if g.members[i].member_id == member_id { return .Some(i) } }
+    .None
+}
+
+priv fn ClassicGroup.unknown(g: ClassicGroup, member_id: str) -> i16 {
+    if g.fenced.contains(member_id) { ERR_FENCED_INSTANCE_ID } else { tailbird_types.ERR_UNKNOWN_MEMBER_ID }
+}
+
+priv fn supports(protocols: Vec<JoinProtocol>, name: str) -> bool {
+    for p in protocols { if p.name == name { return true } }
+    protocols.len() == 0
+}
+
+/// The first protocol of the leader that all members know.
+priv fn ClassicGroup.choose_protocol(g: ClassicGroup) -> str {
+    let first: str = if g.protocol_name.len() > 0 { g.protocol_name.clone() } else { "range" }
+    let .Some(leader) = g.place(g.leader_id) else { return first }
+    for p in g.members[leader].protocols {
+        let all = true
+        for m in g.members { all = all && supports(m.protocols, p.name) }
+        if all { return p.name.clone() }
+    }
+    first
+}
+
+priv fn ClassicGroup.rebalance(mut g: ClassicGroup, now: u64) {
+    let longest: i32 = 0
+    for i in 0..g.members.len() {
+        g.members[i].assignment = []
+        g.members[i].raw = []
+        g.members[i].joined = false
+        longest = std.num.max(longest, std.num.max(g.members[i].rebalance_timeout_ms, g.members[i].session_timeout_ms))
+    }
+    g.join_by = now + std.num.max(longest, 1).to_u64()
+    g.generation_id += 1
+    g.state = "PreparingRebalance"
+}
+
+priv fn ClassicGroup.settle_joins(mut g: ClassicGroup) {
+    if g.state != "PreparingRebalance" { return }
+    for m in g.members { if !m.joined { return } }
+    g.protocol_name = g.choose_protocol()
+    g.state = "CompletingRebalance"
+}
+
+/// Takes members out, and starts a new generation without them.
+priv fn ClassicGroup.drop_members(mut g: ClassicGroup, gone: Vec<str>, now: u64) {
+    if gone.len() == 0 { return }
+    g.members.retain(|m| !gone.contains(m.member_id))
+    if g.members.len() == 0 {
+        g.generation_id += 1
+        g.state = "Empty"
+        g.leader_id = ""
+        g.protocol_name = ""
+        g.fenced = []
+        return
+    }
+    if g.place(g.leader_id) is .None { g.leader_id = g.members[0].member_id.clone() }
+    if g.state != "PreparingRebalance" { g.rebalance(now) }
+    g.settle_joins()
+}
+
+priv fn ClassicGroup.summaries(g: ClassicGroup) -> Vec<GroupMemberSummary> {
+    let out: Vec<GroupMemberSummary> = Vec.with_capacity(g.members.len())
+    for m in g.members {
+        out.push(GroupMemberSummary {
+            member_id: m.member_id.clone(), client_id: m.client_id.clone(), client_host: m.client_host.clone()
+            instance: m.instance.clone(), metadata: chosen_metadata(m.protocols, g.protocol_name)
+        })
+    }
+    out
+}
+
+priv fn chosen_metadata(protocols: Vec<JoinProtocol>, name: str) -> Vec<u8> {
+    for p in protocols { if p.name == name { return p.metadata.clone() } }
+    if protocols.len() > 0 { protocols[0].metadata.clone() } else { [] }
+}
+
+priv fn ClassicGroup.join_answer(g: ClassicGroup, member_id: str, settled: bool) -> JoinGroupResult {
+    JoinGroupResult {
+        error_code: tailbird_types.ERR_NONE
+        generation_id: g.generation_id
+        protocol_type: g.protocol_type.clone()
+        protocol_name: g.protocol_name.clone()
+        leader_id: g.leader_id.clone()
+        member_id: member_id.clone()
+        members: g.summaries()
+        waiting: g.state == "PreparingRebalance"
+        settled: settled
+    }
+}
+
+priv fn join_error(code: i16) -> JoinGroupResult {
+    JoinGroupResult { error_code: code, generation_id: -1, protocol_name: "", leader_id: "", member_id: "", members: [] }
+}
+
+pub fn BrokerEngine.join_group(
+    mut e: BrokerEngine, group_id: str, member_id: Option<str>, client_id: str, client_host: str,
+    session_timeout_ms: i32, rebalance_timeout_ms: i32, protocol_type: str, protocols: Vec<str>,
+) -> JoinGroupResult {
+    let named: Vec<JoinProtocol> = []
+    for p in protocols { named.push(JoinProtocol { name: p.clone() }) }
+    e.join_classic(ClassicJoin {
+        group_id: group_id.clone(), member_id: (member_id ?? "").clone(), client_id: client_id.clone(), client_host: client_host.clone()
+        session_timeout_ms: session_timeout_ms, rebalance_timeout_ms: rebalance_timeout_ms, protocol_type: protocol_type.clone(), protocols: named
+    })
+}
+
+pub fn BrokerEngine.join_classic(mut e: BrokerEngine, move j: ClassicJoin) -> JoinGroupResult {
+    if j.group_id.len() == 0 { return join_error(tailbird_types.ERR_INVALID_GROUP_ID) }
+    if e.kip_groups.get_view_str(j.group_id) is .Some(k) {
+        // both kinds at once would read everything twice
+        if k.members.len() > 0 { return join_error(ERR_INCONSISTENT_GROUP_PROTOCOL) }
+    }
+    if j.member_id.len() > 0 && !e.classic_groups.contains_str(j.group_id) { return join_error(tailbird_types.ERR_UNKNOWN_MEMBER_ID) }
+    let _ = e.kip_groups.remove(j.group_id)
+    let now = e.clock_ms
+    let salt = e.member_salt.clone()
+    let g = e.classic_groups.remove(j.group_id) ?? ClassicGroup.empty(j.group_id)
+    let out = g.join(move j, now, salt)
+    e.classic_groups.insert(g.group_id.clone(), move g)
+    out
+}
+
+priv fn ClassicGroup.join(mut g: ClassicGroup, move j: ClassicJoin, now: u64, salt: str) -> JoinGroupResult {
+    if g.members.len() > 0 {
+        if j.protocol_type.len() > 0 && g.protocol_type != j.protocol_type { return join_error(ERR_INCONSISTENT_GROUP_PROTOCOL) }
+        let shared = j.protocols.len() == 0
+        for p in j.protocols {
+            let all = true
+            for m in g.members { all = all && (m.member_id == j.member_id || supports(m.protocols, p.name)) }
+            shared = shared || all
+        }
+        if !shared { return join_error(ERR_INCONSISTENT_GROUP_PROTOCOL) }
+    }
+    let at: Option<u64> = if j.member_id.len() > 0 { g.place(j.member_id) } else { .None }
+    if j.member_id.len() > 0 && at is .None { return join_error(g.unknown(j.member_id)) }
+    // one that restarted under its instance name takes the place of its former self
+    let back = false
+    if at is .None && j.instance is .Some(name) {
+        for i in 0..g.members.len() { if g.members[i].instance is .Some(other) && other == name { at = .Some(i) } }
+        back = at is .Some(_)
+    }
+    let fresh = at is .None || back
+    let id = j.member_id.clone()
+    if fresh {
+        g.next_member_seq += 1
+        id = if salt.len() == 0 { "${j.client_id}-${g.next_member_seq}" } else { "${j.client_id}-$salt-${g.next_member_seq}" }
+    }
+    let was_leader = false
+    let same = false
+    if at is .Some(i) {
+        was_leader = g.members[i].member_id == g.leader_id
+        same = g.members[i].protocols == j.protocols
+        if back {
+            if g.fenced.len() >= 100 { let _ = g.fenced.try_remove(0) }
+            g.fenced.push(g.members[i].member_id.clone())
+            g.members[i].member_id = id.clone()
+            if was_leader { g.leader_id = id.clone() }
+        }
+        g.members[i].client_id = j.client_id.clone()
+        g.members[i].client_host = j.client_host.clone()
+        g.members[i].session_timeout_ms = j.session_timeout_ms
+        g.members[i].rebalance_timeout_ms = j.rebalance_timeout_ms
+        g.members[i].protocols = j.protocols.clone()
+        g.members[i].seen = now
+    } else {
+        at = .Some(g.members.len())
+        g.members.push(ClassicMember {
+            member_id: id.clone(), client_id: j.client_id.clone(), client_host: j.client_host.clone(), instance: j.instance.clone()
+            session_timeout_ms: j.session_timeout_ms, rebalance_timeout_ms: j.rebalance_timeout_ms, protocols: j.protocols.clone(), seen: now
+        })
+    }
+    if j.protocol_type.len() > 0 { g.protocol_type = j.protocol_type.clone() }
+    if g.protocol_type.len() == 0 { g.protocol_type = "consumer" }
+    if g.leader_id.len() == 0 { g.leader_id = id.clone() }
+    // whoever only lost an answer, or came back unchanged, disturbs nobody
+    if same && g.state == "Stable" && (back || !was_leader) { return g.join_answer(id, back) }
+    if same && !back && g.state == "CompletingRebalance" { return g.join_answer(id, false) }
+    if g.state != "PreparingRebalance" { g.rebalance(now) }
+    g.members[at ?? 0].joined = true
+    g.protocol_name = g.choose_protocol()
+    g.settle_joins()
+    g.join_answer(id, false)
+}
+
+/// What to tell a member that waits for the others, once there is something to tell.
+pub fn BrokerEngine.join_answer(mut e: BrokerEngine, group_id: str, member_id: str) -> Option<JoinGroupResult> {
+    let now = e.clock_ms
+    let .Some(gi) = e.classic_groups.index_of_str_opt(group_id) else { return .Some(join_error(tailbird_types.ERR_UNKNOWN_MEMBER_ID)) }
+    let groups = e.classic_groups.values_view_mut()
+    let .Some(i) = groups[gi].place(member_id) else { return .Some(join_error(groups[gi].unknown(member_id))) }
+    // it can't send heartbeats while it waits
+    groups[gi].members[i].seen = now
+    if groups[gi].state == "PreparingRebalance" { return .None }
+    .Some(groups[gi].join_answer(member_id, false))
+}
+
+priv fn sync_error(code: i16) -> SyncGroupResult { SyncGroupResult { error_code: code, assignment: [] } }
+
+/// Takes everybody's part from the leader, and gives the member its own. Until the leader has decided, the
+/// others get `ERR_REBALANCE_IN_PROGRESS`.
+pub fn BrokerEngine.sync_group(mut e: BrokerEngine, group_id: str, member_id: str, generation_id: i32, assignments: Vec<MemberAssignment>) -> SyncGroupResult {
+    e.sync_classic(group_id, member_id, generation_id, assignments, [])
+}
+
+/// The same with the parts as the leader wrote them. `assignments` is what this server understands of them.
+pub fn BrokerEngine.sync_classic(
+    mut e: BrokerEngine, group_id: str, member_id: str, generation_id: i32, assignments: Vec<MemberAssignment>, raw: Vec<(str, Vec<u8>)>,
+) -> SyncGroupResult {
+    let now = e.clock_ms
+    let .Some(gi) = e.classic_groups.index_of_str_opt(group_id) else { return sync_error(tailbird_types.ERR_UNKNOWN_MEMBER_ID) }
+    let groups = e.classic_groups.values_view_mut()
+    let .Some(i) = groups[gi].place(member_id) else { return sync_error(groups[gi].unknown(member_id)) }
+    if generation_id != groups[gi].generation_id { return sync_error(tailbird_types.ERR_ILLEGAL_GENERATION) }
+    if groups[gi].state == "PreparingRebalance" { return sync_error(ERR_REBALANCE_IN_PROGRESS) }
+    groups[gi].members[i].seen = now
+    if groups[gi].state == "CompletingRebalance" {
+        if member_id != groups[gi].leader_id { return sync_error(ERR_REBALANCE_IN_PROGRESS) }
+        let given: Map<str, bool> = Map.new()
+        for a in assignments {
+            let .Some(to) = groups[gi].place(a.member_id) else { continue }
+            for p in a.partitions {
+                let key = "$p ${a.topic}"
+                if given.contains_str(key) { continue }
+                given.insert(key, true)
+                groups[gi].members[to].assignment.push(tailbird_types.TopicPartition { topic: a.topic.clone(), partition: p })
+            }
+        }
+        for part in raw {
+            if groups[gi].place(part.0) is .Some(to) { groups[gi].members[to].raw = part.1.clone() }
+        }
+        groups[gi].state = "Stable"
+    }
+    SyncGroupResult {
+        error_code: tailbird_types.ERR_NONE
+        assignment: groups[gi].members[i].assignment.clone()
+        raw: groups[gi].members[i].raw.clone()
+        protocol_type: groups[gi].protocol_type.clone()
+        protocol_name: groups[gi].protocol_name.clone()
+    }
+}
+
+/// Whether the member has to wait until the leader has decided.
+pub fn BrokerEngine.sync_waits(mut e: BrokerEngine, group_id: str, member_id: str, generation_id: i32) -> bool {
+    let now = e.clock_ms
+    let .Some(gi) = e.classic_groups.index_of_str_opt(group_id) else { return false }
+    let groups = e.classic_groups.values_view_mut()
+    let .Some(i) = groups[gi].place(member_id) else { return false }
+    let waits = groups[gi].state == "CompletingRebalance" && groups[gi].generation_id == generation_id && groups[gi].leader_id != member_id
+    if waits { groups[gi].members[i].seen = now }
+    waits
+}
+
+pub fn BrokerEngine.heartbeat(mut e: BrokerEngine, group_id: str, member_id: str, generation_id: i32) -> i16 {
+    let now = e.clock_ms
+    let .Some(gi) = e.classic_groups.index_of_str_opt(group_id) else { return tailbird_types.ERR_UNKNOWN_MEMBER_ID }
+    let groups = e.classic_groups.values_view_mut()
+    let .Some(i) = groups[gi].place(member_id) else { return groups[gi].unknown(member_id) }
+    if groups[gi].state == "PreparingRebalance" {
+        groups[gi].members[i].seen = now
+        return ERR_REBALANCE_IN_PROGRESS
+    }
+    if generation_id != groups[gi].generation_id { return tailbird_types.ERR_ILLEGAL_GENERATION }
+    groups[gi].members[i].seen = now
+    tailbird_types.ERR_NONE
+}
+
+pub fn BrokerEngine.leave_group(mut e: BrokerEngine, group_id: str, member_id: str) -> i16 { e.leave_classic(group_id, member_id, .None) }
+
+/// Takes out a member, by its instance name if it has no other.
+pub fn BrokerEngine.leave_classic(mut e: BrokerEngine, group_id: str, member_id: str, instance: Option<str>) -> i16 {
+    let now = e.clock_ms
+    let .Some(gi) = e.classic_groups.index_of_str_opt(group_id) else { return tailbird_types.ERR_UNKNOWN_MEMBER_ID }
+    let id = member_id.clone()
+    if id.len() == 0 && instance is .Some(name) {
+        for m in e.classic_groups.values_view()[gi].members { if m.instance is .Some(other) && other == name { id = m.member_id.clone() } }
+    }
+    let groups = e.classic_groups.values_view_mut()
+    if groups[gi].place(id) is .None { return groups[gi].unknown(id) }
+    groups[gi].drop_members([id], now)
+    tailbird_types.ERR_NONE
+}
+
+/// Whether this member may commit offsets. Someone without a name may as long as the group has no members.
+pub fn BrokerEngine.commit_error(mut e: BrokerEngine, group_id: str, member_id: str, epoch: i32, in_transaction: bool) -> i16 {
+    let now = e.clock_ms
+    if e.kip_groups.index_of_str_opt(group_id) is .Some(gi) && e.kip_groups.values_view()[gi].members.len() > 0 {
+        let managed = e.kip_groups.values_view_mut()
+        return managed[gi].commit_error(member_id, epoch, in_transaction)
+    }
+    let .Some(gi) = e.classic_groups.index_of_str_opt(group_id) else { return tailbird_types.ERR_NONE }
+    let groups = e.classic_groups.values_view_mut()
+    // also after the leader changed, until the members are back
+    if groups[gi].members.len() == 0 { return tailbird_types.ERR_NONE }
+    if member_id.len() == 0 { return if in_transaction { tailbird_types.ERR_NONE } else { tailbird_types.ERR_UNKNOWN_MEMBER_ID } }
+    let .Some(i) = groups[gi].place(member_id) else { return groups[gi].unknown(member_id) }
+    if groups[gi].state == "PreparingRebalance" {
+        // members commit what they did before they give their partitions away
+        if epoch != groups[gi].generation_id && epoch != groups[gi].generation_id - 1 { return tailbird_types.ERR_ILLEGAL_GENERATION }
+    } else if epoch != groups[gi].generation_id { return tailbird_types.ERR_ILLEGAL_GENERATION }
+    groups[gi].members[i].seen = now
+    if groups[gi].state == "CompletingRebalance" { return ERR_REBALANCE_IN_PROGRESS }
+    tailbird_types.ERR_NONE
+}
+
+/// What `look` found.
+pub struct Overdue {
+    /// Groups that lost members.
+    pub groups: Vec<str> = []
+    /// Transactions that are open for longer than their producer allowed, and that time.
+    pub transactions: Vec<(str, i32)> = []
+}
+
+/// Tells what time it is, and takes out the members that weren't heard of for too long. As this is cheap
+/// but not free, it only looks every now and then.
+pub fn BrokerEngine.look(mut e: BrokerEngine, now: u64) -> Overdue {
+    let out = Overdue {}
+    if now <= e.clock_ms { return out }
+    e.clock_ms = now
+    if now < e.groups_seen_ms + LOOK_MS { return out }
+    let stalled = if e.groups_seen_ms > 0 && now - e.groups_seen_ms > STALL_MS { now - e.groups_seen_ms } else { 0 }
+    e.groups_seen_ms = now
+    let classic = e.classic_groups.values_view_mut()
+    for i in 0..classic.len() {
+        if classic[i].members.len() == 0 { continue }
+        if stalled > 0 {
+            for m in 0..classic[i].members.len() { classic[i].members[m].seen += stalled }
+            classic[i].join_by += stalled
+            continue
+        }
+        let late = classic[i].state == "PreparingRebalance" && now >= classic[i].join_by
+        let gone: Vec<str> = []
+        for k in 0..classic[i].members.len() {
+            let ends = classic[i].members[k].seen + std.num.max(classic[i].members[k].session_timeout_ms, 1).to_u64()
+            if now >= ends || (late && !classic[i].members[k].joined) { gone.push(classic[i].members[k].member_id.clone()) }
+        }
+        if gone.len() > 0 { out.groups.push(classic[i].group_id.clone()) }
+        classic[i].drop_members(gone, now)
+    }
+    let kip = e.kip_groups.values_view_mut()
+    for i in 0..kip.len() { if kip[i].expire(now, stalled) { out.groups.push(kip[i].group_id.clone()) } }
+    let txns = e.txn_by_id.values_view_mut()
+    for i in 0..txns.len() {
+        if !txns[i].active || (txns[i].partitions.len() == 0 && txns[i].offsets.len() == 0) { continue }
+        if txns[i].open_since == 0 { txns[i].open_since = now } else { txns[i].open_since += stalled }
+        if now >= txns[i].open_since + std.num.max(txns[i].timeout_ms, 1).to_u64() { out.transactions.push((txns[i].transactional_id.clone(), txns[i].timeout_ms)) }
+    }
+    out
+}
+
+pub fn BrokerEngine.describe_groups(e: BrokerEngine, group_ids: Vec<str>) -> Vec<GroupDescription> {
+    let out: Vec<GroupDescription> = Vec.with_capacity(group_ids.len())
+    for id in group_ids {
+        if e.kip_groups.get_view_str(id) is .Some(g) { out.push(g.describe()) } else if e.classic_groups.get_view_str(id) is .Some(g) { out.push(g.describe()) } else {
+            out.push(GroupDescription {
+                error_code: tailbird_types.ERR_UNKNOWN_MEMBER_ID, group_id: id.clone(), state: "", generation_id: -1
+                protocol_type: "", protocol: "", member_count: 0, members: []
+            })
+        }
+    }
+    out
+}
+
+pub fn BrokerEngine.list_groups(e: BrokerEngine) -> Vec<GroupDescription> {
+    let out: Vec<GroupDescription> = Vec.with_capacity(e.classic_groups.len() + e.kip_groups.len())
+    for g in e.classic_groups.values_view() { out.push(g.describe()) }
+    for g in e.kip_groups.values_view() { out.push(g.describe()) }
+    out
+}
+
+priv fn ClassicGroup.describe(g: ClassicGroup) -> GroupDescription {
+    let members: Vec<GroupMemberDescription> = Vec.with_capacity(g.members.len())
+    for m in g.members {
+        members.push(GroupMemberDescription {
+            member_id: m.member_id.clone(), client_id: m.client_id.clone(), client_host: m.client_host.clone(), instance: m.instance.clone()
+            assignment: m.assignment.clone(), metadata: chosen_metadata(m.protocols, g.protocol_name), raw: m.raw.clone()
+        })
+    }
+    GroupDescription {
+        error_code: tailbird_types.ERR_NONE, group_id: g.group_id.clone(), state: g.state.clone(), generation_id: g.generation_id
+        protocol_type: g.protocol_type.clone(), protocol: g.protocol_name.clone(), member_count: members.len().to_u32(), members: members
+    }
+}

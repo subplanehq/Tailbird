@@ -1,0 +1,278 @@
+namespace tailbird_broker
+
+priv fn t_join(mut e: BrokerEngine, member: str, instance: Option<str>, name: str) -> JoinGroupResult {
+    e.join_classic(ClassicJoin {
+        group_id: "g", member_id: member.clone(), instance: instance.clone(), client_id: name.clone()
+        session_timeout_ms: 10000, rebalance_timeout_ms: 30000, protocol_type: "stream"
+        protocols: [JoinProtocol { name: "stream", metadata: std.slice.to_vec(std.bytes.of_str(name)) }]
+    })
+}
+
+/// Lets time pass in steps like a server that is awake.
+priv fn t_wait(mut e: BrokerEngine, from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = from
+    while at < to {
+        at = std.num.min(at + 1000, to)
+        for g in e.look(at).groups { out.push(g.clone()) }
+    }
+    out
+}
+
+test "a part is handed on as the leader wrote it" {
+    let e = BrokerEngine.new()
+    let a = t_join(mut e, "", .None, "a")
+    let b = t_join(mut e, "", .None, "b")
+    let _ = t_join(mut e, a.member_id, .None, "a")
+    let parts: Vec<(str, Vec<u8>)> = [(a.member_id.clone(), [1, 2]), (b.member_id.clone(), [255, 0, 7])]
+    assert e.sync_classic("g", a.member_id, 2, [], parts).raw == [1u8, 2]
+    let got = e.sync_classic("g", b.member_id, 2, [], [])
+    assert got.raw == [255u8, 0, 7] && got.protocol_type == "stream" && got.protocol_name == "stream"
+    let d = e.describe_groups(["g"])[0]
+    assert d.members[1].metadata == std.slice.to_vec(std.bytes.of_str("b")) && d.members[1].raw == [255u8, 0, 7]
+    // other kinds of members stay out
+    assert e.join_group("g", .None, "c", "h", 10000, 30000, "consumer", ["range"]).error_code == 23i16
+    assert e.join_group("g", .None, "c", "h", 10000, 30000, "stream", ["other"]).error_code == 23i16
+    assert e.consumer_group_heartbeat("g", "m", 0, "c", "range", []).error_code == tailbird_types.ERR_GROUP_ID_NOT_FOUND
+}
+
+test "a member that isn't heard of loses its place" {
+    let e = BrokerEngine.new()
+    let _ = e.look(1000)
+    let a = t_join(mut e, "", .None, "a")
+    let b = t_join(mut e, "", .None, "b")
+    let _ = t_join(mut e, a.member_id, .None, "a")
+    assert e.sync_classic("g", a.member_id, 2, [], [(a.member_id.clone(), [1])]).error_code == 0i16
+    assert t_wait(mut e, 1000, 8000).len() == 0
+    assert e.heartbeat("g", a.member_id, 2) == 0i16
+    // b was last heard of at 1000
+    assert t_wait(mut e, 8000, 11000) == ["g"]
+    assert e.heartbeat("g", b.member_id, 2) == tailbird_types.ERR_UNKNOWN_MEMBER_ID
+    assert e.heartbeat("g", a.member_id, 2) == 27i16
+    let again = t_join(mut e, a.member_id, .None, "a")
+    assert again.generation_id == 3 && !again.waiting && again.members.len() == 1
+    // someone who takes too long to join is out, too, though it sends heartbeats
+    let c = t_join(mut e, "", .None, "c")
+    assert c.waiting
+    let at: u64 = 11000
+    while at < 36000 {
+        let _ = t_wait(mut e, at, at + 5000)
+        at += 5000
+        assert e.heartbeat("g", a.member_id, 3) == 27i16 && e.join_answer("g", c.member_id) is .None
+    }
+    let _ = t_wait(mut e, at, 41000)
+    let .Some(alone) = e.join_answer("g", c.member_id) else { assert false; return }
+    assert alone.members.len() == 1 && alone.leader_id == c.member_id
+}
+
+test "a server that stood still blames nobody" {
+    let e = BrokerEngine.new()
+    let _ = e.look(1000)
+    let a = t_join(mut e, "", .None, "a")
+    let m = e.consumer_group_heartbeat("k", "", 0, "c", "", [TopicSubscription { topic: "t", partitions: 1 }])
+    assert e.look(500000).groups.len() == 0
+    assert e.heartbeat("g", a.member_id, 1) == 0i16
+    assert e.consumer_group_heartbeat("k", m.member_id, 1, "c", "", [TopicSubscription { topic: "t", partitions: 1 }]).error_code == 0i16
+}
+
+test "a member with an instance name comes back without a rebalance" {
+    let e = BrokerEngine.new()
+    let a = t_join(mut e, "", .Some("one"), "a")
+    let b = t_join(mut e, "", .Some("two"), "b")
+    let _ = t_join(mut e, a.member_id, .Some("one"), "a")
+    let parts: Vec<(str, Vec<u8>)> = [(a.member_id.clone(), [1]), (b.member_id.clone(), [2])]
+    assert e.sync_classic("g", a.member_id, 2, [], parts).error_code == 0i16
+    let b2 = t_join(mut e, "", .Some("two"), "b")
+    assert b2.generation_id == 2 && !b2.waiting && b2.settled && b2.member_id != b.member_id
+    assert e.sync_classic("g", b2.member_id, 2, [], []).raw == [2u8]
+    assert e.heartbeat("g", b.member_id, 2) == 82i16
+    assert e.heartbeat("g", a.member_id, 2) == 0i16
+    let a2 = t_join(mut e, "", .Some("one"), "a")
+    assert a2.settled && a2.leader_id == a2.member_id && a2.members.len() == 2
+    assert e.leave_classic("g", "", .Some("two")) == 0i16
+    assert e.describe_groups(["g"])[0].member_count == 1
+}
+
+test "only members of this generation commit" {
+    let e = BrokerEngine.new()
+    // the leader changed, and nobody is back yet
+    assert e.commit_error("g", "old", 7, false) == 0i16
+    let a = t_join(mut e, "", .None, "a")
+    assert e.commit_error("g", a.member_id, 1, false) == 27i16
+    assert e.sync_classic("g", a.member_id, 1, [], []).error_code == 0i16
+    assert e.commit_error("g", a.member_id, 1, false) == 0i16
+    assert e.commit_error("g", a.member_id, 0, false) == tailbird_types.ERR_ILLEGAL_GENERATION
+    assert e.commit_error("g", "old", 1, false) == tailbird_types.ERR_UNKNOWN_MEMBER_ID
+    assert e.commit_error("g", "", -1, false) == tailbird_types.ERR_UNKNOWN_MEMBER_ID
+    assert e.commit_error("g", "", -1, true) == 0i16
+    // while another one joins, it commits what it did so far
+    let _ = t_join(mut e, "", .None, "b")
+    assert e.commit_error("g", a.member_id, 1, false) == 0i16
+}
+
+priv fn t_beat(mut e: BrokerEngine, member: str, epoch: i32, move owned: Option<Vec<tailbird_types.TopicPartition>>, partitions: i32) -> ConsumerGroupHeartbeatResult {
+    e.managed_heartbeat(ManagedBeat {
+        group_id: "k", member_id: member.clone(), epoch: epoch, client_id: "c", rebalance_timeout_ms: 20000
+        subscriptions: .Some([TopicSubscription { topic: "t", partitions: partitions }]), owned: owned
+    })
+}
+
+priv fn t_numbers(r: ConsumerGroupHeartbeatResult) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for tp in r.assignment { out.push(tp.partition) }
+    out
+}
+
+test "a partition moves only once its old reader has let go" {
+    let e = BrokerEngine.new()
+    let _ = e.look(1000)
+    let a = t_beat(mut e, "a", 0, .Some([]), 5)
+    assert a.member_epoch == 1 && t_numbers(a) == [0, 1, 2, 3, 4] && a.news
+    let b = t_beat(mut e, "b", 0, .Some([]), 5)
+    assert b.member_epoch == 2 && b.assignment.len() == 0
+    assert e.describe_groups(["k"])[0].state == "Reconciling"
+    let a2 = t_beat(mut e, "a", 1, .None, 5)
+    assert a2.member_epoch == 1 && t_numbers(a2) == [0, 1, 2] && a2.news
+    assert t_beat(mut e, "b", 2, .None, 5).assignment.len() == 0
+    // it still reads all of them
+    assert t_beat(mut e, "a", 1, .Some(a.assignment.clone()), 5).member_epoch == 1
+    assert t_beat(mut e, "b", 2, .None, 5).assignment.len() == 0
+    assert t_beat(mut e, "a", 1, .Some(a2.assignment.clone()), 5).member_epoch == 2
+    let b2 = t_beat(mut e, "b", 2, .None, 5)
+    assert t_numbers(b2) == [3, 4] && b2.news && !t_beat(mut e, "b", 2, .None, 5).news
+    assert e.describe_groups(["k"])[0].state == "Stable"
+    // the answer with the new epoch may have been lost
+    assert t_beat(mut e, "a", 1, .Some(a2.assignment.clone()), 5).member_epoch == 2
+    assert t_beat(mut e, "a", 1, .Some(a.assignment.clone()), 5).error_code == tailbird_types.ERR_FENCED_MEMBER_EPOCH
+    assert t_beat(mut e, "a", 9, .None, 5).error_code == tailbird_types.ERR_FENCED_MEMBER_EPOCH
+    assert t_beat(mut e, "x", 2, .None, 5).error_code == tailbird_types.ERR_UNKNOWN_MEMBER_ID
+    assert e.commit_error("k", "a", 2, false) == 0i16 && e.commit_error("k", "a", 1, false) == 0i16
+    assert e.commit_error("k", "a", 7, false) == 113i16 && e.commit_error("k", "a", 7, true) == tailbird_types.ERR_ILLEGAL_GENERATION
+    // the topic grows
+    let more = t_beat(mut e, "b", 2, .None, 6)
+    assert t_numbers(more) == [3, 4, 5] && more.member_epoch == 3
+    // b leaves
+    assert t_beat(mut e, "b", -1, .None, 6).member_epoch == -1
+    assert t_numbers(t_beat(mut e, "a", 2, .None, 6)) == [0, 1, 2, 3, 4, 5]
+}
+
+test "a consumer that is gone or never lets go loses its partitions" {
+    let e = BrokerEngine.new()
+    let _ = e.look(1000)
+    let a = t_beat(mut e, "a", 0, .Some([]), 4)
+    let b = t_beat(mut e, "b", 0, .Some([]), 4)
+    let _ = t_beat(mut e, "a", 1, .None, 4)
+    let at: u64 = 1000
+    while at < 21000 {
+        let _ = t_wait(mut e, at, at + 4000)
+        at += 4000
+        let next = t_beat(mut e, "b", b.member_epoch, .None, 4)
+        assert next.error_code == 0i16
+        b = next
+        let _ = t_beat(mut e, "a", 1, .Some(a.assignment.clone()), 4)
+    }
+    assert t_beat(mut e, "a", 1, .None, 4).error_code == tailbird_types.ERR_UNKNOWN_MEMBER_ID
+    assert b.member_epoch == 3 && t_beat(mut e, "b", 3, .None, 4).assignment.len() == 4
+    assert t_wait(mut e, at, at + 44000).len() == 0
+    assert t_wait(mut e, at + 44000, at + 46000) == ["k"]
+    assert e.describe_groups(["k"])[0].state == "Empty"
+}
+
+priv fn t_named(mut e: BrokerEngine, member: str, epoch: i32) -> ConsumerGroupHeartbeatResult {
+    e.managed_heartbeat(ManagedBeat {
+        group_id: "s", member_id: member.clone(), epoch: epoch, instance: .Some("one"), subscriptions: .Some([TopicSubscription { topic: "t", partitions: 2 }]), owned: .Some([])
+    })
+}
+
+test "ranges, topics named twice, and an instance that comes back" {
+    let e = BrokerEngine.new()
+    let four: Vec<TopicSubscription> = [TopicSubscription { topic: "t", partitions: 4 }, TopicSubscription { topic: "t", partitions: 4 }]
+    assert e.consumer_group_heartbeat("r", "a", 0, "c", "range", four).assignment.len() == 4
+    assert e.consumer_group_heartbeat("r", "b", 0, "c", "range", four).assignment.len() == 0
+    let _ = e.consumer_group_heartbeat("r", "a", 1, "c", "range", four)
+    assert t_numbers(e.consumer_group_heartbeat("r", "a", 1, "c", "range", four)) == [0, 1]
+    assert t_numbers(e.consumer_group_heartbeat("r", "b", 2, "c", "range", four)) == [2, 3]
+    assert e.consumer_group_leave("r", "a") == 0i16 && e.consumer_group_leave("r", "a") == tailbird_types.ERR_UNKNOWN_MEMBER_ID
+    assert e.consumer_group_heartbeat("", "a", 0, "c", "range", four).error_code == tailbird_types.ERR_INVALID_GROUP_ID
+    assert t_named(mut e, "x", 0).assignment.len() == 2
+    assert t_named(mut e, "y", 0).error_code == 111i16
+    assert t_named(mut e, "x", -2).member_epoch == -2
+    let y = t_named(mut e, "y", 0)
+    assert y.assignment.len() == 2 && y.member_epoch == 1
+    assert e.describe_groups(["s"])[0].member_count == 1
+}
+
+test "a transaction that stays open too long ends" {
+    let e = BrokerEngine.new()
+    let _ = e.look(1000)
+    assert e.create_topic(tailbird_types.TopicConfig { name: "t", partitions: 1 }) == 0i16
+    let p = e.init_producer_id(.Some("tx"), 5000, -1, -1)
+    assert e.look(3000).transactions.len() == 0
+    assert e.look(5900).transactions.len() == 0
+    let at: Vec<tailbird_types.TopicPartition> = [tailbird_types.TopicPartition { topic: "t", partition: 0 }]
+    assert e.add_partitions_to_txn("tx", p.producer_id, p.producer_epoch, at) == 0i16
+    for t in 6u64..11 { assert e.look(t * 1000).transactions.len() == 0 }
+    // the next one starts from the beginning
+    assert e.end_txn("tx", p.producer_id, p.producer_epoch, true).error_code == 0i16
+    assert e.add_partitions_to_txn("tx", p.producer_id, p.producer_epoch, at) == 0i16
+    for t in 11u64..16 { assert e.look(t * 1000).transactions.len() == 0 }
+    let late = e.look(16000).transactions
+    assert late.len() == 1 && late[0].0 == "tx" && late[0].1 == 5000
+}
+
+test "a topology says how many tasks there are and which topics it needs" {
+    let e = BrokerEngine.new()
+    let topology = StreamsTopology { epoch: 0, subtopologies: [
+        Subtopology { id: "0", sources: ["in"], sinks: ["re"] },
+        Subtopology {
+            id: "1", sources: ["side"], repartitions: [StreamsTopic { name: "re", partitions: 0 }]
+            changelogs: [StreamsTopic { name: "log", partitions: 0, configs: [("cleanup.policy", "compact")] }], together: [["side", "re"]]
+        },
+    ] }
+    assert e.plan_streams(topology).trouble is .Some((1, _))
+    assert e.create_topic(tailbird_types.TopicConfig { name: "in", partitions: 3 }) == 0i16
+    assert e.create_topic(tailbird_types.TopicConfig { name: "side", partitions: 2 }) == 0i16
+    let plan = e.plan_streams(topology)
+    assert plan.trouble is .None
+    assert plan.tasks == [TopicSubscription { topic: "0", partitions: 3 }, TopicSubscription { topic: "1", partitions: 2 }]
+    assert plan.create.len() == 2 && plan.create[0].name == "re" && plan.create[0].partitions == 2 && plan.create[1].partitions == 2
+    assert e.create_topic(tailbird_types.TopicConfig { name: "re", partitions: 5 }) == 0i16
+    assert e.plan_streams(topology).trouble is .Some((2, _))
+}
+
+/// What a client that wants only committed messages makes of an answer.
+fn t_committed(e: BrokerEngine, topic: str, from: i64) -> FetchResult {
+    let r = e.fetch(topic, 0, from, 4096, 1)
+    let cancelled: Map<i64, bool> = Map.new()
+    let kept: Vec<tailbird_types.StoredBatch> = []
+    let next: u64 = 0
+    for b in r.batches {
+        while next < r.aborted_transactions.len() && r.aborted_transactions[next].first_offset <= b.base_offset + b.record_count.to_i64() - 1 {
+            cancelled.insert(r.aborted_transactions[next].producer_id, true)
+            next += 1
+        }
+        if b.is_control {
+            if b.raw_bytes[69] == 0 { let _ = cancelled.remove(b.producer_id) }
+        } else if !b.is_transactional || !cancelled.contains(b.producer_id) { kept.push(b.clone()) }
+    }
+    r.batches = kept
+    r
+}
+
+test "messages that count after a cancelled transaction are read" {
+    let e = BrokerEngine.new()
+    let _ = e.create_topic(tailbird_types.TopicConfig { name: "t" })
+    let p = e.init_producer_id(.Some("x"), 60000, -1, -1)
+    let at: Vec<tailbird_types.TopicPartition> = [tailbird_types.TopicPartition { topic: "t", partition: 0 }]
+    for n in 0i32..4 {
+        let _ = e.add_partitions_to_txn("x", p.producer_id, p.producer_epoch, at)
+        let _ = e.produce("t", 0, [], 1, p.producer_id, p.producer_epoch, n, 1, 1, true)
+        assert e.list_offsets("t", 0, -1).offset == n.to_i64() * 2 + 1 && e.list_offsets("t", 0, -1).stable == n.to_i64() * 2
+        let _ = e.end_txn("x", p.producer_id, p.producer_epoch, n % 2 == 1)
+    }
+    let r = t_committed(e, "t", 0)
+    assert r.batches.len() == 2 && r.batches[0].base_offset == 2 && r.batches[1].base_offset == 6
+    // the end of the last one is there, so that who reads gets to the end
+    let last = e.fetch("t", 0, 7, 4096, 1)
+    assert last.batches.len() == 1 && last.batches[0].is_control && last.high_watermark == 8
+}

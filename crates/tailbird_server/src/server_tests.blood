@@ -1659,7 +1659,7 @@ test "fetch long poll returns immediately on partition errors" {
     }
 }
 
-test "sync group follower waits with bounded retry attempts" {
+test "sync group follower waits for the leader" {
     provide { std.sys.Host } {
     let state = ServerState.new(tailbird_types.ClusterConfig {})
     t_create_topic(mut state, "sync-wait-topic", 1)?
@@ -1678,8 +1678,7 @@ test "sync group follower waits with bounded retry attempts" {
     }
     let follower_payload = tailbird_proto.encode_request_payload(follower_req)
     let follower_resp = execute_prepared_kafka_frame(mut state, prepare_kafka_frame(follower_payload))
-    assert follower_resp.fetch_retry_wait_ms == 10
-    assert follower_resp.retry_max_attempts == 150
+    assert follower_resp.fetch_retry_wait_ms == 300000
     match follower_resp.response {
         .Some(r) => match r {
             .SyncGroup(s) => { assert s.error_code == 27i16 }
@@ -1921,10 +1920,8 @@ test "delete groups wire success missing non-empty and metadata cleanup" {
         _ => { assert false }
     }
     assert state.admin.groups.contains_str("g-empty")
-    state.member_metadata.insert("g-empty:stale", std.bytes.of_str("meta"))
     let live = t_join_group(mut state, "g-live")?
     assert live.error_code == tailbird_types.ERR_NONE
-    assert state.member_metadata.get_cloned_str("g-live:${live.member_id}") is .Some(_)
 
     let names: Vec<str> = ["g-empty", "g-missing", "g-live"]
     match t_send(mut state, tailbird_proto.API_DELETE_GROUPS, 2, .DeleteGroups(tailbird_proto.DeleteGroupsRequest {
@@ -1944,8 +1941,6 @@ test "delete groups wire success missing non-empty and metadata cleanup" {
     }
     assert !state.admin.groups.contains_str("g-empty")
     assert state.admin.groups.contains_str("g-live")
-    assert state.member_metadata.get_cloned_str("g-empty:stale") is .None
-    assert state.member_metadata.get_cloned_str("g-live:${live.member_id}") is .Some(_)
     assert !state.broker.offset_fetch("g-empty", "dg-wire", 0).found
     assert state.broker.describe_groups(["g-empty"])[0].error_code == tailbird_types.ERR_UNKNOWN_MEMBER_ID
     assert state.broker.describe_groups(["g-live"])[0].error_code == tailbird_types.ERR_NONE
@@ -2387,7 +2382,7 @@ test "list groups states and types filters" {
         .LeaveGroup(r) => { assert r.error_code == tailbird_types.ERR_NONE }
         _ => { assert false }
     }
-    let stable_filter: Vec<str> = ["stable"]
+    let stable_filter: Vec<str> = ["completingrebalance"]
     match t_send(mut state, tailbird_proto.API_LIST_GROUPS, 4, .ListGroups(tailbird_proto.ListGroupsRequest {
         states_filter: stable_filter
     }))? {
@@ -2395,7 +2390,7 @@ test "list groups states and types filters" {
             assert r.error_code == tailbird_types.ERR_NONE
             assert r.groups.len() == 1
             assert r.groups[0].group_id == "lg-stable"
-            assert r.groups[0].group_state == "Stable"
+            assert r.groups[0].group_state == "CompletingRebalance"
         }
         _ => { assert false }
     }
@@ -2410,7 +2405,7 @@ test "list groups states and types filters" {
         }
         _ => { assert false }
     }
-    let both_filters: Vec<str> = ["stable", "empty"]
+    let both_filters: Vec<str> = ["CompletingRebalance", "empty"]
     match t_send(mut state, tailbird_proto.API_LIST_GROUPS, 5, .ListGroups(tailbird_proto.ListGroupsRequest {
         states_filter: both_filters
     }))? {
@@ -2442,7 +2437,7 @@ test "list groups states and types filters" {
         _ => { assert false }
     }
     let combined_types: Vec<str> = ["Classic"]
-    let combined_states: Vec<str> = ["STABLE"]
+    let combined_states: Vec<str> = ["COMPLETINGREBALANCE"]
     match t_send(mut state, tailbird_proto.API_LIST_GROUPS, 5, .ListGroups(tailbird_proto.ListGroupsRequest {
         states_filter: combined_states
         types_filter: combined_types
@@ -2545,7 +2540,7 @@ test "join group errors and leave group keep admin group state accurate" {
     let second = t_join_group(mut state, "leave-admin")?
     assert second.error_code == tailbird_types.ERR_NONE
     if state.admin.groups.get_cloned_str("leave-admin") is .Some(info) {
-        assert info.state == "Stable"
+        assert info.state == "PreparingRebalance"
         assert info.members == 2
     } else {
         assert false
@@ -2558,7 +2553,7 @@ test "join group errors and leave group keep admin group state accurate" {
         _ => { assert false }
     }
     if state.admin.groups.get_cloned_str("leave-admin") is .Some(info) {
-        assert info.state == "Stable"
+        assert info.state == "PreparingRebalance"
         assert info.members == 1
     } else {
         assert false

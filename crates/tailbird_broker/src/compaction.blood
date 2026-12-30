@@ -229,5 +229,5 @@ test "nothing of an open transaction is compacted, and a cancelled one is forgot
     assert e.fetch("t", 0, 0, 10000, 1).aborted_transactions.len() == 1
     e.compact(id, 0, changes, 7, .Some((3, 1)))
     let r = e.fetch("t", 0, 0, 10000, 1)
-    assert r.aborted_transactions.len() == 0 && r.batches.len() == 1 && r.batches[0].base_offset == 2 && r.last_stable_offset == 4
+    assert r.aborted_transactions.len() == 0 && r.batches.len() == 2 && r.batches[0].base_offset == 2 && r.batches[1].is_control && r.last_stable_offset == 4
 }
