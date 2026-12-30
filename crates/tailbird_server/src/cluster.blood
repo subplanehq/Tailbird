@@ -262,7 +262,7 @@ priv fn load_votes(path: str) -> (u32, u64, Option<u32>) needs { std.sys.Fs } fa
 
 /// Whether a server that is on its own, or one of a cluster, made the journal in `dir`.
 pub fn journal_kind(dir: str) -> (bool, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
-    (std.sys.Fs.exists(std.path.join(dir, tailbird_wal.JOURNAL_FILE))?, std.sys.Fs.exists(std.path.join(dir, STATE_FILE))?)
+    (std.sys.Fs.exists(std.path.join(dir, tailbird_wal.JOURNAL_FILE))? || std.sys.Fs.exists(std.path.join(dir, SAVED_STATE))?, std.sys.Fs.exists(std.path.join(dir, STATE_FILE))?)
 }
 
 /// Opens this server's part of a cluster. Its state stays empty until it hears what is confirmed.

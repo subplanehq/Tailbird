@@ -530,7 +530,7 @@ fn replay_journal_payload(mut state: ServerState, payload: [u8], at: u64) -> boo
         } else {
             records_data = r.read_bytes()?
             state.broker.next_place = tailbird_types.BatchPlace {
-                file: 0
+                file: state.log.file
                 at: at + payload.len() - records_data.len()
                 len: records_data.len()
                 base_offset: if records_data.len() >= 8 { std.bytes.load_u64_be(records_data, 0).to_i64() } else { 0 }
@@ -750,9 +750,18 @@ fn replay_journal_payload(mut state: ServerState, payload: [u8], at: u64) -> boo
         let body = try { std.text.from_utf8_slice(body_bytes)? } catch { std.Malformed => { return false } }
         let _ = state.admin.schemas.handle_http(method, path, body)
     } else if tag == 32 {
-        try { state.apply_compaction(r.read_bytes()?)? } catch {
+        try { state.apply_compaction(r.read_bytes()?, .None)? } catch {
             std.Malformed { .. } => { return false }
             e => { fail e }
+        }
+    } else if tag == 34 || tag == 35 {
+        let note = r.read_bytes()?
+        let start = at + payload.len() - r.remaining()
+        let file = state.log.file
+        try {
+            if tag == 34 { state.broker.move_batches(read_places(note)?, file, start) } else { state.apply_compaction(note, .Some((file, start)))? }
+        } catch {
+            std.Malformed { .. } => { return false }
         }
     } else if tag == 27 {
         let number = r.read_u32()?
@@ -783,7 +792,7 @@ pub fn cleanup_deleted_group(mut state: ServerState, gid: str) {
 
 /// What logs from before `journal.log` hold. They were a ring of fixed size, so one that was
 /// overwritten or damaged can't be read in full, and that fails instead of starting without it.
-priv fn read_ring_log(dir: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+fn read_ring_log(dir: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
     let first = std.path.join(dir, "ext0")
     if !std.sys.Fs.exists(first)? {
         return []
@@ -802,32 +811,6 @@ priv fn read_ring_log(dir: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std
         out.push(f.payload.clone())
     }
     out
-}
-
-pub fn ServerState.open_durable(config: tailbird_types.ClusterConfig) -> ServerState needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
-    let path = std.path.join(config.data_dir, tailbird_wal.JOURNAL_FILE)
-    if std.sys.Fs.exists(std.path.join(config.data_dir, STATE_FILE))? { fail std.sys.io(.Exists, std.path.join(config.data_dir, STATE_FILE)) }
-    if !std.sys.Fs.exists(path)? {
-        std.sys.Fs.make_dir_all(config.data_dir)?
-        let entries: Vec<tailbird_wal.JournalEntry> = [tailbird_wal.JournalEntry { head: journal_token_secret_payload(std.sys.Random.bytes(32)?), body: [] }]
-        for old in read_ring_log(config.data_dir)? {
-            entries.push(tailbird_wal.JournalEntry { head: old.clone(), body: [] })
-        }
-        tailbird_wal.journal_create(config.data_dir, entries)?
-    }
-    let state = ServerState.new(config)
-    let reader = tailbird_wal.JournalReader.open(path)?
-    defer tailbird_wal.JournalReader.close(move reader)
-    while reader.next()? is .Some(payload) {
-        let _ = try {
-            replay_journal_payload(mut state, payload, reader.end.lsn - payload.len())?
-        } catch {
-            tailbird_proto.ProtoError { .. } => false
-        }
-    }
-    attach_journal(mut state, tailbird_wal.JournalWriter.after(reader)?)
-    sync_admin(mut state)
-    state
 }
 
 pub fn register_sasl_user(mut state: ServerState, username: str, password: str) -> bool {

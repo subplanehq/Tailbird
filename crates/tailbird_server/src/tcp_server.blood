@@ -471,6 +471,7 @@ pub fn serve_state(config: tailbird_types.ClusterConfig, move state: ServerState
                 run_saver(shared.share(), writer.share(), board.share(), move poller, wakers)
             }
         }) }
+        if durable && !in_bucket && craw < 0 { tasks.push_linear(fork { run_tidier(shared.share(), writer.share(), board.share(), wakers) }) }
         // nobody can be served before it is clear who leads
         while in_bucket && !std.sync.Shared.with_mutex(shared, { mut st => st.serves() || st.up_to_date() }) {
             let slept = try { std.tasks.sleep(std.time.millis(1))?; true } catch { std.tasks.Cancelled { .. } => false }

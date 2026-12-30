@@ -214,7 +214,7 @@ v0.1 is a preview. Known limits:
 - **By default a restart starts empty.** Messages are kept in files in the data folder, which the system deletes when the server stops.
 - **`--durable` is new.** Servers of a cluster always work this way. It syncs each message to disk before confirming it. If a write to disk fails, the server stops.
 - **`--durable` uses more CPU.** While a sync runs, the server's threads check for its end instead of sleeping, for up to 3 ms at a time.
-- **With `--durable`, `journal.log` only grows.** Deleting messages doesn't make it smaller, and a start reads all of it.
+- **In a cluster with disks, `journal.log` only grows.** Deleting messages doesn't make it smaller, and a start reads all of it. The log of a single server with `--durable` shrinks, and so does a bucket.
 - **The TLS code has had no security audit.** It is [Blood's own](https://github.com/anomalyco/blood/tree/dev/pkg/tls), and its authors call it early. For the open internet, put a proxy you trust in front. It has no client certificates, and a new certificate needs a restart.
 - **Without `--admin` and without rules, a login gives full control.** Rules for one address don't open the HTTP side, only rules for all addresses do.
 - **Clusters are new.** The list of servers is fixed when they start. The encryption between the servers has had no security audit.

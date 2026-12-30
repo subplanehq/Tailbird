@@ -44,6 +44,17 @@ pub fn BrokerEngine.segment_use(e: BrokerEngine) -> Map<u32, u64> {
     out
 }
 
+/// Up to where each segment is in use.
+pub fn BrokerEngine.segment_ends(e: BrokerEngine) -> Map<u32, u64> {
+    let out: Map<u32, u64> = Map.new()
+    for ts in e.topics.values_view() {
+        for p in ts.partitions {
+            for b in p.batches { if b.place.len > 0 { out.insert(b.place.file, std.num.max(out.get_cloned(b.place.file) ?? 0, b.place.at + b.place.len)) } }
+        }
+    }
+    out
+}
+
 priv fn add_use(mut out: Map<u32, u64>, file: u32, len: u64) {
     if len > 0 { out.insert(file, (out.get_cloned(file) ?? 0) + len) }
 }
@@ -117,13 +128,13 @@ pub fn BrokerEngine.places_in(e: BrokerEngine, files: Map<u32, bool>) -> Vec<tai
     out
 }
 
-/// Notes that what was at these places is now in segment `file`, one after the other, and each batch says
+/// Notes that what was at these places is now in segment `file` from `start` on, one after the other, and each batch says
 /// there which offset it starts with. Joins what can be joined, unless a share group reads it: that
 /// counts single messages.
-pub fn BrokerEngine.move_batches(mut e: BrokerEngine, from: Vec<tailbird_types.BatchPlace>, file: u32) {
+pub fn BrokerEngine.move_batches(mut e: BrokerEngine, from: Vec<tailbird_types.BatchPlace>, file: u32, start: u64) {
     let files: Map<u32, bool> = Map.new()
-    let moved: Map<u64, u64> = Map.new()
-    let at: u64 = 0
+    let moved: Map<(u32, u64), u64> = Map.new()
+    let at = start
     for p in from {
         if !files.contains(p.file) { files.insert(p.file, true) }
         moved.insert(place_key(p), at)
@@ -151,8 +162,7 @@ pub fn BrokerEngine.move_batches(mut e: BrokerEngine, from: Vec<tailbird_types.B
     }
 }
 
-/// Segments are far smaller than 4 GiB.
-priv fn place_key(p: tailbird_types.BatchPlace) -> u64 { (p.file.to_u64() << 32) | p.at }
+priv fn place_key(p: tailbird_types.BatchPlace) -> (u32, u64) { (p.file, p.at) }
 
 test "messages expire by age, but not the last batch or an open transaction" {
     let e = BrokerEngine.new()
@@ -184,12 +194,12 @@ test "batches that move are found at their new place" {
     let files: Map<u32, bool> = Map.new()
     files.insert(0, true)
     files.insert(1, true)
-    assert e.segment_use().get_cloned(1) == .Some(20)
+    assert e.segment_use().get_cloned(1) == .Some(20) && e.segment_ends().get_cloned(1) == .Some(20)
     let from = e.places_in(files)
     assert from.len() == 4 && from[1].file == 1 && from[1].at == 0 && from[2].file == 0 && from[2].at == 10
     // one of them goes away meanwhile
     let _ = e.delete_records("t", 0, 1)
-    e.move_batches(from, 77)
+    e.move_batches(from, 77, 0)
     let after = e.segment_use()
     assert after.len() == 2 && after.get_cloned(77) == .Some(30) && after.get_cloned(2) == .Some(20)
     let one = e.fetch("t", 1, 0, 1000, 0)
@@ -218,7 +228,7 @@ test "joined batches stay small compared to what a topic keeps, and compacted or
     assert e.joinable_in().get_cloned(1) == .Some(48) && e.batch_count() == 60
     let files: Map<u32, bool> = Map.new()
     files.insert(1, true)
-    e.move_batches(e.places_in(files), 9)
+    e.move_batches(e.places_in(files), 9, 0)
     let left: Vec<u64> = []
     for name in ["all", "bytes", "time", "keys", "shared"] { left.push(e.fetch(name, 0, 0, 100000, 0).batches.len()) }
     assert left == [2u64, 4, 4, 12, 12]

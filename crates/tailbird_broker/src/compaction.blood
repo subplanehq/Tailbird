@@ -99,12 +99,12 @@ pub fn BrokerEngine.plan_compaction(e: BrokerEngine, topic_id: u64, partition: i
 
 /// Puts batches where they are now: one after the other in segment `file`. If `done` says so, everything
 /// up to an offset is compacted since a certain time.
-pub fn BrokerEngine.compact(mut e: BrokerEngine, topic_id: u64, partition: i32, changes: Vec<CompactedBatch>, file: u32, done: Option<(i64, i64)>) {
+pub fn BrokerEngine.compact(mut e: BrokerEngine, topic_id: u64, partition: i32, changes: Vec<CompactedBatch>, file: u32, start: u64, done: Option<(i64, i64)>) {
     let topics = e.topics.values_view_mut()
     for t in 0..topics.len() {
         if topics[t].id != topic_id || partition < 0 || partition.to_u64() >= topics[t].partitions.len() { continue }
         let i = partition.to_u64()
-        let at: u64 = 0
+        let at = start
         let gone: Map<i64, bool> = Map.new()
         for c in changes {
             let to = at
@@ -172,7 +172,7 @@ test "a compacted partition has gaps, and readers go on behind them" {
     for i in 0u64..4 { changes.push(CompactedBatch { base_offset: plan.pieces[i].base_offset, was: plan.pieces[i].place, len: if i == 1 { 30 } else { 0 }, first: plan.pieces[i].base_offset, count: 10 }) }
     // what isn't there any more doesn't matter
     changes.push(CompactedBatch { base_offset: 40, was: tailbird_types.BatchPlace { file: 9, at: 0, len: 100 }, len: 0, first: 40, count: 10 })
-    e.compact(id, 0, changes, 7, .Some((50, 100)))
+    e.compact(id, 0, changes, 7, 0, .Some((50, 100)))
     let all = e.fetch("t", 0, 0, 10000, 0)
     assert all.batches.len() == 3 && all.high_watermark == 60 && all.batches[0].base_offset == 10 && all.batches[0].place.file == 7 && all.batches[0].place.len == 30
     for from in [20i64, 25, 39, 40] {
@@ -227,7 +227,7 @@ test "nothing of an open transaction is compacted, and a cancelled one is forgot
     let changes: Vec<CompactedBatch> = []
     for i in 0u64..2 { changes.push(CompactedBatch { base_offset: plan.pieces[i].base_offset, was: plan.pieces[i].place, len: 0, first: 0, count: 0 }) }
     assert e.fetch("t", 0, 0, 10000, 1).aborted_transactions.len() == 1
-    e.compact(id, 0, changes, 7, .Some((3, 1)))
+    e.compact(id, 0, changes, 7, 0, .Some((3, 1)))
     let r = e.fetch("t", 0, 0, 10000, 1)
     assert r.aborted_transactions.len() == 0 && r.batches.len() == 2 && r.batches[0].base_offset == 2 && r.batches[1].is_control && r.last_stable_offset == 4
 }

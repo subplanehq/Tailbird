@@ -1,0 +1,308 @@
+namespace tailbird_server
+
+// The log of a durable server that is on its own. It is in several files, and each starts by saying how
+// long the one before is. The whole state is saved now and then, with the place in the log up to which it
+// goes. A start reads that and what comes after. Files from before stay only as long as messages are in
+// them, and what little is left in an old file is copied to the end of the log.
+
+/// The state, saved whole. It replaces the one before in a single step.
+const SAVED_STATE: str = "state.saved"
+/// At most about this much is moved at once, as nothing else is saved meanwhile.
+const MOVE_BYTES: u64 = 4194304
+/// The state is saved again when the log has grown by this many times its size.
+const STATE_SHARE: u64 = 4
+/// The tag of the first entry of every file but the first.
+const FOLLOWS: u8 = 33
+
+priv fn file_name(number: u32) -> str { if number == 0 { tailbird_wal.JOURNAL_FILE } else { "journal-${number}.log" } }
+
+priv fn file_number(name: str) -> Option<u32> {
+    if name == tailbird_wal.JOURNAL_FILE { return .Some(0) }
+    if !name.starts_with("journal-") || !name.ends_with(".log") { return .None }
+    let n: u64 = try { std.num.parse_u64(name[8..name.len() - 4])? } catch { _ => 0 }
+    if n > 0 && n < std.u32.MAX.to_u64() && file_name(n.to_u32()) == name { .Some(n.to_u32()) } else { .None }
+}
+
+/// Starts another file, once everything for the last one is on its way there.
+fn MessageLog.next_file(mut log: MessageLog) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let number = log.fds.len().to_u32()
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(std.path.join(log.dir, file_name(number))), .ReadWriteCreateTrunc, 0o600)?
+    let w = journal_header(FOLLOWS, 24)
+    w.write_u32(number)
+    w.write_u64(log.at)
+    log.sizes.push(log.at)
+    log.fds.push(std.os.into_raw(move fd))
+    log.at = 0
+    log.queue(w.into_vec(), [])
+}
+
+/// Whether `payload` starts file `number` after one with `before` bytes.
+priv fn follows(payload: [u8], number: u32, before: u64) -> bool {
+    try {
+        let r = tailbird_proto.WireReader.new(payload)
+        std.bytes.eq(r.read_raw_vec(4)?, JOURNAL_MAGIC) && r.read_u8()? == FOLLOWS && r.read_u32()? == number && r.read_u64()? == before
+    } catch { tailbird_proto.ProtoError { .. } => false }
+}
+
+/// Whether nothing was saved in this file yet, as the server stopped just when it began it.
+priv fn is_unused(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let r = tailbird_wal.JournalReader.open(path)?
+    defer tailbird_wal.JournalReader.close(move r)
+    r.next()? is .None
+}
+
+pub fn ServerState.open_durable(config: tailbird_types.ClusterConfig) -> ServerState needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let dir = config.data_dir.clone()
+    if std.sys.Fs.exists(std.path.join(dir, STATE_FILE))? { fail std.sys.io(.Exists, std.path.join(dir, STATE_FILE)) }
+    std.sys.Fs.make_dir_all(dir)?
+    let there: Map<u32, bool> = Map.new()
+    let last: u32 = 0
+    for f in std.sys.Fs.list(dir)? {
+        if file_number(f.name) is .Some(n) {
+            there.insert(n, true)
+            last = std.num.max(last, n)
+        }
+    }
+    let state = ServerState.new(config)
+    let saved = std.path.join(dir, SAVED_STATE)
+    let first: u32 = 0
+    let at: u64 = 0
+    if std.sys.Fs.exists(saved)? {
+        let .Some(place) = state.load_saved(std.sys.Fs.read(saved)?) else { fail std.sys.io(.Invalid, saved) }
+        first = place.0
+        at = place.1
+    } else if there.len() == 0 {
+        let entries: Vec<tailbird_wal.JournalEntry> = [tailbird_wal.JournalEntry { head: journal_token_secret_payload(std.sys.Random.bytes(32)?), body: [] }]
+        for old in read_ring_log(dir)? { entries.push(tailbird_wal.JournalEntry { head: old.clone(), body: [] }) }
+        tailbird_wal.journal_create(dir, entries)?
+        there.insert(0, true)
+    }
+    if last > first && there.contains(last) {
+        let path = std.path.join(dir, file_name(last))
+        if is_unused(path)? {
+            std.sys.Fs.remove(path)?
+            last -= 1
+        }
+    }
+    let end: u64 = 0
+    let writer: Option<tailbird_wal.JournalWriter> = .None
+    for number in first..std.num.max(first, last) + 1 {
+        let path = std.path.join(dir, file_name(number))
+        if !there.contains(number) { fail std.sys.io(.Invalid, path) }
+        let reader = tailbird_wal.JournalReader.open_at(path, if number == first { at } else { 0 }, number < last)?
+        defer tailbird_wal.JournalReader.close(move reader)
+        state.log.file = number
+        let begins = number > first
+        while reader.next()? is .Some(payload) {
+            if begins && !follows(payload, number, end) { fail std.sys.io(.Invalid, path) }
+            begins = false
+            let _ = try {
+                replay_journal_payload(mut state, payload, reader.end.lsn - payload.len())?
+            } catch {
+                tailbird_proto.ProtoError { .. } => false
+            }
+        }
+        if begins { fail std.sys.io(.Invalid, path) }
+        end = reader.end.lsn
+        if number == last { writer = .Some(tailbird_wal.JournalWriter.after(reader)?) }
+    }
+    let .Some(w) = writer else { fail std.sys.io(.Invalid, std.path.join(dir, file_name(first))) }
+    let used = state.broker.segment_ends()
+    let fds: Vec<i32> = []
+    let sizes: Vec<u64> = []
+    for number in 0..last {
+        let path = std.path.join(dir, file_name(number))
+        fds.push(-1)
+        sizes.push(0)
+        if number < first && !used.contains(number) {
+            if there.contains(number) { std.sys.Fs.remove(path)? }
+            continue
+        }
+        if !there.contains(number) { fail std.sys.io(.Invalid, path) }
+        sizes[number.to_u64()] = std.sys.Fs.stat(path)?.len
+        if (used.get_cloned(number) ?? 0) > sizes[number.to_u64()] { fail std.sys.io(.Invalid, path) }
+        fds[number.to_u64()] = std.os.into_raw(std.sys.Fs.open(path, .ReadWrite)?)
+    }
+    fds.push(w.fd())
+    attach_journal(mut state, move w, move fds, move sizes)
+    sync_admin(mut state)
+    state
+}
+
+/// Fills a new state with a saved one, and returns the place in the log up to which it goes.
+priv fn ServerState.load_saved(mut state: ServerState, data: Vec<u8>) -> Option<(u32, u64)> {
+    if data.len() < 12 { return .None }
+    let number: u64 = try {
+        let r = tailbird_broker.StateReader.new(std.slice.to_vec(data[4..]))
+        r.u64()?
+    } catch { std.Malformed { .. } => { return .None } }
+    let .Some(at) = state.load_snapshot(number, data) else { return .None }
+    .Some((number.to_u32(), at))
+}
+
+/// Reads batches of a durable server, once all of them are saved.
+fn read_saved(shared: std.sync.Shared<std.sync.Mutex<ServerState>>, writer: std.sync.Shared<std.sync.Mutex<LogWriter>>, places: Vec<tailbird_types.BatchPlace>) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { tailbird_storage.S3Error }
+{
+    let _ = save_up_to(shared, writer, std.u64.MAX)
+    let pieces: Vec<DiskPiece> = std.sync.Shared.with_mutex(shared, {
+        mut st => {
+            let out: Vec<DiskPiece> = Vec.with_capacity(places.len())
+            for p in places { out.push(DiskPiece { base_offset: p.base_offset, fd: st.file_fd(p.file), at: p.at, len: p.len, exact: false, raw: [] }) }
+            out
+        }
+    })
+    try { read_pieces(pieces)? } catch { std.sys.IoError { kind, .. } => { fail tailbird_storage.S3Error.Lost { why: "the disk can't be read: ${kind}" } } }
+}
+
+/// What the clean-ups of a durable server remember.
+priv struct Tidier {
+    /// The place in the log up to which the state is saved, as far as this process knows, and its size then.
+    file: u32
+    at: u64
+    len: u64
+    told: bool
+}
+
+/// Keeps the log small.
+fn run_tidier(
+    move shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    move writer: std.sync.Shared<std.sync.Mutex<LogWriter>>,
+    move board: std.sync.Shared<std.sync.Mutex<SaveBoard>>,
+    wakers: Vec<std.sys.Waker>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    defer std.sync.Shared.release_mutex(move shared)
+    defer std.sync.Shared.release_mutex(move writer)
+    defer std.sync.Shared.release_mutex(move board)
+    let c = Keeper { client: .None, writer: .Some(writer.share()) }
+    defer keeper_release(move c)
+    let every_ns = std.sync.Shared.with_mutex(shared, { mut st => st.log.cleanup_ns })
+    let j = Janitor { author: LogAuthor { node_id: 0, term: 0, nonce: [], host: "", kafka_port: 0, cluster_port: 0 }, every_ns: every_ns, empty: Map.new(), unused: Map.new(), round: 0, copies: 0 }
+    let t = Tidier { file: 0, at: 0, len: 0, told: false }
+    let last = std.perf.now_ns()
+    while true {
+        let slept = try { std.tasks.sleep(std.time.millis((std.num.min(every_ns, 1000000000) / 1000000).to_i64()))?; true } catch { std.tasks.Cancelled { .. } => false }
+        if !slept { return }
+        let full = std.perf.now_ns() - last >= every_ns
+        if !full && !std.sync.Shared.with_mutex(shared, { mut st => st.log.fds.len().to_u32() > t.file + 1 }) { continue }
+        try {
+            if full {
+                let now_ms = std.time.wall_ns() / 1000000
+                std.sync.Shared.with_mutex(shared, { mut st => st.forget_old(now_ms) })
+                compact_topics(mut j, mut c, shared, board, wakers, now_ms)?
+                last = std.perf.now_ns()
+            }
+            t.make_room(shared, writer)?
+            t.told = false
+        } catch {
+            e => {
+                // nothing is lost by trying again
+                if !t.told { std.sys.Stdio.eprintln("cleaning up the disk has to wait: ${e}") }
+                t.told = true
+            }
+        }
+    }
+}
+
+/// Moves what little is left in old files, saves the state if that is worth it, and deletes the files that
+/// it doesn't need.
+priv fn Tidier.make_room(mut t: Tidier, shared: std.sync.Shared<std.sync.Mutex<ServerState>>, writer: std.sync.Shared<std.sync.Mutex<LogWriter>>)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { tailbird_storage.S3Error }
+{
+    for pieces in std.sync.Shared.with_mutex(shared, { mut st => st.plan_moves() }) {
+        let body = read_saved(shared, writer, pieces)?
+        std.sync.Shared.with_mutex(shared, { mut st => st.move_to_end(pieces, move body) })
+        let _ = save_up_to(shared, writer, std.u64.MAX)
+    }
+    let look = std.sync.Shared.with_mutex(shared, {
+        mut st => {
+            let none: Option<(Vec<u8>, Vec<u32>, u32, u64, u64)> = .None
+            let used = st.broker.segment_use()
+            let last = (st.log.fds.len() - 1).to_u32()
+            let unused: Vec<u32> = []
+            let freed: u64 = 0
+            for n in 0..last {
+                if st.log.fds[n.to_u64()] < 0 || used.contains(n) { continue }
+                unused.push(n)
+                freed += st.log.sizes[n.to_u64()]
+            }
+            let grown = if t.file == last { st.log.at - t.at } else { st.log.at + st.log.sizes[t.file.to_u64()].saturating_sub(t.at) }
+            for n in t.file + 1..last { grown += st.log.sizes[n.to_u64()] }
+            if grown < std.num.max(FILE_BYTES, t.len * STATE_SHARE) && (unused.len() == 0 || freed < t.len) { none } else { st.whole_state(unused) }
+        }
+    })
+    let .Some((data, unused, file, at, queued)) = look else { return }
+    // the state must not be ahead of the log
+    let _ = save_up_to(shared, writer, queued)
+    let dir = std.sync.Shared.with_mutex(shared, { mut st => st.log.dir.clone() })
+    try {
+        save_whole(dir, data)?
+        for n in unused { std.sys.Fs.remove(std.path.join(dir, file_name(n)))? }
+    } catch { std.sys.IoError { kind, path } => { fail tailbird_storage.S3Error.Lost { why: "$path: ${kind}" } } }
+    t.file = file
+    t.at = at
+    t.len = data.len()
+    std.sync.Shared.with_mutex(shared, {
+        mut st => {
+            for n in unused {
+                st.log.retired.push(st.log.fds[n.to_u64()])
+                st.log.fds[n.to_u64()] = -1
+            }
+            // who still reads from them was given their numbers before
+            if st.log.readers == 0 {
+                for raw in st.log.retired { std.sys.Fs.close_quiet(std.os.from_raw(raw)) }
+                st.log.retired.clear()
+            }
+        }
+    })
+}
+
+/// The state, the files it doesn't need, the place in the log up to which it goes, and how many entries that is.
+priv fn ServerState.whole_state(state: ServerState, unused: Vec<u32>) -> Option<(Vec<u8>, Vec<u32>, u32, u64, u64)> {
+    let last = (state.log.fds.len() - 1).to_u32()
+    .Some((state.snapshot(last.to_u64(), state.log.at), unused.clone(), last, state.log.at, state.log.queued))
+}
+
+priv fn save_whole(dir: str, data: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, SAVED_STATE)
+    let part = "$path.new"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .ReadWriteCreateTrunc, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data)?
+    std.sys.Fs.sync(fd, .Stable)?
+    std.sys.Fs.rename(part, path)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
+/// What is left in old files of which most is no longer needed, in parts to be moved one by one.
+priv fn ServerState.plan_moves(state: ServerState) -> Vec<Vec<tailbird_types.BatchPlace>> {
+    let used = state.broker.segment_use()
+    let files: Map<u32, bool> = Map.new()
+    for n in 0..state.log.fds.len() - 1 {
+        let live = used.get_cloned(n.to_u32()) ?? 0
+        if live > 0 && live * 2 < state.log.sizes[n] { files.insert(n.to_u32(), true) }
+    }
+    let out: Vec<Vec<tailbird_types.BatchPlace>> = []
+    if files.len() == 0 { return out }
+    let len = MOVE_BYTES
+    for p in state.broker.places_in(files) {
+        if len >= MOVE_BYTES {
+            out.push([])
+            len = 0
+        }
+        len += p.len
+        out[out.len() - 1].push(p)
+    }
+    out
+}
+
+/// Adds these batches to the log again. If one was deleted meanwhile, its bytes there are just not used.
+priv fn ServerState.move_to_end(mut state: ServerState, pieces: Vec<tailbird_types.BatchPlace>, move body: Vec<u8>) {
+    let list = write_places(pieces)
+    let w = journal_header(34, 16 + list.len())
+    w.write_bytes(list)
+    let head = w.into_vec()
+    let place = state.log.next_place(head.len(), body.len())
+    state.broker.move_batches(pieces, place.file, place.at)
+    state.log.queue(move head, move body)
+}

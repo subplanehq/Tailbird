@@ -15,6 +15,8 @@ TESTS = {  # name: server flags (None: the script starts its own), script, its f
         "everything_survives", "schemas_and_shares_survive", "waiting_fetches_hear_at_once", "created_topics_list_their_settings", "unreadable_requests_end_the_connection", "large_batches_in_memory", "senders_that_share_a_sync_all_get_answers",
         "full_disk_confirms_nothing", "deleted_messages_free_the_disk", "damage_is_refused"]),
     "restarts under load": (None, "restart_test.py", ["{kafka}", "{http}", "{folder}"], ["many_senders_lose_nothing"]),
+    "a log that shrinks": (None, "log_files_test.py", ["{kafka}", "{http}", "{folder}"], ["the_log_shrinks", "damaged_files_are_refused"]),
+    "a log that shrinks, crashes": (None, "log_files_test.py", ["{kafka}", "{http}", "{folder}"], ["crashes_while_it_shrinks_lose_nothing"]),
     "TLS and logins": (None, "tls_test.py", ["{kafka}", "{http}", "{folder}"]),
     "clients, in a bucket": (["--bucket", "s3://box/here", "--s3-endpoint", "{store}", "--flush-ms", "5", "--node-id", "1"], "e2e_kafka_test.py", ["--kafka-port", "{kafka}", "--http-port", "{http}", "--fixed-voters"]),
     "without a disk": (None, "diskless_test.py", ["{kafka}", "{http}", "{folder}"], [
