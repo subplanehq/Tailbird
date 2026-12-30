@@ -2,7 +2,7 @@
 Needs fonttools and brotli, and the font from npm's @fontsource/dm-mono, unpacked.
 Usage: python3 bench/chart.py package/files/dm-mono-latin-400-normal.woff2
 Text is outlined, because GitHub shows README images without web fonts."""
-import json, math, random, sys
+import json, sys
 from pathlib import Path
 from fontTools.ttLib import TTFont
 from fontTools.pens.svgPathPen import SVGPathPen
@@ -10,11 +10,10 @@ from fontTools.pens.transformPen import TransformPen
 
 here = Path(__file__).resolve().parent
 R = json.loads((here / 'results.json').read_text())
-RED, BG, WHITE, GREY, DIM = '#d13d47', '#0c0c0c', '#ececec', '#a3a3a3', '#8a8a8a'
+BLUE, BG, WHITE, GREY, DIM = '#3b82f6', '#0c0c0c', '#ececec', '#a3a3a3', '#8a8a8a'
 FONT = TTFont(sys.argv[1])
 CMAP, GLYPHS, EM = FONT.getBestCmap(), FONT.getGlyphSet(), FONT['head'].unitsPerEm
 W, H, SIZE = 1060, 520, 14.6
-random.seed(7)
 body, desc = [], []
 
 def width(s, size): return len(s) * GLYPHS[CMAP[ord('a')]].width * size / EM
@@ -29,34 +28,17 @@ def text(x, y, s, fill, size=SIZE, bold=False, right=False):
     body.append(f'<path fill="{fill}"{stroke} d="{p.getCommands()}"/>')
     return x + adv * len(s)
 
-def rough(x, y, w, h, j):
-    n = max(4, int(w / 9)); r = lambda: random.uniform(-j, j)
-    top = [(x + w * i / n + (r() if 0 < i < n else 0), y + r()) for i in range(n + 1)]
-    bot = [(x + w * i / n, y + h + r()) for i in range(n, -1, -1)]
-    body.append(f'<polygon fill="{RED}" points="{" ".join(f"{a:.1f},{b:.1f}" for a, b in top + bot)}"/>')
-
-BAYER = [[0,8,2,10],[12,4,14,6],[3,11,1,9],[15,7,13,5]]
 BW, BH = 200, 11
-def bar(x, y, w, mode, seed=0):
-    w = max(2, round(w))
-    if mode == 1: body.append(f'<rect x="{x}" y="{y}" width="{w}" height="{BH}" fill="#858585"/>'); return
-    d = ''
-    for j in range(BH):
-        run = None
-        for i in range(w + 1):
-            v = .74 + .2 * math.sin(i / 17 + j / 5 + seed * 2.1) + .2 * math.sin(i / 9 - j / 4 + seed) + max(0, i - w + 7) / 10
-            on = i < w and v > (BAYER[j % 4][i % 4] + .5) / 16
-            if on and run is None: run = i
-            if not on and run is not None: d += f'M{x+run} {y+j}h{i-run}v1h{run-i}z'; run = None
-    body.append(f'<path fill="{RED}" shape-rendering="crispEdges" d="{d}"/>')
+def bar(x, y, w, mode):
+    body.append(f'<rect x="{x}" y="{y}" width="{max(2, round(w))}" height="{BH}" rx="1.5" fill="{(BLUE, "#6b6b6b")[mode]}"/>')
 
 def show(v):
     return f'{float(f"{v:.3g}"):,.0f}' if v >= 100 else f'{v:.1f}' if v >= 1 else f'{v:.2f}'
 
 NAMES = 'in memory', '--durable'
 def panel(x, y, title, note, more, rows):
-    end = text(x, y, title, WHITE); rough(x, y + 10, end - x, 2.4, .7)
-    text(x + 484, y, note, RED, 13, right=True)
+    end = text(x, y, title, WHITE); body.append(f'<rect x="{x}" y="{y + 10}" width="{end - x:.1f}" height="2" fill="{BLUE}"/>')
+    text(x + 484, y, note, BLUE, 13, right=True)
     for n, (label, sub, unit, key) in enumerate(rows):
         v = [R[mode][key] for mode in ('memory', 'durable')]
         top = y + 34 + n * 52
@@ -64,14 +46,14 @@ def panel(x, y, title, note, more, rows):
         best = max(v) if more else min(v)
         for i, a in enumerate(v):
             by, w = top + 2 + i * 15, BW * a / max(v)
-            bar(x + 196, by, w, i, n + x)
+            bar(x + 196, by, w, i)
             text(x + 196 + max(2, round(w)) + 8, by + 10, show(a) + unit, WHITE if a == best else GREY, 12.5, a == best)
         desc.append(f'{label}, {sub}: ' + ', '.join(f'{s} {show(a)}{unit}' for s, a in zip(NAMES, v)) + '.')
 
 text(28, 44, 'SPEED, WAITING AND MEMORY', WHITE, 16)
 lx = 1032 - (2 * 34 + 24 + width(''.join(NAMES), SIZE))
 for i, s in enumerate(NAMES):
-    bar(round(lx), 34, 26, i, 2); lx = text(lx + 34, 44, s, RED if i == 0 else GREY) + 24
+    bar(round(lx), 34, 26, i); lx = text(lx + 34, 44, s, BLUE if i == 0 else GREY) + 24
 A, B = 28, 548
 panel(A, 96, 'SPEED', 'longer is better', True, [
     ('One sender', 'messages per second', '', 'single-1_per_s'),

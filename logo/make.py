@@ -1,74 +1,25 @@
-"""Draws logo.svg for the README. Same lettering, red, dither and hatching as bench/chart.svg.
-Needs: pip install fonttools brotli numpy pillow, and the font from npm's @fontsource/dm-mono, unpacked.
+"""Draws logo.svg for the README. Same lettering and blue as bench/chart.svg.
+Needs: pip install fonttools brotli, and the font from npm's @fontsource/dm-mono, unpacked.
 Usage: python3 logo/make.py package/files/dm-mono-latin-400-normal.woff2"""
-import io, sys
+import sys
 from pathlib import Path
-import numpy as np
 from fontTools.ttLib import TTFont
-from PIL import Image, ImageDraw, ImageFont
+from fontTools.pens.boundsPen import BoundsPen
+from fontTools.pens.svgPathPen import SVGPathPen
+from fontTools.pens.transformPen import TransformPen
 
-RED, GREY = '#d13d47', '#8a8a8a'
-f = TTFont(sys.argv[1]); f.flavor = None
-b = io.BytesIO(); f.save(b); b.seek(0)
-S = 10                                    # samples per cell
-font = ImageFont.truetype(b, 88 * S)
-BAYER = np.array([[0,8,2,10],[12,4,14,6],[3,11,1,9],[15,7,13,5]])
-
-def glyph(c):
-    im = Image.new('L', (90 * S, 120 * S))
-    ImageDraw.Draw(im).text((18 * S, 0), c, 255, font, stroke_width=round(2.2 * S), stroke_fill=255)   # heavier than Regular
-    m = np.array(im)[S//2::S, S//2::S] > 127
-    x = np.where(m.any(0))[0]
-    return m[:, x[0]:x[-1] + 1]
-
-def holes(m):
-    """The closed counters: what a fill from outside doesn't reach."""
-    im = Image.fromarray(np.pad(m, 1).astype(np.uint8) * 255).copy()
-    ImageDraw.floodfill(im, (0, 0), 255)
-    return np.array(im)[1:-1, 1:-1] == 0
-
-GAP = 7
-cells = []
-for c in 'tailbird':
-    g = glyph(c)
-    cells += [g, np.zeros((g.shape[0], GAP), bool)]
-m = np.hstack(cells[:-1])
-ys = np.where(m.any(1))[0]; m = m[ys[0]:ys[-1] + 1]
-H, W = m.shape
-hole = holes(m)
-p = np.pad(m, 1)
-inner = np.all([p[1+dy:H+1+dy, 1+dx:W+1+dx] for dy in (-1, 0, 1) for dx in (-1, 0, 1)], axis=0)
-Y, X = np.mgrid[:H, :W]
-v = .74 + .22 * np.sin(X / 11 + Y / 8) + .16 * np.sin(X / 6 - Y / 10 + 1)
-red = m & (~inner | (v > (BAYER[Y % 4, X % 4] + .5) / 16))
-
-def path(a, o):
-    d = ''
-    for y in range(H):
-        x = 0
-        while x < W:
-            if a[y, x]:
-                e = x
-                while e < W and a[y, e]: e += 1
-                d += f'M{x+o} {y+o}h{e-x}v1h{x-e}z'; x = e
-            else: x += 1
-    return d
-
-def hatch(a, o):
-    """Diagonal lines across the cells of `a`."""
-    d = ''
-    for c in range(3 - 2 * o % 4, H + W, 4):
-        x = max(0, c - H + 1)
-        while x < W and x <= c:
-            e = x
-            while e < W and e <= c and a[c - e, e]: e += 1
-            if e > x: d += f'M{x+o} {c-x+1+o}l{e-x} {x-e}'
-            x = max(e, x + 1)
-    return d
-
-w, h = W + 4, H + 4
-(Path(__file__).resolve().parent / 'logo.svg').write_text(f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w*2}" height="{h*2}" role="img" aria-label="tailbird">
-<path stroke="{GREY}" stroke-width=".7" d="{hatch(hole, 2)}"/>
-<path fill="{RED}" shape-rendering="crispEdges" d="{path(red, 2)}"/>
+BLUE, SIZE, BOLD = '#3b82f6', 88, 4.4      # BOLD: the outline that makes the letters heavier than Regular
+f = TTFont(sys.argv[1])
+cmap, glyphs, k = f.getBestCmap(), f.getGlyphSet(), SIZE / f['head'].unitsPerEm
+adv = glyphs[cmap[ord('a')]].width * k
+bounds, path = BoundsPen(glyphs), SVGPathPen(glyphs, ntos=lambda v: f'{v:.2f}'.rstrip('0').rstrip('.'))
+for i, c in enumerate('tailbird'):
+    for pen in bounds, path:
+        glyphs[cmap[ord(c)]].draw(TransformPen(pen, (k, 0, 0, -k, i * adv, 0)))
+x0, y0, x1, y1 = bounds.bounds
+pad = BOLD / 2 + 1
+x, y, w, h = x0 - pad, y0 - pad, x1 - x0 + 2 * pad, y1 - y0 + 2 * pad
+(Path(__file__).resolve().parent / 'logo.svg').write_text(f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="{x:.1f} {y:.1f} {w:.1f} {h:.1f}" width="{w*2:.0f}" height="{h*2:.0f}" role="img" aria-label="tailbird">
+<path fill="{BLUE}" stroke="{BLUE}" stroke-width="{BOLD}" stroke-linejoin="round" d="{path.getCommands()}"/>
 </svg>
 ''')
