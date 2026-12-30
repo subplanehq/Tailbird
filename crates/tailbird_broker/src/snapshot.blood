@@ -135,7 +135,7 @@ priv fn put_batches(mut out: std.bytes.Bytes, batches: Vec<tailbird_types.Stored
     let time: i64 = 0
     for b in batches {
         out.push_byte((if b.is_transactional { 1u8 } else { 0 }) | (if b.is_control { 2u8 } else { 0 }) | (if b.is_aborted { 4u8 } else { 0 })
-            | (if b.producer_id >= 0 { 8u8 } else { 0 }) | (if b.place.len > 0 { 16u8 } else { 0 }))
+            | (if b.producer_id >= 0 { 8u8 } else { 0 }) | (if b.place.len > 0 { 16u8 } else { 0 }) | (if b.joined { 32u8 } else { 0 }))
         put_i64(mut out, b.base_offset.wrapping_sub(end))
         put_u64(mut out, b.record_count.to_u64())
         put_i64(mut out, b.base_timestamp.wrapping_sub(time))
@@ -181,7 +181,7 @@ priv fn StateReader.batches(mut r: StateReader) -> Vec<tailbird_types.StoredBatc
             base_offset: base, record_count: count, producer_id: producer, producer_epoch: epoch, base_sequence: sequence
             base_timestamp: first_time, max_timestamp: last_time
             is_transactional: flags & 1 != 0, is_control: flags & 2 != 0, is_aborted: flags & 4 != 0
-            raw_bytes: raw, place: place
+            raw_bytes: raw, place: place, joined: flags & 32 != 0
         })
         end = base.wrapping_add(count.to_i64())
         time = first_time

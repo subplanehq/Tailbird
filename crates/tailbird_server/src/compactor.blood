@@ -19,6 +19,37 @@ priv fn LastOffsets.note(mut last: LastOffsets, base_offset: i64, batch: [u8]) f
     for s in spans { if s.key is .Some(k) { last.of.insert(key_id(plain[k.0..k.1]), base_offset + s.offset_delta.to_i64()) } }
 }
 
+/// The single batches in `data`, and which offset each starts with.
+priv fn batches_in(data: [u8]) -> Vec<(i64, u64, u64)> fails { tailbird_proto.ProtoError } {
+    let out: Vec<(i64, u64, u64)> = []
+    for s in tailbird_proto.decode_batch_bounds(data)? { out.push((std.bytes.load_u64_be(data, s.0).to_i64(), s.0, s.1)) }
+    out
+}
+
+/// What is left of batches that follow each other.
+priv struct Rest {
+    bytes: Vec<u8>
+    first: i64
+    end: i64
+}
+
+/// The same for several batches. Nothing new if all of them stay as they are.
+priv fn LastOffsets.filter_all(last: LastOffsets, settled: i64, data: [u8]) -> Option<Rest> fails { tailbird_proto.ProtoError } {
+    let rest = Rest { bytes: [], first: 0, end: 0 }
+    let changed = false
+    for b in batches_in(data)? {
+        let one = data[b.1..b.2]
+        let left = last.filter(b.0, settled, one)?
+        changed = changed || left is .Some(_)
+        let bytes = left ?? std.slice.to_vec(one)
+        if bytes.len() == 0 { continue }
+        if rest.bytes.len() == 0 { rest.first = b.0 }
+        rest.end = b.0 + std.bytes.load_u32_be(one, 23).to_i64() + 1
+        rest.bytes.push_bytes(bytes)
+    }
+    if changed { .Some(rest) } else { .None }
+}
+
 /// What is left of a batch: nothing new if all of it, and an empty list if it is gone.
 priv fn LastOffsets.filter(last: LastOffsets, base_offset: i64, settled: i64, batch: [u8]) -> Option<Vec<u8>> fails { tailbird_proto.ProtoError } {
     let (plain, spans) = tailbird_proto.unpack_records(batch)?
@@ -72,7 +103,8 @@ priv fn compact_one(
         for i in from..to {
             let p = plan.pieces[i]
             if p.useless || p.place.len == 0 { continue }
-            last.note(p.base_offset, body[at..at + p.place.len])?
+            let data = body[at..at + p.place.len]
+            for b in batches_in(data)? { last.note(b.0, data[b.1..b.2])? }
             at += p.place.len
         }
         from = to
@@ -90,13 +122,13 @@ priv fn compact_one(
         for i in from..to {
             let p = plan.pieces[i]
             if p.useless {
-                changes.push(tailbird_broker.CompactedBatch { base_offset: p.base_offset, was: p.place, len: 0 })
+                changes.push(tailbird_broker.CompactedBatch { base_offset: p.base_offset, was: p.place, len: 0, first: 0, count: 0 })
                 continue
             }
             if p.place.len == 0 { continue }
-            if last.filter(p.base_offset, plan.settled, body[at..at + p.place.len])? is .Some(rest) {
-                changes.push(tailbird_broker.CompactedBatch { base_offset: p.base_offset, was: p.place, len: rest.len() })
-                out.push_bytes(rest)
+            if last.filter_all(plan.settled, body[at..at + p.place.len])? is .Some(rest) {
+                changes.push(tailbird_broker.CompactedBatch { base_offset: p.base_offset, was: p.place, len: rest.bytes.len(), first: rest.first, count: (rest.end - rest.first).to_u32() })
+                out.push_bytes(rest.bytes)
             }
             at += p.place.len
         }
@@ -128,7 +160,7 @@ priv fn read_batches(mut c: tailbird_storage.S3Client, plan: tailbird_broker.Com
     while to < count && len < MERGE_BYTES {
         let p = plan.pieces[to]
         if !p.useless && p.place.len > 0 {
-            some.pieces.push(p.place)
+            some.pieces.push(tailbird_types.BatchPlace { base_offset: p.base_offset, ..p.place })
             len += p.place.len
         }
         to += 1
@@ -152,6 +184,10 @@ fn ServerState.compact(mut state: ServerState, key: str, len: u64, topic_id: u64
         tailbird_broker.put_u64(mut out, c.was.at)
         tailbird_broker.put_u64(mut out, c.was.len)
         tailbird_broker.put_u64(mut out, c.len)
+        if c.len > 0 {
+            tailbird_broker.put_u64(mut out, (c.first - c.base_offset).to_u64())
+            tailbird_broker.put_u64(mut out, c.count.to_u64())
+        }
         before = c.base_offset.to_u64()
     }
     tailbird_broker.put_u64(mut out, if done is .Some(_) { 1 } else { 0 })
@@ -176,7 +212,14 @@ fn ServerState.apply_compaction(mut state: ServerState, data: Vec<u8>) fails { s
     for _ in 0..r.count()? {
         before += r.u64()?
         let was = tailbird_types.BatchPlace { file: r.u64()?.to_u32(), at: r.u64()?, len: r.u64()? }
-        changes.push(tailbird_broker.CompactedBatch { base_offset: before.to_i64(), was: was, len: r.u64()? })
+        let left = r.u64()?
+        let first = before
+        let count: u32 = 0
+        if left > 0 {
+            first += r.u64()?
+            count = r.u64()?.to_u32()
+        }
+        changes.push(tailbird_broker.CompactedBatch { base_offset: before.to_i64(), was: was, len: left, first: first.to_i64(), count: count })
     }
     let done: Option<(i64, i64)> = if r.u64()? == 1 { .Some((r.u64()?.to_i64(), r.u64()?.to_i64())) } else { .None }
     if len > 0 {
@@ -209,4 +252,15 @@ test "only the last message of a key stays, and a deleted key for a while" {
     assert tailbird_proto.unpack_records(later)?.1.len() == 1
     let c = t_words([("a", "0")])
     assert last.filter(5, 0, c)? is .Some(none) && none.len() == 0
+    // the same with several batches in one piece, of which the first one goes away
+    let all: Vec<u8> = []
+    for x in [(5i64, c), (10i64, a), (20i64, b)] {
+        let one = x.1.clone()
+        std.bytes.store_u64_be_slice(mut one, 0, x.0.to_u64())
+        all.push_bytes(one)
+    }
+    let .Some(some) = last.filter_all(0, all)? else { return assert false }
+    let bounds = batches_in(some.bytes)?
+    assert some.first == 10 && some.end == 22 && bounds.len() == 2 && bounds[0].0 == 10 && bounds[1].0 == 20 && some.bytes.len() < all.len()
+    assert last.filter_all(0, some.bytes)? is .None
 }

@@ -1624,6 +1624,12 @@ fn handle_list_offsets(mut state: ServerState, lreq: tailbird_proto.ListOffsetsR
         let part_responses: Vec<tailbird_proto.ListOffsetsPartitionResponse> = []
         for p in t.partitions {
             let res = state.broker.list_offsets(t.name, p.partition_index, p.timestamp)
+            if res.within.len > 0 {
+                // the answer is in one of several batches: `set_records` looks for it
+                if p.timestamp >= 0 { res.timestamp = p.timestamp }
+                let piece = DiskPiece { base_offset: res.first, fd: state.file_fd(res.within.file), at: res.within.at, len: res.within.len, exact: true, raw: [] }
+                state.reads.push(DiskRead { topic: topic_responses.len(), partition: part_responses.len(), pieces: [piece], epoch: state.log.epoch })
+            }
             part_responses.push(tailbird_proto.ListOffsetsPartitionResponse {
                 partition_index: p.partition_index
                 error_code: res.error_code

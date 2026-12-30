@@ -16,6 +16,9 @@ const SMALL_SEGMENT: u64 = 4194304
 /// How much goes into one new segment, and how much is read for it at most.
 const MERGE_BYTES: u64 = 33554432
 const MERGE_READ: u64 = 67108864
+/// With more batches than this, segments are also copied if their batches are smaller than that on average.
+const MANY_BATCHES: u64 = 65536
+const JOIN_BELOW: u64 = 131072
 /// It isn't worth it for fewer segments than this, unless they are large.
 const MERGE_COUNT: u64 = 64
 /// How many rounds an object stays after its last use.
@@ -160,6 +163,8 @@ pub struct MergePlan {
 fn ServerState.plan_merge(state: ServerState) -> MergePlan {
     let none = MergePlan { pieces: [], from: Map.new() }
     let used = state.broker.segment_use()
+    // copying joins batches, which pays for itself once there are very many
+    let many = if state.broker.batch_count() > MANY_BATCHES { state.broker.joinable_in() } else { Map.new() }
     let ids: Vec<u32> = []
     let homes = state.log.segments.values_view()
     let n: u64 = 0
@@ -167,7 +172,7 @@ fn ServerState.plan_merge(state: ServerState) -> MergePlan {
         let len = homes[n].len
         n += 1
         let live = used.get_cloned(id) ?? 0
-        if live > 0 && state.log.is_saved(id) && (len < SMALL_SEGMENT || live * 2 < len) { ids.push(id) }
+        if live > 0 && state.log.is_saved(id) && (len < SMALL_SEGMENT || live * 2 < len || (id < MERGED && (many.get_cloned(id) ?? 0) * JOIN_BELOW > live)) { ids.push(id) }
     }
     ids.sort()
     let files: Map<u32, bool> = Map.new()
@@ -211,7 +216,10 @@ priv fn collect(mut c: tailbird_storage.S3Client, plan: MergePlan) -> Vec<u8>
     let out: Vec<u8> = Vec.with_capacity(total)
     for p in plan.pieces {
         let first = (spans.get_cloned(p.file) ?? (0u64, 0u64)).0
+        let start = out.len()
         if bodies.get_view(p.file) is .Some(body) { out.push_bytes(body[p.at - first..p.at - first + p.len]) }
+        // some were saved before their offset was known
+        if p.base_offset >= 0 && p.len >= 8 { std.bytes.store_u64_be_slice(mut out, start, p.base_offset.to_u64()) }
     }
     out
 }
@@ -350,7 +358,8 @@ test "small segments are copied together, and then dropped" {
     a.drop_empty(mut empty)
     assert a.log.segments.len() == 1 && empty.len() == 0
     let .Some(y) = a.broker.topics.get_view_str("y") else { return assert false }
-    assert y.partitions[0].batches[1].place.file == MERGED && y.partitions[0].batches[1].place.at == (MERGE_COUNT + 1) * 100
+    let all = y.partitions[0].batches
+    assert all.len() == 2 && all[0].place.file == MERGED && all[0].place.at == MERGE_COUNT * 100 && all[0].place.len == (MERGE_COUNT - 1) * 100 && all[0].joined
     // whoever reads the log, or a snapshot, sees the same
     let .Some(o) = t_flight(mut a, MERGE_COUNT + 1) else { return assert false }
     assert b.apply_log_object(o)

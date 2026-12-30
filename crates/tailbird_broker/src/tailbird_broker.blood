@@ -103,6 +103,9 @@ pub struct ListOffsetResult {
     pub timestamp: i64,
     pub offset: i64,
     pub log_start_offset: i64,
+    /// Set if the message is somewhere in these batches, the first of which starts at `first`.
+    pub within: tailbird_types.BatchPlace = tailbird_types.BatchPlace {},
+    pub first: i64 = 0,
 }
 
 @derive(Copy, Eq, Show)
@@ -2756,6 +2759,7 @@ priv fn clone_stored_batch(b: tailbird_types.StoredBatch) -> tailbird_types.Stor
         is_aborted: b.is_aborted,
         raw_bytes: rb,
         place: b.place,
+        joined: b.joined,
     }
 }
 
@@ -2944,6 +2948,8 @@ pub fn BrokerEngine.list_offsets(
         }
         let found: i64 = -1
         let found_ts: i64 = -1
+        let within = tailbird_types.BatchPlace {}
+        let first: i64 = 0
         let start_idx = find_first_batch_idx(p.batches, p.log_start_offset)
         if timestamp == -3 {
             for i in start_idx..p.batches.len() {
@@ -2954,6 +2960,8 @@ pub fn BrokerEngine.list_offsets(
                 }
                 if !b.is_control && b.max_timestamp > found_ts {
                     found_ts = b.max_timestamp
+                    within = if b.joined { b.place } else { tailbird_types.BatchPlace {} }
+                    first = b.base_offset
                     found = if b.base_offset < p.log_start_offset {
                         p.log_start_offset
                     } else {
@@ -2966,6 +2974,8 @@ pub fn BrokerEngine.list_offsets(
                 timestamp: found_ts,
                 offset: found,
                 log_start_offset: p.log_start_offset,
+                within,
+                first,
             }
         }
         for i in start_idx..p.batches.len() {
@@ -2981,6 +2991,8 @@ pub fn BrokerEngine.list_offsets(
                     b.base_offset
                 }
                 found_ts = b.max_timestamp
+                within = if b.joined { b.place } else { tailbird_types.BatchPlace {} }
+                first = b.base_offset
                 break
             }
         }
@@ -2989,6 +3001,8 @@ pub fn BrokerEngine.list_offsets(
             timestamp: found_ts,
             offset: found,
             log_start_offset: p.log_start_offset,
+            within,
+            first,
         }
     }
     list_offset_error(tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION)
@@ -4982,7 +4996,8 @@ priv fn BrokerEngine.bury(mut e: BrokerEngine, topic: str, partition: i32, offse
     if e.topics.get_view_str(topic) is .Some(ts) {
         let batches = ts.partitions[partition.to_u64()].batches
         let i = find_first_batch_idx(batches, offset)
-        if i >= batches.len() || offset < batches[i].base_offset { return -1 }
+        // a joined batch doesn't say where this message starts
+        if i >= batches.len() || offset < batches[i].base_offset || batches[i].joined { return -1 }
         raw = batches[i].raw_bytes.clone()
         place = batches[i].place
     }

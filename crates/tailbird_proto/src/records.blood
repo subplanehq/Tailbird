@@ -759,6 +759,19 @@ pub fn validate_record_batch_payload(data: [u8], header: RecordBatch) -> () fail
     validate_batch_payload_slice(data[RECORD_BATCH_HEADER_LEN..], header)?
 }
 
+/// Where each of these batches starts and ends, and nothing else about them.
+pub fn decode_batch_bounds(data: [u8]) -> Vec<(u64, u64)> fails { ProtoError } {
+    let out: Vec<(u64, u64)> = []
+    let pos: u64 = 0
+    while pos < data.len() {
+        let total = batch_total_len(data, pos)?
+        if total < RECORD_BATCH_HEADER_LEN { fail ProtoError { kind: .BatchTooShort, offset: pos } }
+        out.push((pos, pos + total))
+        pos += total
+    }
+    out
+}
+
 pub fn decode_record_batch_slices(data: [u8]) -> Vec<BatchSlice> fails { ProtoError } {
     let out: Vec<BatchSlice> = Vec.with_capacity(1)
     let pos: u64 = 0

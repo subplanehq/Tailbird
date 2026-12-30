@@ -3,6 +3,9 @@
 import os, signal
 from bucket import Bucket
 from restart_test import *
+from kafka_fuzz_bench import API_INCREMENTAL_ALTER_CONFIGS, encode_incremental_alter_configs_request, parse_incremental_alter_configs_response
+
+FIRST_FLEXIBLE_VERSION[API_INCREMENTAL_ALTER_CONFIGS] = 1
 
 os.environ.update(AWS_ACCESS_KEY_ID="test", AWS_SECRET_ACCESS_KEY="a test key")
 
@@ -350,6 +353,58 @@ def compacted_topics_keep_the_last_of_every_key():
     s.stop()
 
 
+def joined_batches_read_like_single_ones():
+    store = Bucket()
+    s = start(store, "joined", "--cleanup-ms", "50", flush=0)
+    s.create("t", **{"retention.ms": "-1"})
+    s.create("txn", **{"retention.ms": "-1"})
+    sent = []
+    for n in range(200):
+        records = [(b"key %d" % (n * i % 40), b"%d-%d" % (n, i) * 20) for i in range(3)]
+        (part,) = s.ask(API_PRODUCE, 9, encode_produce_request("t", 0, build_record_batch(records, base_timestamp=1000 + n * 10)), parse_produce_response)[0]
+        assert part["error_code"] == 0
+        sent += [(3 * n + i, k, v) for i, (k, v) in enumerate(records)]
+        if n % 20 == 0:
+            s.transaction("txn", b"%d" % n, f"p{n}", n % 40 == 0)
+
+    def batches(start):
+        """How many batches the smallest answer has: just one, unless they are joined."""
+        (part,) = s.ask(API_FETCH, 12, encode_fetch_request("t", 0, start, max_wait_ms=0, max_bytes=1, partition_max_bytes=1), parse_fetch_response)["responses"][0]["partitions"]
+        data, count = part["records"], 0
+        while data:
+            data, count = data[12 + int.from_bytes(data[8:12], "big"):], count + 1
+        return count
+
+    def by_time(time):
+        (part,) = s.ask(API_LIST_OFFSETS, 5, encode_list_offsets_request("t", 0, time), parse_list_offsets_response)[1]
+        assert part["error_code"] == 0, part
+        return part["offset"], part["timestamp"]
+
+    def same():
+        assert keyed(s, "t") == (sent, 600), "joined batches read differently"
+        for start in 1, 100, 301, 599:
+            assert keyed(s, "t", start)[0] == sent[start:]
+        for n in 0, 1, 77, 150, 199:
+            assert by_time(1000 + n * 10) == (3 * n, 1000 + n * 10) and by_time(991 + n * 10)[0] == 3 * n
+        assert by_time(-3) == (597, 2990) and by_time(5000)[0] == -1
+        assert [v for _, _, v in keyed(s, "txn")[0]] == [b"%d" % n for n in range(0, 200, 40)]
+
+    wait_for(lambda: batches(100) >= 40, "nothing was joined")
+    same()
+    s.stop()
+    s = start(store, "joined2", "--cleanup-ms", "50", flush=0)
+    assert batches(100) >= 40
+    same()
+    # from now on only the last message of each key counts, also in joined batches
+    body = encode_incremental_alter_configs_request([(2, "t", [("cleanup.policy", 0, "compact")])])
+    assert s.ask(API_INCREMENTAL_ALTER_CONFIGS, 1, body, parse_incremental_alter_configs_response)[1][0]["error_code"] == 0
+    newest = {k: (o, v) for o, k, v in sent}
+    wait_for(lambda: len(keyed(s, "t")[0]) <= 2 * len(newest) + 10, "old values stay for ever")
+    rows, at = keyed(s, "t")
+    assert at == 600 and {k: (o, v) for o, k, v in rows} == newest
+    s.stop()
+
+
 def a_server_that_slept_through_everything_confirms_nothing():
     """Its next log object was written by another server, and deleted again."""
     store = Bucket()
@@ -444,7 +499,7 @@ if __name__ == "__main__":
     failed = run_tests(a_new_server_finds_everything_in_the_bucket, a_lost_answer_neither_loses_nor_repeats, nothing_is_confirmed_while_the_bucket_is_down,
                        readers_never_wait_and_see_only_what_is_confirmed,
                        an_old_server_cannot_go_on, a_server_without_its_port_leaves_the_bucket_alone, damage_in_the_bucket_is_refused,
-                       a_long_log_is_not_read_twice, the_bucket_stays_small, old_messages_expire, compacted_topics_keep_the_last_of_every_key,
+                       a_long_log_is_not_read_twice, the_bucket_stays_small, old_messages_expire, joined_batches_read_like_single_ones, compacted_topics_keep_the_last_of_every_key,
                        a_server_that_slept_through_everything_confirms_nothing)
     for process in started:
         if process.poll() is None:

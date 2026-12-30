@@ -48,19 +48,78 @@ priv fn add_use(mut out: Map<u32, u64>, file: u32, len: u64) {
     if len > 0 { out.insert(file, (out.get_cloned(file) ?? 0) + len) }
 }
 
+/// Batches that follow each other are joined up to this size.
+const JOIN_BYTES: u64 = 1048576
+/// Old messages go away one joined batch at a time, so it is only a small part of what a topic keeps.
+const JOIN_SHARE: i64 = 16
+
+/// How many batches all partitions have. A joined one counts once.
+pub fn BrokerEngine.batch_count(e: BrokerEngine) -> u64 {
+    let n: u64 = 0
+    for ts in e.topics.values_view() { for p in ts.partitions { n += p.batches.len() } }
+    n
+}
+
+/// How many batches of each segment might be joined.
+pub fn BrokerEngine.joinable_in(e: BrokerEngine) -> Map<u32, u64> {
+    let out: Map<u32, u64> = Map.new()
+    for ts in e.topics.values_view() {
+        if !(ts.config.cleanup_policy is .Delete) { continue }
+        for p in ts.partitions { for b in p.batches { if b.place.len > 0 && is_plain(b) { add_use(mut out, b.place.file, 1) } } }
+    }
+    out
+}
+
+priv fn is_plain(b: tailbird_types.StoredBatch) -> bool { !b.is_transactional && !b.is_control && !b.is_aborted }
+
+/// Joins the plain batches that follow each other in segment `file`. The last one of the partition stays
+/// single, as that one is never compacted and never expires.
+priv fn join_batches(mut p: PartitionState, config: tailbird_types.TopicConfig, file: u32) {
+    let most = if config.retention_bytes >= 0 { std.num.min(JOIN_BYTES, (config.retention_bytes / JOIN_SHARE).to_u64()) } else { JOIN_BYTES }
+    let longest = if config.retention_ms >= 0 { config.retention_ms / JOIN_SHARE } else { std.i64.MAX }
+    let old = std.mem.take(mut p.batches)
+    let out: Vec<tailbird_types.StoredBatch> = []
+    let left = old.len()
+    for b in move old {
+        let n = out.len()
+        left -= 1
+        if n > 0 && left > 0 && b.place.file == file && out[n - 1].place.file == file && b.place.len > 0 && out[n - 1].place.len > 0
+            && is_plain(b) && is_plain(out[n - 1])
+            && out[n - 1].base_offset + out[n - 1].record_count.to_i64() == b.base_offset
+            && out[n - 1].place.at + out[n - 1].place.len == b.place.at
+            && b.place.base_offset == b.base_offset && out[n - 1].place.base_offset == out[n - 1].base_offset
+            && out[n - 1].place.len + b.place.len <= most
+            && std.num.max(b.max_timestamp, out[n - 1].max_timestamp).saturating_sub(out[n - 1].base_timestamp) <= longest
+        {
+            out[n - 1].place.len += b.place.len
+            out[n - 1].record_count += b.record_count
+            out[n - 1].max_timestamp = std.num.max(b.max_timestamp, out[n - 1].max_timestamp)
+            out[n - 1].producer_id = -1
+            out[n - 1].producer_epoch = -1
+            out[n - 1].base_sequence = -1
+            out[n - 1].joined = true
+        } else {
+            out.push(move b)
+        }
+    }
+    p.batches = out
+}
+
 /// The places of everything in these segments, partition by partition, so that who reads one later
-/// finds its messages next to each other.
+/// finds its messages next to each other. They say which offset each batch starts with now.
 pub fn BrokerEngine.places_in(e: BrokerEngine, files: Map<u32, bool>) -> Vec<tailbird_types.BatchPlace> {
     let out: Vec<tailbird_types.BatchPlace> = []
     for ts in e.topics.values_view() {
         for p in ts.partitions {
-            for b in p.batches { if b.place.len > 0 && files.contains(b.place.file) { out.push(b.place) } }
+            for b in p.batches { if b.place.len > 0 && files.contains(b.place.file) { out.push(tailbird_types.BatchPlace { base_offset: b.base_offset, ..b.place }) } }
         }
     }
     out
 }
 
-/// Notes that what was at these places is now in segment `file`, one after the other.
+/// Notes that what was at these places is now in segment `file`, one after the other, and each batch says
+/// there which offset it starts with. Joins what can be joined, unless a share group reads it: that
+/// counts single messages.
 pub fn BrokerEngine.move_batches(mut e: BrokerEngine, from: Vec<tailbird_types.BatchPlace>, file: u32) {
     let files: Map<u32, bool> = Map.new()
     let moved: Map<u64, u64> = Map.new()
@@ -70,16 +129,24 @@ pub fn BrokerEngine.move_batches(mut e: BrokerEngine, from: Vec<tailbird_types.B
         moved.insert(place_key(p), at)
         at += p.len
     }
+    let shared: Map<u64, bool> = Map.new()
+    for g in e.share_groups.values_view() { for p in g.partitions { shared.insert(p.topic_id, true) } }
     let topics = e.topics.values_view_mut()
     for t in 0..topics.len() {
+        let config = topics[t].config.clone()
+        let joins = config.cleanup_policy is .Delete && !shared.contains(topics[t].id)
         for i in 0..topics[t].partitions.len() {
+            let some = false
             for n in 0..topics[t].partitions[i].batches.len() {
                 let place = topics[t].partitions[i].batches[n].place
                 if place.len > 0 && files.contains(place.file) && moved.get_cloned(place_key(place)) is .Some(to) {
                     topics[t].partitions[i].batches[n].place.file = file
                     topics[t].partitions[i].batches[n].place.at = to
+                    topics[t].partitions[i].batches[n].place.base_offset = topics[t].partitions[i].batches[n].base_offset
+                    some = true
                 }
             }
+            if some && joins { join_batches(mut topics[t].partitions[i], config, file) }
         }
     }
 }
@@ -126,6 +193,47 @@ test "batches that move are found at their new place" {
     let after = e.segment_use()
     assert after.len() == 2 && after.get_cloned(77) == .Some(30) && after.get_cloned(2) == .Some(20)
     let one = e.fetch("t", 1, 0, 1000, 0)
-    assert one.batches[0].place.at == 20 && one.batches[1].place.at == 30 && one.batches[1].place.file == 77 && one.batches[2].place.file == 2
+    assert one.batches.len() == 2 && one.batches[0].place.at == 20 && one.batches[0].place.len == 20 && one.batches[0].joined && one.batches[0].record_count == 2 && one.batches[1].place.file == 2
     assert e.fetch("t", 0, 1, 1000, 0).batches[0].place.at == 10
+}
+
+test "joined batches stay small compared to what a topic keeps, and compacted or shared topics have none" {
+    let e = BrokerEngine.new()
+    let _ = e.create_topic(tailbird_types.TopicConfig { name: "all", retention_ms: -1 })
+    let _ = e.create_topic(tailbird_types.TopicConfig { name: "bytes", retention_ms: -1, retention_bytes: 6400 })
+    let _ = e.create_topic(tailbird_types.TopicConfig { name: "time", retention_ms: 480 })
+    let _ = e.create_topic(tailbird_types.TopicConfig { name: "keys", cleanup_policy: .Compact })
+    let _ = e.create_topic(tailbird_types.TopicConfig { name: "shared" })
+    let _ = e.share_fetch("g", "m", "shared", 0, 10)
+    let at: u64 = 0
+    for name in ["all", "bytes", "time", "keys", "shared"] {
+        for n in 0i64..12 {
+            e.next_place = tailbird_types.BatchPlace { file: 1, at: at, len: 100 }
+            let _ = e.produce(name, 0, [], 2, 7, 0, n.to_i32() * 2, 1000 + n * 10, 1000 + n * 10, false)
+            at += 100
+        }
+    }
+    e.next_place = tailbird_types.BatchPlace {}
+    let _ = e.share_fetch("g", "m", "shared", 0, 10)
+    assert e.joinable_in().get_cloned(1) == .Some(48) && e.batch_count() == 60
+    let files: Map<u32, bool> = Map.new()
+    files.insert(1, true)
+    e.move_batches(e.places_in(files), 9)
+    let left: Vec<u64> = []
+    for name in ["all", "bytes", "time", "keys", "shared"] { left.push(e.fetch(name, 0, 0, 100000, 0).batches.len()) }
+    assert left == [2u64, 4, 4, 12, 12]
+    // whoever starts in the middle gets all of it, and a search by time says where to look
+    let r = e.fetch("all", 0, 13, 100000, 1)
+    assert r.batches.len() == 2 && r.batches[0].place.len == 1100 && r.batches[0].record_count == 22
+    let found = e.list_offsets("all", 0, 1050)
+    assert found.offset == 0 && found.within.len == 1100 && found.within.file == 9
+    assert e.list_offsets("keys", 0, 1050).offset == 10 && e.list_offsets("keys", 0, 1050).within.len == 0
+    // the producer is still known, so what it repeats isn't there twice
+    assert e.produce("all", 0, b"0123456789", 2, 7, 0, 22, 1110, 1110, false).base_offset == 22
+    let f = BrokerEngine.new()
+    let out = std.bytes.Bytes.new()
+    e.save_state(mut out)
+    let s = StateReader.new(std.slice.to_vec(out.view_of()))
+    f.load_state(mut s)?
+    assert f.fetch("all", 0, 0, 100000, 0) == e.fetch("all", 0, 0, 100000, 0) && f.batch_count() == e.batch_count()
 }

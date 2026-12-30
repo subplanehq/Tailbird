@@ -382,6 +382,11 @@ priv fn conn_jobs(i: u64, mut c: Conn, require_auth: bool, mut jobs: Vec<Job>) {
         let prepared = if shipped {
             PreparedKafkaFrame { request: .None, produce_slices: [], fallback: .None, fast: .None, shipped: ShippedRequest.decode(c.rx.view_range(start, end)) }
         } else { prepare_kafka_frame(c.rx.view_range(start, end)) }
+        if !shipped && prepared.request is .None && prepared.fallback is .None && prepared.fast is .None {
+            // nobody could tell which answer the client waits for, so like Kafka this ends the connection
+            c.closing = true
+            break
+        }
         let key: i16 = -1
         let sasl: Option<Vec<u8>> = .None
         let join: Option<(str, str)> = .None

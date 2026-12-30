@@ -207,6 +207,21 @@ def created_topics_list_their_settings():  # Kafka's Java client fails without t
     s.stop()
 
 
+def unreadable_requests_end_the_connection():  # otherwise the client waits for its whole timeout
+    s = Server("unreadable")
+    s.create("t")
+    c = KafkaClient("127.0.0.1", kafka, 5)
+    c.connect()
+    start = time.monotonic()
+    try:
+        c.request(API_CREATE_TOPICS, 5, b"\xff" * 9)
+        raise AssertionError("it was answered")
+    except KafkaTransportError as e:
+        assert time.monotonic() - start < 2, e
+    assert s.send("t", b"x") == 0
+    s.stop()
+
+
 def hears_at_once(sender, reader):
     """Fetches that wait on `reader` get what `sender` is sent as soon as it is there, and otherwise wait as long as they may."""
     c = KafkaClient("127.0.0.1", int(reader.port), 20)
@@ -410,5 +425,5 @@ def run_tests(*tests):
 
 
 if __name__ == "__main__":
-    sys.exit(run_tests(everything_survives, schemas_and_shares_survive, waiting_fetches_hear_at_once, created_topics_list_their_settings, large_batches_in_memory, senders_that_share_a_sync_all_get_answers, full_disk_confirms_nothing,
+    sys.exit(run_tests(everything_survives, schemas_and_shares_survive, waiting_fetches_hear_at_once, created_topics_list_their_settings, unreadable_requests_end_the_connection, large_batches_in_memory, senders_that_share_a_sync_all_get_answers, full_disk_confirms_nothing,
                        many_senders_lose_nothing, deleted_messages_free_the_disk, damage_is_refused))

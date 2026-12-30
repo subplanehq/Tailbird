@@ -30,12 +30,15 @@ pub struct CompactionPlan {
     pub settled: i64
 }
 
-/// What has become of a batch: its new length, or 0 if it is gone.
+/// What has become of a batch: its new length, or 0 if it is gone. If it stood for several, the first or
+/// the last of them may be gone, so it covers other offsets.
 @derive(Copy, Eq, Show)
 pub struct CompactedBatch {
     pub base_offset: i64
     pub was: tailbird_types.BatchPlace
     pub len: u64
+    pub first: i64
+    pub count: u32
 }
 
 pub fn BrokerEngine.is_compacted(e: BrokerEngine, topic: str) -> bool {
@@ -113,7 +116,9 @@ pub fn BrokerEngine.compact(mut e: BrokerEngine, topic_id: u64, partition: i32, 
             topics[t].partitions[i].total_bytes -= topics[t].partitions[i].batches[n.to_u64()].size()
             if c.len == 0 { gone.insert(c.base_offset, true) } else {
                 topics[t].partitions[i].total_bytes += c.len
-                topics[t].partitions[i].batches[n.to_u64()].place = tailbird_types.BatchPlace { file: file, at: to, len: c.len, base_offset: b.base_offset }
+                topics[t].partitions[i].batches[n.to_u64()].place = tailbird_types.BatchPlace { file: file, at: to, len: c.len, base_offset: c.first }
+                topics[t].partitions[i].batches[n.to_u64()].base_offset = c.first
+                topics[t].partitions[i].batches[n.to_u64()].record_count = c.count
             }
         }
         if gone.len() > 0 {
@@ -164,9 +169,9 @@ test "a compacted partition has gaps, and readers go on behind them" {
     // the last batch stays
     assert plan.pieces.len() == 5 && plan.fresh == 0 && plan.end == 50 && plan.settled == 0
     let changes: Vec<CompactedBatch> = []
-    for i in 0u64..4 { changes.push(CompactedBatch { base_offset: plan.pieces[i].base_offset, was: plan.pieces[i].place, len: if i == 1 { 30 } else { 0 } }) }
+    for i in 0u64..4 { changes.push(CompactedBatch { base_offset: plan.pieces[i].base_offset, was: plan.pieces[i].place, len: if i == 1 { 30 } else { 0 }, first: plan.pieces[i].base_offset, count: 10 }) }
     // what isn't there any more doesn't matter
-    changes.push(CompactedBatch { base_offset: 40, was: tailbird_types.BatchPlace { file: 9, at: 0, len: 100 }, len: 0 })
+    changes.push(CompactedBatch { base_offset: 40, was: tailbird_types.BatchPlace { file: 9, at: 0, len: 100 }, len: 0, first: 40, count: 10 })
     e.compact(id, 0, changes, 7, .Some((50, 100)))
     let all = e.fetch("t", 0, 0, 10000, 0)
     assert all.batches.len() == 3 && all.high_watermark == 60 && all.batches[0].base_offset == 10 && all.batches[0].place.file == 7 && all.batches[0].place.len == 30
@@ -220,7 +225,7 @@ test "nothing of an open transaction is compacted, and a cancelled one is forgot
     let .Some(plan) = e.plan_compaction(id, 0, 10000, 0) else { return assert false }
     assert plan.end == 3 && plan.pieces.len() == 3 && plan.pieces[0].useless && plan.pieces[1].useless && !plan.pieces[2].useless
     let changes: Vec<CompactedBatch> = []
-    for i in 0u64..2 { changes.push(CompactedBatch { base_offset: plan.pieces[i].base_offset, was: plan.pieces[i].place, len: 0 }) }
+    for i in 0u64..2 { changes.push(CompactedBatch { base_offset: plan.pieces[i].base_offset, was: plan.pieces[i].place, len: 0, first: 0, count: 0 }) }
     assert e.fetch("t", 0, 0, 10000, 1).aborted_transactions.len() == 1
     e.compact(id, 0, changes, 7, .Some((3, 1)))
     let r = e.fetch("t", 0, 0, 10000, 1)
