@@ -87,10 +87,8 @@ has no login. No Kafka Connect and no Kafka Streams server parts.
 v0.1 is a preview. Known limits:
 
 - **By default nothing is saved.** A restart starts empty.
-- **`--durable` is not safe yet.** It syncs each write to a log on disk, but once about 2 MB have been written, a restart loses the topics and their messages.
-- **A batch over 128 KB stops the server.** Set `batch.size` in your clients below that.
-- **`kafka-topics.sh --create` prints an error,** although the topic is created.
-- **Delegation tokens are signed with a key that is in this repository,** so don't rely on them.
+- **`--durable` is new.** It syncs each write to `journal.log` in the data folder before confirming it. A restart brings back topics, messages, offsets, transactions, logins and access rules, but not schemas or the progress of share groups. If a write to disk fails, the server stops.
+- **`journal.log` only grows.** Deleting messages doesn't make it smaller, and a start reads all of it.
 - **Raft and object storage are written but not connected.** The server uses Raft with itself as the only member.
 
 The full tests run on macOS with Apple silicon. Linux builds start and work with

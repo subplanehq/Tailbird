@@ -52,7 +52,6 @@ pub fn bench_kafka_produce_frame(mut b: std.perf.Bencher) -> u64 {
         encode_prepared_kafka_response_into(resp, mut tx)
         acc = acc.wrapping_add(tx.len())
         tx.clear()
-        acc = acc.wrapping_add(state.wal_ring.write_lsn)
     }
     acc
 }

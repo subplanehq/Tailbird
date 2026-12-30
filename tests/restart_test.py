@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""restart_test.py KAFKA_PORT HTTP_PORT FOLDER [SERVER]: kills and restarts servers and checks that nothing confirmed is lost."""
+import pathlib, resource, socket, subprocess, sys, time
+from e2e_kafka_test import *
+
+kafka, http, folder = int(sys.argv[1]), int(sys.argv[2]), pathlib.Path(sys.argv[3])
+binary = sys.argv[4] if len(sys.argv) > 4 else pathlib.Path(__file__).resolve().parent.parent / "tailbird"
+
+started = []
+
+
+class Server:
+    def __init__(self, name, *flags, file_limit=None):
+        limit = (lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))) if file_limit else None
+        self.log = folder / f"{name}.log"
+        # restore_signals=False: a write past the limit then fails, as on a full disk, instead of killing the server
+        self.process = subprocess.Popen([binary, "start", "--port", str(kafka), "--http-port", str(http), "--data-dir", folder / name, *flags],
+                                        stdout=self.log.open("w"), stderr=subprocess.STDOUT, preexec_fn=limit, restore_signals=False)
+        started.append(self.process)
+        self.client = KafkaClient("127.0.0.1", kafka, 20)
+        for _ in range(200):
+            if self.process.poll() is not None:
+                return
+            try:
+                return self.client.connect()
+            except KafkaTransportError:
+                time.sleep(0.05)
+        raise SystemExit("the server did not start")
+
+    def stop(self):
+        self.client.close()
+        self.process.kill()
+        self.process.wait()
+
+    def ask(self, key, version, body, parse):
+        return parse(self.client.request(key, version, body))
+
+    def create(self, topic):
+        (result,) = self.ask(API_CREATE_TOPICS, 5, encode_create_topics_request([(topic, 1, 1)]), parse_create_topics_response)[1]
+        assert result["error_code"] == 0, result
+        return result
+
+    def send(self, topic, value, **batch):
+        body = encode_produce_request(topic, 0, build_record_batch([(None, value)], **batch))
+        (part,) = self.ask(API_PRODUCE, 9, body, parse_produce_response)[0]
+        assert part["error_code"] == 0, part
+        return part["base_offset"]
+
+    def read(self, topic):
+        """Every (offset, value), and the producers of cancelled transactions."""
+        out, cancelled = [], set()
+        while True:
+            body = encode_fetch_request(topic, 0, out[-1][0] + 1 if out else 0, max_wait_ms=0, max_bytes=8 << 20, partition_max_bytes=8 << 20)
+            body = body[:17] + b"\1" + body[18:]  # read only what was committed
+            (part,) = self.ask(API_FETCH, 12, body, parse_fetch_response)["responses"][0]["partitions"]
+            assert part["error_code"] == 0, part
+            cancelled |= {(a["producer_id"], a["first_offset"]) for a in part["aborted_transactions"] or []}
+            new = [(o, v) for o, _, v in decode_record_batches(part["records"] or b"") if not out or o > out[-1][0]]
+            if not new:
+                return out, cancelled
+            out += new
+
+    def producer(self, name=None):
+        r = self.ask(API_INIT_PRODUCER_ID, 4, encode_init_producer_id_request(name), parse_init_producer_id_response)
+        assert r["error_code"] == 0, r
+        return {"producer_id": r["producer_id"], "producer_epoch": r["producer_epoch"]}
+
+    def transaction(self, topic, value, name, commit):
+        p = self.producer(name)
+        body = encode_add_partitions_to_txn_v3_request(name, *p.values(), [(topic, [0])])
+        assert self.ask(API_ADD_PARTITIONS_TO_TXN, 3, body, parse_add_partitions_to_txn_v3_response)["results_by_topic"][0]["results"][0]["error_code"] == 0
+        self.send(topic, value, base_sequence=0, attributes=0x10, **p)
+        assert self.ask(API_END_TXN, 3, encode_end_txn_v3_request(name, *p.values(), commit), parse_end_txn_v3_response)["error_code"] == 0
+
+    def committed(self, group, topic):
+        r = self.ask(API_OFFSET_FETCH, 7, encode_offset_fetch_request(group, [(topic, [0])]), parse_offset_fetch_response)
+        return r["topics"][0]["partitions"][0]["committed_offset"]
+
+
+def everything_survives():
+    s = Server("all", "--durable")
+    s.create("big")
+    sent = [b"%d " % i * 2500 for i in range(300)] + [b"x" * 140_000, b"y" * 1_000_000]
+    for i, value in enumerate(sent):
+        assert s.send("big", value) == i
+    s.create("small")
+    before = s.producer()
+    s.send("small", b"first", base_sequence=0, **before)
+    s.transaction("small", b"cancelled", "t1", False)
+    s.transaction("small", b"committed", "t2", True)
+    s.send("small", b"last")
+    s.ask(API_OFFSET_COMMIT, 8, encode_offset_commit_request("g", -1, "", "big", 0, 290), parse_offset_commit_response)
+    token = s.ask(API_CREATE_DELEGATION_TOKEN, 3, encode_create_delegation_token_v3_request(None, None, [], 3_600_000), parse_create_delegation_token_v3_response)
+    assert token["error_code"] == 0
+    unused, small = s.producer(), s.read("small")
+    for _ in range(2):
+        s.stop()
+        s = Server("all", "--durable")
+        assert [v for _, v in s.read("big")[0]] == sent, "messages were lost"
+        assert s.read("small") == small and small[1], f"transactions changed: {small} became {s.read('small')}"
+        assert s.committed("g", "big") == 290
+        r = s.ask(API_RENEW_DELEGATION_TOKEN, 2, encode_renew_delegation_token_v2_request(token["hmac"], 60_000), parse_renew_delegation_token_v2_response)
+        assert r["error_code"] == 0, "the token stopped working"
+        new = s.producer()
+        assert new["producer_id"] > unused["producer_id"], "a producer ID was given out twice"
+        sent.append(b"after")
+        assert s.send("big", b"after", base_sequence=0, **new) == len(sent) - 1
+        unused = new
+    s.stop()
+
+
+def created_topics_list_their_settings():  # Kafka's Java client fails without the list and its sources
+    s = Server("settings")
+    settings = s.create("t")["configs"] or []
+    assert "retention.ms" in [c["name"] for c in settings] and all(c["config_source"] > 0 for c in settings), settings
+    s.stop()
+
+
+def large_batches_in_memory():
+    s = Server("memory")
+    s.create("big")
+    sent = [b"x" * n for n in (140_000, 1_000_000, 10)]
+    for value in sent:
+        s.send("big", value)
+    assert [v for _, v in s.read("big")[0]] == sent
+    s.stop()
+
+
+def full_disk_confirms_nothing():
+    s = Server("full", "--durable", file_limit=600_000)
+    s.create("t")
+    confirmed = 0
+    try:
+        while confirmed < 100:
+            s.send("t", b"%d " % confirmed * 5000)
+            confirmed += 1
+    except KafkaTransportError:
+        pass
+    assert 10 < confirmed < 100, f"{confirmed} writes were confirmed on a full disk"
+    assert s.process.wait(10) == 1 and "could not save to disk" in s.log.read_text()
+    s = Server("full", "--durable")
+    assert [v for _, v in s.read("t")[0]] == [b"%d " % i * 5000 for i in range(confirmed)]
+    s.send("t", b"goes on")
+    s.stop()
+
+
+def damage_is_refused():
+    s = Server("damaged", "--durable")
+    s.create("t")
+    for _ in range(5):
+        s.send("t", b"z" * 1000)
+    s.stop()
+    journal = folder / "damaged" / "journal.log"
+    assert journal.stat().st_mode & 0o077 == 0, "others can read the logins in the journal"
+    data = bytearray(journal.read_bytes())
+    data[len(data) // 2] ^= 1
+    journal.write_bytes(data)
+    s = Server("damaged", "--durable")
+    assert s.process.wait(10) == 1 and "damaged" in s.log.read_text() and journal.read_bytes() == data
+
+
+failed = 0
+for test in (everything_survives, created_topics_list_their_settings, large_batches_in_memory, full_disk_confirms_nothing, damage_is_refused):
+    try:
+        test()
+        print("ok:", test.__name__)
+    except Exception as e:
+        failed += 1
+        print("FAILED:", test.__name__, type(e).__name__, str(e)[:300])
+        for process in started:
+            process.kill()
+            process.wait()
+sys.exit(failed > 0)

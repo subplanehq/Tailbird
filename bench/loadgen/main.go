@@ -23,7 +23,7 @@ import (
 const (
 	partitions = 4
 	size       = 1024
-	// tailbird stops when it gets a batch over 128 KB.
+	// The committed results were measured with this limit, for every broker.
 	maxBatch = 100 << 10
 )
 

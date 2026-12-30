@@ -1164,6 +1164,8 @@ pub struct BrokerEngine {
     kip_groups: Map<str, KipGroup>,
     share_groups: Map<str, ShareGroup>,
     delegation_tokens: Vec<DelegationToken> = [],
+    /// Signs delegation tokens. Whoever makes the broker sets it to random bytes.
+    pub token_secret: Vec<u8> = [],
     next_token_seq: u64 = 0,
     pub sasl: SaslAuth,
     pub acls: AclStore,
@@ -1195,6 +1197,7 @@ pub fn BrokerEngine.with_config(config: tailbird_types.ClusterConfig) -> BrokerE
         kip_groups: Map.new(),
         share_groups: Map.new(),
         delegation_tokens: [],
+        token_secret: [],
         next_token_seq: 0,
         sasl: SaslAuth.new(),
         acls: AclStore.new(),
@@ -2533,6 +2536,10 @@ priv fn produce_with_producer(
     std.mem.replace(mut e.producer_epochs, move producer_epochs)
     std.mem.replace(mut e.producer_to_txn, move producer_to_txn)
     std.mem.replace(mut e.txn_by_id, move txn_by_id)
+    // never hand an ID that has been used to a new producer: its messages would look like repeats
+    if res.error_code == tailbird_types.ERR_NONE && producer_id >= e.next_producer_id {
+        e.next_producer_id = producer_id.saturating_add(1)
+    }
     res
 }
 
@@ -4909,7 +4916,7 @@ pub fn BrokerEngine.create_delegation_token(
     e.next_token_seq += 1
     let token_id = "token-${e.next_token_seq}"
     let expiry = spec.now_ms.saturating_add(spec.max_lifetime_ms)
-    let hmac = delegation_mac_bytes(DelegationMacInput {
+    let hmac = delegation_mac_bytes(e.token_secret, DelegationMacInput {
         token_id: token_id.clone()
         owner_type: spec.owner_principal_type.clone()
         owner_name: spec.owner_principal_name.clone()
@@ -4946,7 +4953,7 @@ pub fn BrokerEngine.renew_delegation_token(
         return (ERR_DELEGATION_TOKEN_NOT_FOUND, -1)
     }
     let idx = idx_opt ?? 0
-    if !delegation_token_signature_valid(e.delegation_tokens[idx]) {
+    if !delegation_token_signature_valid(e.token_secret, e.delegation_tokens[idx]) {
         return (ERR_DELEGATION_TOKEN_NOT_FOUND, -1)
     }
     if e.delegation_tokens[idx].expiry_timestamp_ms <= now_ms {
@@ -4972,7 +4979,7 @@ pub fn BrokerEngine.expire_delegation_token(
         return (ERR_DELEGATION_TOKEN_NOT_FOUND, -1)
     }
     let idx = idx_opt ?? 0
-    if !delegation_token_signature_valid(e.delegation_tokens[idx]) {
+    if !delegation_token_signature_valid(e.token_secret, e.delegation_tokens[idx]) {
         return (ERR_DELEGATION_TOKEN_NOT_FOUND, -1)
     }
     if expiry_time_period_ms < 0 {
@@ -5145,8 +5152,6 @@ pub fn BrokerEngine.route_request(
     e.router.route(topic, partition, kind, ip, client_id, rack)
 }
 
-priv const DELEGATION_TOKEN_SECRET: str = "tailbird-broker-delegation-token-v1"
-
 priv fn delegation_mac_push_str(mut out: std.bytes.Bytes, s: str) {
     out.push_u32_be(s.len().to_u32())
     out.push_str(s)
@@ -5163,7 +5168,7 @@ priv struct DelegationMacInput {
     max_ms: i64,
 }
 
-priv fn delegation_mac_bytes(input: DelegationMacInput) -> Vec<u8> {
+priv fn delegation_mac_bytes(secret: [u8], input: DelegationMacInput) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_str("tailbirddt1")
     delegation_mac_push_str(mut out, input.token_id)
@@ -5179,13 +5184,12 @@ priv fn delegation_mac_bytes(input: DelegationMacInput) -> Vec<u8> {
     out.push_i64(input.issue_ms)
     out.push_byte(0)
     out.push_i64(input.max_ms)
-    let key = std.bytes.of_str(DELEGATION_TOKEN_SECRET)
-    let tag = std.crypto.hmac_sha256(key, out.view_of())
+    let tag = std.crypto.hmac_sha256(secret, out.view_of())
     array32_to_vec(tag)
 }
 
-priv fn delegation_token_signature_valid(token: DelegationToken) -> bool {
-    let expected = delegation_mac_bytes(DelegationMacInput {
+priv fn delegation_token_signature_valid(secret: [u8], token: DelegationToken) -> bool {
+    let expected = delegation_mac_bytes(secret, DelegationMacInput {
         token_id: token.token_id.clone()
         owner_type: token.owner_principal_type.clone()
         owner_name: token.owner_principal_name.clone()

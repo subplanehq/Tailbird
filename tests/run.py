@@ -3,12 +3,13 @@
 import concurrent.futures, pathlib, socket, subprocess, sys, tempfile, time
 
 here = pathlib.Path(__file__).resolve().parent
-TESTS = {  # name: server flags, script, its flags
+TESTS = {  # name: server flags (None: the script starts its own), script, its flags
     "clients, in memory": ([], "e2e_kafka_test.py", ["--kafka-port", "{kafka}", "--http-port", "{http}"]),
     "clients, durable": (["--durable"], "e2e_kafka_test.py", ["--kafka-port", "{kafka}", "--http-port", "{http}"]),
     "HTTP fuzzing": ([], "http_fuzz_bench.py", ["--port", "{http}", "--mode", "fuzz"]),
     "Kafka fuzzing": ([], "kafka_fuzz_bench.py", ["--port", "{kafka}", "--mode", "fuzz"]),
     "compression and admin": ([], "kafka_fuzz_bench.py", ["--port", "{kafka}", "--mode", "interop"]),
+    "restarts and full disks": (None, "restart_test.py", ["{kafka}", "{http}", "{folder}"]),
 }
 
 
@@ -32,6 +33,11 @@ def answers(port):
 
 def run(test, kafka, http, folder):
     flags, script, args = test
+    args = [a.format(kafka=kafka, http=http, folder=folder) for a in args]
+    command = [sys.executable, "-B", here / script, *args]
+    if flags is None:
+        r = subprocess.run(command, capture_output=True, text=True, timeout=300)
+        return r.returncode == 0, r.stdout + r.stderr
     log = folder / "server.log"
     with log.open("w") as out:
         server = subprocess.Popen([here.parent / "tailbird", "start", "--port", str(kafka), "--http-port", str(http),
@@ -41,8 +47,7 @@ def run(test, kafka, http, folder):
             if server.poll() is not None or (answers(kafka) and answers(http)):
                 break
             time.sleep(0.05)
-        args = [a.format(kafka=kafka, http=http) for a in args]
-        r = subprocess.run([sys.executable, "-B", here / script, *args], capture_output=True, text=True, timeout=300)
+        r = subprocess.run(command, capture_output=True, text=True, timeout=300)
         alive = server.poll() is None
         return r.returncode == 0 and alive, r.stdout + r.stderr + ("" if alive else "\nthe server stopped:\n" + log.read_text())
     finally:

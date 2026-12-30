@@ -14,9 +14,7 @@ priv fn t_call(mut state: ServerState, req: tailbird_proto.KafkaRequest) -> tail
     let ver = req.header.api_version
     let payload = tailbird_proto.encode_request_payload(req)
     let framed = handle_kafka_frame(mut state, payload)
-    if state.wal_disk is .Some(_) {
-        let _ = state.flush_journal() ?? ()
-    }
+    assert try { state.flush_journal()?; true } catch { std.sys.IoError { .. } => false }
     if framed.len() < 4 {
         fail tailbird_proto.ProtoError { kind: .Truncated, offset: 0 }
     }
@@ -42,9 +40,7 @@ priv fn t_call_as(
         authenticated_user,
         "127.0.0.1",
     )
-    if state.wal_disk is .Some(_) {
-        let _ = state.flush_journal() ?? ()
-    }
+    assert try { state.flush_journal()?; true } catch { std.sys.IoError { .. } => false }
     let framed = encode_prepared_kafka_response(resp)
     if framed.len() < 4 {
         fail tailbird_proto.ProtoError { kind: .Truncated, offset: 0 }
@@ -469,9 +465,7 @@ priv fn t_raw_call(
     ver: i16,
 ) -> tailbird_proto.KafkaResponse needs { std.sys.Fs } fails { tailbird_proto.ProtoError } {
     let framed = handle_kafka_frame(mut state, payload)
-    if state.wal_disk is .Some(_) {
-        let _ = state.flush_journal() ?? ()
-    }
+    assert try { state.flush_journal()?; true } catch { std.sys.IoError { .. } => false }
     if framed.len() < 4 {
         fail tailbird_proto.ProtoError { kind: .Truncated, offset: 0 }
     }
@@ -500,7 +494,6 @@ test "state initializes raft wal storage and admin" {
     assert state.config.node_id == 3
     assert state.config.cluster_id == "test-cluster"
     assert state.raft.is_leader(0)
-    assert state.wal_ring.size > 0
     assert state.l0_buf.is_empty()
     assert state.obj_store.len() == 0
     assert state.admin.cluster.cluster_id == "test-cluster"
@@ -555,7 +548,6 @@ test "produce fetch list offsets update wal and l0" {
     let p = t_produce_part(mut state, "events", 0, -1, -1, -1, 1, .None)?
     assert p.error_code == tailbird_types.ERR_NONE
     assert p.base_offset == 0
-    assert state.wal_ring.write_lsn > 0
     assert state.l0_buf.len() == 1
     assert state.admin.metrics.produce_requests >= 1
 
@@ -2837,7 +2829,7 @@ test "l0 flushed objects are bounded to sixteen in memory object store" {
     }
 }
 
-priv fn t_durable_phase_one(cfg: tailbird_types.ClusterConfig) -> () needs { std.sys.Fs } fails { std.sys.IoError, tailbird_proto.ProtoError } {
+priv fn t_durable_phase_one(cfg: tailbird_types.ClusterConfig) -> () needs { std.sys.Fs, std.sys.Random } fails { std.os.Errno, std.sys.IoError, tailbird_proto.ProtoError } {
     let state = ServerState.open_durable(cfg)?
     assert state.wal_disk is .Some(_)
     t_create_topic(mut state, "dur-topic", 1)?
@@ -2958,7 +2950,7 @@ priv fn t_durable_phase_one(cfg: tailbird_types.ClusterConfig) -> () needs { std
     assert state.broker.describe_topic("dur-drop").error_code == tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
 }
 
-priv fn t_durable_phase_two(cfg: tailbird_types.ClusterConfig) -> () needs { std.sys.Fs } fails { std.sys.IoError, tailbird_proto.ProtoError } {
+priv fn t_durable_phase_two(cfg: tailbird_types.ClusterConfig) -> () needs { std.sys.Fs, std.sys.Random } fails { std.os.Errno, std.sys.IoError, tailbird_proto.ProtoError } {
     let state = ServerState.open_durable(cfg)?
     assert state.wal_disk is .Some(_)
     assert state.journal_pending.len() == 0
@@ -3024,7 +3016,7 @@ priv fn t_durable_phase_two(cfg: tailbird_types.ClusterConfig) -> () needs { std
     }
 }
 
-priv fn t_durable_phase_three(cfg: tailbird_types.ClusterConfig) -> () needs { std.sys.Fs } fails { std.sys.IoError, tailbird_proto.ProtoError } {
+priv fn t_durable_phase_three(cfg: tailbird_types.ClusterConfig) -> () needs { std.sys.Fs, std.sys.Random } fails { std.os.Errno, std.sys.IoError, tailbird_proto.ProtoError } {
     let state = ServerState.open_durable(cfg)?
     let f0 = t_fetch_part(mut state, "dur-topic", 0, 0, 0)?
     let raw0 = f0.records ?? []
@@ -3057,7 +3049,7 @@ test "durable wal journal persists and recovers topics configs records offsets a
     }
 }
 
-priv fn t_durable_acl_phase_one(cfg: tailbird_types.ClusterConfig) -> () needs { std.sys.Fs } fails { std.sys.IoError, tailbird_proto.ProtoError } {
+priv fn t_durable_acl_phase_one(cfg: tailbird_types.ClusterConfig) -> () needs { std.sys.Fs, std.sys.Random } fails { std.os.Errno, std.sys.IoError, tailbird_proto.ProtoError } {
     let state = ServerState.open_durable(cfg)?
     assert state.wal_disk is .Some(_)
     t_create_topic(mut state, "dur-acl-topic", 1)?
@@ -3156,7 +3148,7 @@ priv fn t_durable_acl_phase_one(cfg: tailbird_types.ClusterConfig) -> () needs {
     }
 }
 
-priv fn t_durable_acl_phase_two(cfg: tailbird_types.ClusterConfig) -> () needs { std.sys.Fs } fails { std.sys.IoError, tailbird_proto.ProtoError } {
+priv fn t_durable_acl_phase_two(cfg: tailbird_types.ClusterConfig) -> () needs { std.sys.Fs, std.sys.Random } fails { std.os.Errno, std.sys.IoError, tailbird_proto.ProtoError } {
     let state = ServerState.open_durable(cfg)?
     assert state.wal_disk is .Some(_)
     let rules = state.broker.describe_acls(.None, .None, 1, .None, .None, .None, 1)
@@ -3230,7 +3222,7 @@ test "durable wal journal persists ACL creates deletes and record low watermarks
     }
 }
 
-priv fn t_durable_creds_phase_one(cfg: tailbird_types.ClusterConfig) -> () needs { std.sys.Fs } fails { std.sys.IoError, tailbird_proto.ProtoError } {
+priv fn t_durable_creds_phase_one(cfg: tailbird_types.ClusterConfig) -> () needs { std.sys.Fs, std.sys.Random } fails { std.os.Errno, std.sys.IoError, tailbird_proto.ProtoError } {
     let state = ServerState.open_durable(cfg)?
     assert state.wal_disk is .Some(_)
     let salt: Vec<u8> = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160]
@@ -3318,7 +3310,7 @@ priv fn t_durable_creds_phase_one(cfg: tailbird_types.ClusterConfig) -> () needs
     }
 }
 
-priv fn t_durable_creds_phase_two(cfg: tailbird_types.ClusterConfig) -> () needs { std.sys.Fs } fails { std.sys.IoError, tailbird_proto.ProtoError, std.Malformed } {
+priv fn t_durable_creds_phase_two(cfg: tailbird_types.ClusterConfig) -> () needs { std.sys.Fs, std.sys.Random } fails { std.os.Errno, std.sys.IoError, tailbird_proto.ProtoError, std.Malformed } {
     let state = ServerState.open_durable(cfg)?
     assert state.wal_disk is .Some(_)
     assert state.broker.sasl.credentials.contains_str("dur-scram")
@@ -6134,6 +6126,7 @@ test "fast-path produce and fetch wire encoding matches generic codec" {
 test "delegation token wire APIs create renew expire describe" {
     provide { std.sys.Host } {
     let state = ServerState.new(tailbird_types.ClusterConfig {})
+    state.broker.token_secret = std.sys.Random.bytes(32)?
     let renewers: Vec<tailbird_proto.CreatableRenewer> = [
         tailbird_proto.CreatableRenewer { principal_type: "User", principal_name: "bob" }
     ]
@@ -6709,7 +6702,7 @@ test "AlterShareGroupOffsets DescribeShareGroupOffsets DeleteShareGroupOffsets l
     }
 }
 
-priv fn t_durable_delegation_phase_one(cfg: tailbird_types.ClusterConfig) -> () needs { std.sys.Fs } fails { std.sys.IoError, tailbird_proto.ProtoError } {
+priv fn t_durable_delegation_phase_one(cfg: tailbird_types.ClusterConfig) -> () needs { std.sys.Fs, std.sys.Random } fails { std.os.Errno, std.sys.IoError, tailbird_proto.ProtoError } {
     let state = ServerState.open_durable(cfg)?
     assert state.wal_disk is .Some(_)
     let renewers: Vec<tailbird_proto.CreatableRenewer> = [
@@ -6790,7 +6783,7 @@ priv fn t_durable_delegation_phase_one(cfg: tailbird_types.ClusterConfig) -> () 
     }
 }
 
-priv fn t_durable_delegation_phase_two(cfg: tailbird_types.ClusterConfig) -> () needs { std.sys.Fs } fails { std.sys.IoError, tailbird_proto.ProtoError } {
+priv fn t_durable_delegation_phase_two(cfg: tailbird_types.ClusterConfig) -> () needs { std.sys.Fs, std.sys.Random } fails { std.os.Errno, std.sys.IoError, tailbird_proto.ProtoError } {
     let state = ServerState.open_durable(cfg)?
     assert state.wal_disk is .Some(_)
     let hmac_a: Vec<u8> = []
@@ -6892,3 +6885,71 @@ test "durable wal journal persists delegation token create renew and expire" {
     }
 }
 
+
+priv fn t_write_ring_log(dir: str, topics: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cfg = tailbird_wal.WalConfig { extent_size: 131072, num_extents: 16, dir: dir.clone() }
+    let disk = tailbird_wal.WalDisk.open(cfg)?
+    defer tailbird_wal.WalDisk.close(move disk)
+    let next: u64 = 0
+    for i in 0..topics {
+        let pending = tailbird_wal.WalPending.new(next, cfg.extent_size, 262144)
+        let topic = journal_create_topic_payload(tailbird_types.TopicConfig { name: "old-${i}" })
+        // the rest of a payload is not read, so this only makes the log longer
+        let filler: Vec<u8> = Vec.with_capacity(60000)
+        for _ in 0..60000 { filler.push(0) }
+        topic.push_bytes(filler)
+        let _ = pending.append(1, 1, i, topic)
+        next = tailbird_wal.WalDisk.write_batch(disk, pending.take_batch(0))?
+    }
+}
+
+test "durable start takes over a log from before journal.log and refuses an overwritten one" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tailbirdoldlog")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        t_write_ring_log(td.path(), 20)?
+        for _ in 0..2 {
+            let state = ServerState.open_durable(tailbird_types.ClusterConfig { data_dir: td.path() })?
+            assert state.broker.list_topics().len() == 20
+            assert state.broker.token_secret.len() == 32
+        }
+        let td2 = std.r#test.TempDir.with_prefix("tailbirdoldlogfull")?
+        defer std.r#test.TempDir.close_quiet(move td2)
+        t_write_ring_log(td2.path(), 45)?
+        let refused = try {
+            let _ = ServerState.open_durable(tailbird_types.ClusterConfig { data_dir: td2.path() })?
+            false
+        } catch {
+            std.sys.IoError { kind: .Invalid, .. } => true
+            err => { fail err }
+        }
+        assert refused
+        assert !std.sys.Fs.exists(std.path.join(td2.path(), tailbird_wal.JOURNAL_FILE))?
+    }
+}
+
+test "delegation tokens need a secret and differ between servers" {
+    provide { std.sys.Host } {
+        let macs: Vec<Vec<u8>> = []
+        for secret in [std.sys.Random.bytes(0)?, std.sys.Random.bytes(32)?, std.sys.Random.bytes(32)?] {
+            let state = ServerState.new(tailbird_types.ClusterConfig {})
+            state.broker.token_secret = secret.clone()
+            match t_send(mut state, tailbird_proto.API_CREATE_DELEGATION_TOKEN, 3, .CreateDelegationToken(tailbird_proto.CreateDelegationTokenRequest {
+                owner_principal_type: .None
+                owner_principal_name: .None
+                renewers: []
+                max_lifetime_ms: 1000
+            }))? {
+                .CreateDelegationToken(r) => {
+                    assert r.error_code == if secret.len() == 0 { 61i16 } else { 0i16 }
+                    macs.push(r.hmac.clone())
+                }
+                _ => { assert false }
+            }
+            assert state.broker.delegation_tokens.len() == if secret.len() == 0 { 0u64 } else { 1u64 }
+        }
+        assert macs[0].len() == 0
+        assert macs[1].len() == 32
+        assert !std.bytes.eq(macs[1], macs[2])
+    }
+}
