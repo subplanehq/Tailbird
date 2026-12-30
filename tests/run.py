@@ -24,7 +24,7 @@ TESTS = {  # name: server flags (None: the script starts its own), script, its f
     "without a disk, clean-ups": (None, "diskless_test.py", ["{kafka}", "{http}", "{folder}"], [
         "the_bucket_stays_small", "joined_batches_read_like_single_ones", "compacted_topics_keep_the_last_of_every_key", "an_old_server_cannot_go_on", "a_server_that_slept_through_everything_confirms_nothing"]),
     "one bucket, many servers": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], [
-        "every_server_takes_everything", "waiting_fetches_hear_at_once_everywhere", "partitions_are_spread_over_the_servers", "answers_keep_their_order", "the_web_side_is_the_same_everywhere", "schemas_and_shares_are_everywhere",
+        "every_server_takes_everything", "waiting_fetches_hear_at_once_everywhere", "partitions_are_spread_over_the_servers", "answers_keep_their_order", "the_web_side_is_the_same_everywhere", "schemas_and_shares_are_everywhere", "a_server_takes_nobody_before_it_knows_who_leads",
         "many_start_at_once_and_one_leads", "logins_and_rights_hold_on_every_server", "users_may_only_do_what_rules_allow", "strangers_get_little_memory", "strangers_get_nothing", "two_servers_with_one_number_are_refused",
         "the_client_suite_passes_through_a_follower", "followers_outlive_clean_ups", "large_sends_go_out_in_parts"]),
     "one bucket, takeovers": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], ["the_leader_dies_under_load", "a_silent_leader_is_replaced_and_follows"]),
