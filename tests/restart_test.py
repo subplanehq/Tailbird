@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """restart_test.py KAFKA_PORT HTTP_PORT FOLDER [SERVER]: kills and restarts servers and checks that nothing confirmed is lost."""
-import pathlib, resource, socket, subprocess, sys, time
+import pathlib, re, resource, socket, subprocess, sys, threading, time
 from e2e_kafka_test import *
 
-kafka, http, folder = int(sys.argv[1]), int(sys.argv[2]), pathlib.Path(sys.argv[3])
+kafka, web_port, folder = int(sys.argv[1]), int(sys.argv[2]), pathlib.Path(sys.argv[3])
 binary = sys.argv[4] if len(sys.argv) > 4 else pathlib.Path(__file__).resolve().parent.parent / "tailbird"
 
 started = []
@@ -14,7 +14,7 @@ class Server:
         limit = (lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))) if file_limit else None
         self.log = folder / f"{name}.log"
         # restore_signals=False: a write past the limit then fails, as on a full disk, instead of killing the server
-        self.process = subprocess.Popen([binary, "start", "--port", str(kafka), "--http-port", str(http), "--data-dir", folder / name, *flags],
+        self.process = subprocess.Popen([binary, "start", "--port", str(kafka), "--http-port", str(web_port), "--data-dir", folder / name, *flags],
                                         stdout=self.log.open("w"), stderr=subprocess.STDOUT, preexec_fn=limit, restore_signals=False)
         started.append(self.process)
         self.client = KafkaClient("127.0.0.1", kafka, 20)
@@ -46,8 +46,8 @@ class Server:
         assert part["error_code"] == 0, part
         return part["base_offset"]
 
-    def read(self, topic):
-        """Every (offset, value), and the producers of cancelled transactions."""
+    def read(self, topic, limit=1 << 30):
+        """Every (offset, value) until `limit`, and the producers of cancelled transactions."""
         out, cancelled = [], set()
         while True:
             body = encode_fetch_request(topic, 0, out[-1][0] + 1 if out else 0, max_wait_ms=0, max_bytes=8 << 20, partition_max_bytes=8 << 20)
@@ -59,6 +59,8 @@ class Server:
             if not new:
                 return out, cancelled
             out += new
+            if len(out) >= limit:
+                return out, cancelled
 
     def producer(self, name=None):
         r = self.ask(API_INIT_PRODUCER_ID, 4, encode_init_producer_id_request(name), parse_init_producer_id_response)
@@ -126,6 +128,30 @@ def large_batches_in_memory():
     s.stop()
 
 
+def senders_that_share_a_sync_all_get_answers():
+    s = Server("shared", "--durable")
+    s.create("t")
+    slowest = []
+
+    def sender():
+        c = object.__new__(Server)
+        c.client = KafkaClient("127.0.0.1", kafka, 20)
+        c.client.connect()
+        for _ in range(20):
+            start = time.monotonic()
+            c.send("t", b"x" * 6000)
+            slowest.append(time.monotonic() - start)
+        c.client.close()
+
+    threads = [threading.Thread(target=sender) for _ in range(12)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(slowest) == 240 and sorted(slowest)[-12] < 0.5, f"answers waited {sorted(slowest)[-12]:.2f} s for a sync that was over"
+    s.stop()
+
+
 def full_disk_confirms_nothing():
     s = Server("full", "--durable", file_limit=600_000)
     s.create("t")
@@ -144,6 +170,64 @@ def full_disk_confirms_nothing():
     s.stop()
 
 
+def many_senders_lose_nothing():
+    """The server is killed while many connections send, so some batches share the last sync."""
+    s = Server("many", "--durable")
+    s.create("t")
+    confirmed, stop = [set() for _ in range(40)], threading.Event()
+
+    def send(n):
+        c, i = KafkaClient("127.0.0.1", kafka, 20), 0
+        c.connect()
+        try:
+            while not stop.is_set():
+                value = b"%d %d " % (n, i) + b"m" * (20_000 if n % 4 == 0 else 100)
+                parts = parse_produce_response(c.request(API_PRODUCE, 9, encode_produce_request("t", 0, build_record_batch([(None, value)]))))[0]
+                assert parts[0]["error_code"] == 0
+                confirmed[n].add((parts[0]["base_offset"], value))
+                i += 1
+        except (KafkaTransportError, OSError):
+            pass  # killed: this one was not confirmed
+
+    threads = [threading.Thread(target=send, args=(n,)) for n in range(len(confirmed))]
+    for t in threads:
+        t.start()
+    time.sleep(1.5)
+    early = set().union(*confirmed)
+    assert early <= set(s.read("t", max(o for o, _ in early) + 1)[0]), "a confirmed message can't be read"
+    s.process.kill()
+    stop.set()
+    for t in threads:
+        t.join()
+    s.stop()
+    s = Server("many", "--durable")
+    all_confirmed = set().union(*confirmed)
+    assert len(all_confirmed) > 100 and all_confirmed <= set(s.read("t")[0]), "a confirmed message is lost"
+    s.stop()
+
+
+def deleted_messages_free_the_disk():
+    s = Server("space")
+
+    def used():
+        out = subprocess.run(["lsof", "-a", "-p", str(s.process.pid), "-d", "3-999", "-F", "tsn"], capture_output=True, text=True).stdout
+        return sum(int(size) for size in re.findall(r"^tREG\ns(\d+)\nn.*messages-", out, re.M))
+
+    s.create("keep")
+    s.send("keep", b"kept" * 1000)
+    batch, peak = build_record_batch([(None, b"x" * 1_000_000)]), 0
+    for topic in "abc":
+        s.create(topic)
+        for _ in range(80):
+            assert s.ask(API_PRODUCE, 9, encode_produce_request(topic, 0, batch), parse_produce_response)[0][0]["error_code"] == 0
+        peak = max(peak, used())
+        assert s.read(topic, 1)[0][0] == (0, b"x" * 1_000_000)
+        s.ask(API_DELETE_TOPICS, 5, encode_delete_topics_request([topic]), parse_delete_topics_response)
+    assert s.read("keep")[0] == [(0, b"kept" * 1000)]
+    assert 80e6 < peak < 220e6, f"{peak / 1e6:.0f} MB were in use for 80 MB of messages"
+    s.stop()
+
+
 def damage_is_refused():
     s = Server("damaged", "--durable")
     s.create("t")
@@ -153,21 +237,27 @@ def damage_is_refused():
     journal = folder / "damaged" / "journal.log"
     assert journal.stat().st_mode & 0o077 == 0, "others can read the logins in the journal"
     data = bytearray(journal.read_bytes())
-    data[len(data) // 2] ^= 1
+    data[len(data.rstrip(b"\0")) // 2] ^= 1  # zeros follow the entries, and aren't data
     journal.write_bytes(data)
     s = Server("damaged", "--durable")
     assert s.process.wait(10) == 1 and "damaged" in s.log.read_text() and journal.read_bytes() == data
 
 
-failed = 0
-for test in (everything_survives, created_topics_list_their_settings, large_batches_in_memory, full_disk_confirms_nothing, damage_is_refused):
-    try:
-        test()
-        print("ok:", test.__name__)
-    except Exception as e:
-        failed += 1
-        print("FAILED:", test.__name__, type(e).__name__, str(e)[:300])
-        for process in started:
-            process.kill()
-            process.wait()
-sys.exit(failed > 0)
+def run_tests(*tests):
+    failed = 0
+    for test in tests:
+        try:
+            test()
+            print("ok:", test.__name__)
+        except Exception as e:
+            failed += 1
+            print("FAILED:", test.__name__, type(e).__name__, str(e)[:300])
+            for process in started:
+                process.kill()
+                process.wait()
+    return failed > 0
+
+
+if __name__ == "__main__":
+    sys.exit(run_tests(everything_survives, created_topics_list_their_settings, large_batches_in_memory, senders_that_share_a_sync_all_get_answers, full_disk_confirms_nothing,
+                       many_senders_lose_nothing, deleted_messages_free_the_disk, damage_is_refused))

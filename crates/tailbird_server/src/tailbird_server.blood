@@ -6,19 +6,14 @@ pub struct ScramPending {
     pub server_first: str
 }
 
-pub struct DurableLog {
-    pub path: str
-    pub end: tailbird_wal.JournalEnd
-}
-
 pub struct ServerState {
     pub config: tailbird_types.ClusterConfig
     pub broker: tailbird_broker.BrokerEngine
     pub raft: tailbird_raft.MultiRaft
-    pub wal_disk: Option<DurableLog>
-    pub journal_pending: Vec<Vec<u8>>
-    pub l0_buf: tailbird_storage.L0Buffer
-    pub obj_store: tailbird_storage.MemoryObjectStore
+    pub log: MessageLog
+    pub log_writer: Option<LogWriter>
+    /// What the answer being made still needs from disk.
+    pub reads: Vec<DiskRead>
     pub admin: tailbird_features.AdminApi
     pub topic_ids: Map<tailbird_proto.Uuid, str>
     pub member_metadata: Map<str, Vec<u8>>
@@ -37,12 +32,6 @@ pub fn ServerState.new(config: tailbird_types.ClusterConfig) -> ServerState {
         heartbeat_interval_ticks: 1
     })
     let _ = raft.tick()
-    let l0_buf = tailbird_storage.L0Buffer.new(
-        1,
-        cfg.l0_flush_bytes,
-        cfg.l0_flush_ms.to_i64(),
-    )
-    let obj_store = tailbird_storage.MemoryObjectStore.new()
     let admin = tailbird_features.AdminApi.new()
     admin.cluster = tailbird_features.ClusterInfo {
         cluster_id: cfg.cluster_id.clone()
@@ -57,10 +46,9 @@ pub fn ServerState.new(config: tailbird_types.ClusterConfig) -> ServerState {
         config: cfg
         broker: broker
         raft: raft
-        wal_disk: .None
-        journal_pending: []
-        l0_buf: l0_buf
-        obj_store: obj_store
+        log: MessageLog.off()
+        log_writer: .None
+        reads: []
         admin: admin
         topic_ids: Map.new()
         member_metadata: Map.new()
@@ -152,7 +140,8 @@ fn journal_alter_configs_payload(cfg: tailbird_types.TopicConfig) -> Vec<u8> {
     w.into_vec()
 }
 
-fn journal_produce_payload(
+/// The journal entry of a batch is this and then the batch itself.
+fn journal_produce_head(
     topic: str,
     partition: i32,
     record_count: u32,
@@ -162,9 +151,9 @@ fn journal_produce_payload(
     base_timestamp: i64,
     max_timestamp: i64,
     is_txn: bool,
-    records_data: [u8],
+    records_len: u64,
 ) -> Vec<u8> {
-    let w = journal_header(5, 80 + topic.len() + records_data.len())
+    let w = journal_header(5, 80 + topic.len())
     w.write_string(topic)
     w.write_i32(partition)
     w.write_bool(is_txn)
@@ -174,7 +163,7 @@ fn journal_produce_payload(
     w.write_i32(base_sequence)
     w.write_i64(base_timestamp)
     w.write_i64(max_timestamp)
-    w.write_bytes(records_data)
+    w.write_i32(records_len.to_i32())
     w.into_vec()
 }
 
@@ -408,33 +397,8 @@ fn journal_end_txn_payload(tid: str, pid: i64, epoch: i16, committed: bool) -> V
 }
 
 pub fn journal_persist(mut state: ServerState, payload: Vec<u8>) {
-    if state.wal_disk is .None {
-        return
-    }
-    state.journal_pending.push(payload.clone())
-}
-
-pub fn ServerState.flush_journal(mut state: ServerState) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
-    if state.journal_pending.len() == 0 {
-        return
-    }
-    if state.wal_disk is .Some(log) {
-        let end = tailbird_wal.journal_append(log.path, log.end, state.journal_pending)?
-        state.wal_disk = .Some(DurableLog { path: log.path.clone(), end: end })
-    }
-    state.journal_pending.clear()
-}
-
-/// Saves what the last requests changed. If that fails, the process ends before anyone is told
-/// that their request worked: memory and disk no longer agree, and a restart reads the disk.
-fn save_or_stop(mut state: ServerState) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
-    try {
-        state.flush_journal()?
-    } catch {
-        err => {
-            std.sys.Stdio.eprintln("tailbird stopped: it could not save to disk: ${err}")
-            std.sys.Process.exit(1)
-        }
+    if state.log.durable {
+        state.log.queue(payload.clone(), [])
     }
 }
 
@@ -446,7 +410,7 @@ priv fn journal_refresh_produced_topic(mut state: ServerState, topic: str) {
 }
 
 @inline(never)
-priv fn replay_journal_payload(mut state: ServerState, payload: [u8]) -> bool fails { tailbird_proto.ProtoError } {
+priv fn replay_journal_payload(mut state: ServerState, payload: [u8], at: u64) -> bool fails { tailbird_proto.ProtoError } {
     let r = tailbird_proto.WireReader.new(payload)
     let magic = r.read_raw_vec(4)?
     if !std.bytes.eq(magic, JOURNAL_MAGIC) {
@@ -493,6 +457,12 @@ priv fn replay_journal_payload(mut state: ServerState, payload: [u8]) -> bool fa
         let base_timestamp = r.read_i64()?
         let max_timestamp = r.read_i64()?
         let records_data = r.read_bytes()?
+        state.broker.next_place = tailbird_types.BatchPlace {
+            file: 0
+            at: at + payload.len() - records_data.len()
+            len: records_data.len()
+            base_offset: if records_data.len() >= 8 { std.bytes.load_u64_be(records_data, 0).to_i64() } else { 0 }
+        }
         let res = state.broker.produce(
             topic,
             partition,
@@ -505,6 +475,7 @@ priv fn replay_journal_payload(mut state: ServerState, payload: [u8]) -> bool fa
             max_timestamp,
             is_txn,
         )
+        state.broker.next_place = tailbird_types.BatchPlace {}
         if res.error_code == tailbird_types.ERR_NONE {
             journal_refresh_produced_topic(mut state, topic)
         }
@@ -721,9 +692,9 @@ pub fn ServerState.open_durable(config: tailbird_types.ClusterConfig) -> ServerS
     let path = std.path.join(config.data_dir, tailbird_wal.JOURNAL_FILE)
     if !std.sys.Fs.exists(path)? {
         std.sys.Fs.make_dir_all(config.data_dir)?
-        let entries: Vec<Vec<u8>> = [journal_token_secret_payload(std.sys.Random.bytes(32)?)]
+        let entries: Vec<tailbird_wal.JournalEntry> = [tailbird_wal.JournalEntry { head: journal_token_secret_payload(std.sys.Random.bytes(32)?), body: [] }]
         for old in read_ring_log(config.data_dir)? {
-            entries.push(old.clone())
+            entries.push(tailbird_wal.JournalEntry { head: old.clone(), body: [] })
         }
         tailbird_wal.journal_create(config.data_dir, entries)?
     }
@@ -732,15 +703,12 @@ pub fn ServerState.open_durable(config: tailbird_types.ClusterConfig) -> ServerS
     defer tailbird_wal.JournalReader.close(move reader)
     while reader.next()? is .Some(payload) {
         let _ = try {
-            replay_journal_payload(mut state, payload)?
+            replay_journal_payload(mut state, payload, reader.end.lsn - payload.len())?
         } catch {
             tailbird_proto.ProtoError { .. } => false
         }
     }
-    state.wal_disk = .Some(DurableLog {
-        path: path
-        end: tailbird_wal.JournalEnd { lsn: reader.end.lsn, count: reader.end.count }
-    })
+    attach_journal(mut state, tailbird_wal.JournalWriter.after(reader)?)
     sync_admin(mut state)
     state
 }

@@ -265,7 +265,10 @@ pub struct ShareRecord {
     pub partition: i32,
     pub offset: i64,
     pub delivery_count: i32,
+    /// The batch that holds the message, unless `place` says where it is on disk.
     pub payload: Vec<u8>,
+    pub place: tailbird_types.BatchPlace = tailbird_types.BatchPlace {},
+    pub batch_offset: i64 = -1,
 }
 
 @derive(Eq, Show)
@@ -445,11 +448,17 @@ priv struct ShareRecordState {
     payload_idx: u64,
 }
 
+priv struct SharePayload {
+    raw: Vec<u8>,
+    place: tailbird_types.BatchPlace,
+    base_offset: i64,
+}
+
 priv struct SharePartitionState {
     next_discover_offset: i64,
     scan_idx: u64 = 0,
     records: Vec<ShareRecordState>,
-    payloads: Vec<Vec<u8>>,
+    payloads: Vec<SharePayload>,
 }
 
 priv struct SharePartitionEntry {
@@ -1164,6 +1173,8 @@ pub struct BrokerEngine {
     kip_groups: Map<str, KipGroup>,
     share_groups: Map<str, ShareGroup>,
     delegation_tokens: Vec<DelegationToken> = [],
+    /// Where the next batch passed to `produce` is on disk. The broker then keeps no copy of it.
+    pub next_place: tailbird_types.BatchPlace = tailbird_types.BatchPlace {},
     /// Signs delegation tokens. Whoever makes the broker sets it to random bytes.
     pub token_secret: Vec<u8> = [],
     next_token_seq: u64 = 0,
@@ -1442,6 +1453,24 @@ pub fn BrokerEngine.delete_topic(mut e: BrokerEngine, name: str) -> i16 {
         tailbird_types.ERR_NONE
     } else {
         tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION
+    }
+}
+
+/// Marks the files that some message is still in.
+pub fn BrokerEngine.mark_files(e: BrokerEngine, mut used: Vec<bool>) {
+    for ts in e.topics.values_view() {
+        for p in ts.partitions {
+            for b in p.batches {
+                if b.place.len > 0 { used[b.place.file.to_u64()] = true }
+            }
+        }
+    }
+    for sg in e.share_groups.values_view() {
+        for entry in sg.partitions {
+            for b in entry.state.payloads {
+                if b.place.len > 0 { used[b.place.file.to_u64()] = true }
+            }
+        }
     }
 }
 
@@ -2156,7 +2185,7 @@ priv fn prune_after_append(mut tstate: TopicState, pidx: u64) {
     while tstate.partitions[pidx].batches.len() > 1
         && tstate.partitions[pidx].total_bytes > limit
     {
-        let removed_len = tstate.partitions[pidx].batches[0].raw_bytes.len()
+        let removed_len = tstate.partitions[pidx].batches[0].size()
         tstate.partitions[pidx].batches.drop_front(1)
         tstate.partitions[pidx].total_bytes -= removed_len
         pruned = true
@@ -2171,6 +2200,15 @@ priv fn prune_after_append(mut tstate: TopicState, pidx: u64) {
     }
 }
 
+priv fn copy_batch(batch_bytes: [u8], base_offset: i64) -> Vec<u8> {
+    let raw: Vec<u8> = Vec.with_capacity_u8(batch_bytes.len())
+    raw.push_bytes(batch_bytes)
+    if raw.len() >= 8 {
+        raw.put_u64_be(0, base_offset.to_u64())
+    }
+    raw
+}
+
 @inline
 priv fn append_plain(
     mut tstate: TopicState,
@@ -2180,13 +2218,10 @@ priv fn append_plain(
     record_count: u32,
     base_ts: i64,
     max_ts: i64,
+    place: tailbird_types.BatchPlace,
 ) -> i64 {
-    let raw: Vec<u8> = Vec.with_capacity_u8(batch_bytes.len())
-    raw.push_bytes(batch_bytes)
-    if raw.len() >= 8 {
-        raw.put_u64_be(0, base_offset.to_u64())
-    }
-    let raw_len = raw.len()
+    let raw: Vec<u8> = if place.len > 0 { [] } else { copy_batch(batch_bytes, base_offset) }
+    let raw_len = if place.len > 0 { place.len } else { raw.len() }
     tstate.partitions[pidx].batches.push(tailbird_types.StoredBatch {
         base_offset,
         record_count,
@@ -2199,6 +2234,7 @@ priv fn append_plain(
         is_control: false,
         is_aborted: false,
         raw_bytes: raw,
+        place: place.starting(base_offset),
     })
     tstate.partitions[pidx].total_bytes += raw_len
     tstate.partitions[pidx].next_offset = base_offset + record_count.to_i64()
@@ -2221,13 +2257,10 @@ priv fn append_batch_and_prune(
     base_ts: i64,
     max_ts: i64,
     is_transactional: bool,
+    place: tailbird_types.BatchPlace,
 ) -> i64 {
-    let raw: Vec<u8> = Vec.with_capacity_u8(batch_bytes.len())
-    raw.push_bytes(batch_bytes)
-    if raw.len() >= 8 {
-        raw.put_u64_be(0, base_offset.to_u64())
-    }
-    let raw_len = raw.len()
+    let raw: Vec<u8> = if place.len > 0 { [] } else { copy_batch(batch_bytes, base_offset) }
+    let raw_len = if place.len > 0 { place.len } else { raw.len() }
     tstate.partitions[pidx].batches.push(tailbird_types.StoredBatch {
         base_offset,
         record_count,
@@ -2240,6 +2273,7 @@ priv fn append_batch_and_prune(
         is_control: false,
         is_aborted: false,
         raw_bytes: raw,
+        place: place.starting(base_offset),
     })
     tstate.partitions[pidx].total_bytes += raw_len
     tstate.partitions[pidx].next_offset = base_offset + record_count.to_i64()
@@ -2257,6 +2291,7 @@ priv fn produce_plain_in_topic(
     record_count: u32,
     base_ts: i64,
     max_ts: i64,
+    place: tailbird_types.BatchPlace,
 ) -> ProduceResult {
     if partition < 0 || partition >= tstate.config.partitions {
         return produce_error(tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION)
@@ -2275,6 +2310,7 @@ priv fn produce_plain_in_topic(
         record_count,
         base_ts,
         max_ts,
+        place,
     )
     ProduceResult {
         error_code: tailbird_types.ERR_NONE,
@@ -2321,6 +2357,7 @@ priv fn produce_in_topic(
     mut producer_epochs: Map<i64, i16>,
     producer_to_txn: Map<i64, str>,
     mut txn_by_id: Map<str, TxnState>,
+    place: tailbird_types.BatchPlace,
 ) -> ProduceResult {
     if partition < 0 || partition >= tstate.config.partitions {
         return produce_error(tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION)
@@ -2465,6 +2502,7 @@ priv fn produce_in_topic(
         base_ts,
         max_ts,
         is_transactional,
+        place,
     )
 
     ProduceResult {
@@ -2532,6 +2570,7 @@ priv fn produce_with_producer(
         mut producer_epochs,
         producer_to_txn,
         mut txn_by_id,
+        e.next_place,
     )
     std.mem.replace(mut e.producer_epochs, move producer_epochs)
     std.mem.replace(mut e.producer_to_txn, move producer_to_txn)
@@ -2571,7 +2610,7 @@ pub fn BrokerEngine.produce(
     }
     if producer_id < 0 && !is_transactional {
         let slots = e.topics.values_view_mut()
-        return produce_plain_in_topic(mut slots[tidx], partition, batch_bytes, record_count, base_ts, max_ts)
+        return produce_plain_in_topic(mut slots[tidx], partition, batch_bytes, record_count, base_ts, max_ts, e.next_place)
     }
     produce_with_producer(
         mut e,
@@ -2641,8 +2680,7 @@ priv fn fetch_topic_uncached(e: BrokerEngine, topic: str) -> Option<view TopicSt
 
 @inline
 priv fn clone_stored_batch(b: tailbird_types.StoredBatch) -> tailbird_types.StoredBatch {
-    let blen = b.raw_bytes.len()
-    let rb: Vec<u8> = Vec.with_capacity_u8(blen)
+    let rb: Vec<u8> = Vec.with_capacity_u8(b.raw_bytes.len())
     rb.push_bytes(b.raw_bytes)
     tailbird_types.StoredBatch {
         base_offset: b.base_offset,
@@ -2656,6 +2694,7 @@ priv fn clone_stored_batch(b: tailbird_types.StoredBatch) -> tailbird_types.Stor
         is_control: b.is_control,
         is_aborted: b.is_aborted,
         raw_bytes: rb,
+        place: b.place,
     }
 }
 
@@ -2681,11 +2720,11 @@ priv fn fetch_isolated(
             if b.is_control || b.is_aborted {
                 continue
             }
-            let blen = b.raw_bytes.len()
-            if blen > remaining {
+            let blen = b.size()
+            if blen > remaining && out.len() > 0 {
                 break
             }
-            remaining -= blen
+            remaining = remaining.saturating_sub(blen)
             out.push(clone_stored_batch(b))
         }
     }
@@ -2781,11 +2820,11 @@ pub fn BrokerEngine.fetch(
         } else {
             let remaining: u64 = max_bytes.to_u64()
             for b in p.batches[start_idx..] {
-                let blen = b.raw_bytes.len()
-                if blen > remaining {
+                let blen = b.size()
+                if blen > remaining && out.len() > 0 {
                     break
                 }
-                remaining -= blen
+                remaining = remaining.saturating_sub(blen)
                 out.push(clone_stored_batch(b))
             }
         }
@@ -2910,7 +2949,7 @@ priv fn delete_records_in_partition(mut ts: TopicState, partition: i32, before_o
         if start_idx > 0 {
             let removed: u64 = 0
             for i in 0..start_idx {
-                removed += ts.partitions[pidx].batches[i].raw_bytes.len()
+                removed += ts.partitions[pidx].batches[i].size()
             }
             ts.partitions[pidx].batches.drop_front(start_idx)
             ts.partitions[pidx].total_bytes -= removed
@@ -2968,7 +3007,7 @@ priv fn apply_retention_in_partition(mut ts: TopicState, partition: i32, now_ms:
                     }
                     write += 1
                 } else {
-                    removed += b.raw_bytes.len()
+                    removed += b.size()
                     dropped = true
                 }
                 read += 1
@@ -2984,7 +3023,7 @@ priv fn apply_retention_in_partition(mut ts: TopicState, partition: i32, now_ms:
         let batch_len = ts.partitions[pidx].batches.len()
         let drop_count: u64 = 0
         while ts.partitions[pidx].total_bytes > limit && drop_count + 1 < batch_len {
-            ts.partitions[pidx].total_bytes -= ts.partitions[pidx].batches[drop_count].raw_bytes.len()
+            ts.partitions[pidx].total_bytes -= ts.partitions[pidx].batches[drop_count].size()
             drop_count += 1
             dropped = true
         }
@@ -4549,6 +4588,7 @@ priv fn find_share_record_idx(records: Vec<ShareRecordState>, offset: i64) -> i6
 priv struct ShareAckOutcome {
     result: ShareAckResult,
     payload: Vec<u8>,
+    place: tailbird_types.BatchPlace = tailbird_types.BatchPlace {},
 }
 
 priv fn share_ack_error(code: i16, offset: i64) -> ShareAckOutcome {
@@ -4627,7 +4667,7 @@ priv fn share_fetch_discover(mut sp: SharePartitionState, pstate: PartitionState
                 sp.next_discover_offset
             }
             if inner_start < batch_end {
-                sp.payloads.push(b.raw_bytes.clone())
+                sp.payloads.push(SharePayload { raw: b.raw_bytes.clone(), place: b.place, base_offset: b.base_offset })
                 let pl_idx = sp.payloads.len() - 1
                 let off = inner_start
                 while off < batch_end {
@@ -4696,14 +4736,16 @@ priv fn share_fetch_apply(
             let dcount = sp.records[idx].delivery_count
             let pl_idx = sp.records[idx].payload_idx
             let payload = sp.payloads[pl_idx]
-            let copied: Vec<u8> = Vec.with_capacity(payload.len())
-            copied.push_bytes(payload)
+            let copied: Vec<u8> = Vec.with_capacity(payload.raw.len())
+            copied.push_bytes(payload.raw)
             out.push(ShareRecord {
                 topic: topic.clone(),
                 partition,
                 offset: off,
                 delivery_count: dcount,
                 payload: copied,
+                place: payload.place,
+                batch_offset: payload.base_offset,
             })
             emitted += 1
         }
@@ -4809,11 +4851,11 @@ priv fn share_ack_record(
             dead = true
         }
     }
+    let place = tailbird_types.BatchPlace {}
     let payload: Vec<u8> = if dead {
         let src = sp.payloads[sp.records[ridx].payload_idx]
-        let copied: Vec<u8> = Vec.with_capacity(src.len())
-        copied.push_bytes(src)
-        copied
+        place = src.place
+        src.raw.clone()
     } else {
         []
     }
@@ -4827,6 +4869,7 @@ priv fn share_ack_record(
             dlq_offset: -1,
         },
         payload,
+        place,
     }
 }
 
@@ -4892,7 +4935,9 @@ pub fn BrokerEngine.share_acknowledge(
         let dlq_offset: i64 = -1
         let dlq_err = ensure_dlq_topic(mut e, topic)
         if dlq_err == tailbird_types.ERR_NONE {
+            e.next_place = outcome.place
             let pr = e.produce(dlq_topic, 0, payload, 1, -1, -1, -1, 0, 0, false)
+            e.next_place = tailbird_types.BatchPlace {}
             if pr.error_code == tailbird_types.ERR_NONE {
                 dlq_offset = pr.base_offset
             }

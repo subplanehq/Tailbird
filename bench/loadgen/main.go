@@ -22,9 +22,8 @@ import (
 
 const (
 	partitions = 4
+	consumers  = 4
 	size       = 1024
-	// The committed results were measured with this limit, for every broker.
-	maxBatch = 100 << 10
 )
 
 var (
@@ -39,7 +38,7 @@ func client(opts ...kgo.Opt) *kgo.Client {
 	}
 	c, err := kgo.NewClient(append([]kgo.Opt{
 		kgo.SeedBrokers(*broker), kgo.RequiredAcks(a), kgo.DisableIdempotentWrite(),
-		kgo.ProducerBatchCompression(kgo.NoCompression()), kgo.ProducerBatchMaxBytes(maxBatch),
+		kgo.ProducerBatchCompression(kgo.NoCompression()),
 		kgo.RecordPartitioner(kgo.ManualPartitioner()), kgo.ProducerLinger(0),
 	}, opts...)...)
 	if err != nil {
@@ -162,8 +161,80 @@ func batched(topic string, n int) {
 	print("batched", time.Since(start).Seconds(), int64(n), nil)
 }
 
-// read: one consumer reads them all back and checks that each arrived once, in order.
+// read: consumers read them all back at the same time, each all of them. They only look at whole
+// batches: unpacking every message takes longer than any of the brokers needs to send it.
 func read(topic string, n int) {
+	clients := make([]*kgo.Client, consumers)
+	for i := range clients {
+		clients[i] = client()
+		defer clients[i].Close()
+	}
+	id := topicID(clients[0], topic)
+	var wg sync.WaitGroup
+	start := time.Now()
+	for _, c := range clients {
+		wg.Go(func() { fetch(c, topic, id, n) })
+	}
+	wg.Wait()
+	print("read", time.Since(start).Seconds(), int64(consumers*n), nil)
+}
+
+func topicID(c *kgo.Client, topic string) [16]byte {
+	req := kmsg.NewPtrMetadataRequest()
+	t := kmsg.NewMetadataRequestTopic()
+	t.Topic = kmsg.StringPtr(topic)
+	req.Topics = append(req.Topics, t)
+	res, err := req.RequestWith(context.Background(), c)
+	if err != nil {
+		log.Fatal(err)
+	}
+	return res.Topics[0].TopicID
+}
+
+// fetch reads n messages with the requests of an ordinary consumer, and checks that no offset is missing.
+func fetch(c *kgo.Client, topic string, id [16]byte, n int) {
+	next := [partitions]int64{}
+	for got := 0; got < n; {
+		req := kmsg.NewPtrFetchRequest()
+		req.MaxWaitMillis, req.MinBytes, req.MaxBytes, req.SessionEpoch = 5000, 1, 50<<20, -1
+		t := kmsg.NewFetchRequestTopic()
+		t.Topic, t.TopicID = topic, id
+		for i := range next {
+			p := kmsg.NewFetchRequestTopicPartition()
+			p.Partition, p.FetchOffset, p.PartitionMaxBytes = int32(i), next[i], 1<<20
+			t.Partitions = append(t.Partitions, p)
+		}
+		req.Topics = append(req.Topics, t)
+		res, err := req.RequestWith(context.Background(), c)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if res.ErrorCode != 0 || len(res.Topics) != 1 {
+			log.Fatalf("fetch: error %d, %d topics", res.ErrorCode, len(res.Topics))
+		}
+		for _, p := range res.Topics[0].Partitions {
+			if p.ErrorCode != 0 {
+				log.Fatalf("fetch partition %d: error %d", p.Partition, p.ErrorCode)
+			}
+			for b := p.RecordBatches; len(b) >= 61; { // a batch starts with its offset and length, and has its count at byte 57
+				size := 12 + int(binary.BigEndian.Uint32(b[8:]))
+				if size > len(b) {
+					break // the limit cut this one short
+				}
+				if first := int64(binary.BigEndian.Uint64(b)); first != next[p.Partition] {
+					log.Fatalf("partition %d: a batch starts at %d, not %d", p.Partition, first, next[p.Partition])
+				}
+				count := int(binary.BigEndian.Uint32(b[57:]))
+				next[p.Partition] += int64(count)
+				got += count
+				b = b[size:]
+			}
+		}
+	}
+}
+
+// consume reads n messages like an application, and checks that each arrived once, in order.
+func consume(topic string, n int) {
 	c := client(kgo.ConsumeTopics(topic), kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()))
 	defer c.Close()
 	next := [partitions]uint64{}
@@ -172,7 +243,7 @@ func read(topic string, n int) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	start, got := time.Now(), 0
+	got := 0
 	for got < n {
 		f := c.PollFetches(ctx)
 		if err := f.Err(); err != nil {
@@ -186,7 +257,6 @@ func read(topic string, n int) {
 			got++
 		})
 	}
-	print("read", time.Since(start).Seconds(), int64(got), nil)
 }
 
 func main() {
@@ -211,7 +281,7 @@ func main() {
 		batched("hold", *n)
 	case "warm": // the same loads, not to be counted
 		with("warm", func() { single("warm", 64, d) })
-		with("warm-bulk", func() { batched("warm-bulk", *n); read("warm-bulk", *n) })
+		with("warm-bulk", func() { batched("warm-bulk", *n); consume("warm-bulk", *n); read("warm-bulk", *n) })
 	case "run":
 		with("one", func() { single("one", 1, d) })
 		with("many", func() { single("many", 64, d) })

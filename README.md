@@ -21,8 +21,8 @@ send and read messages. There is no JVM, no second service to run and nothing
 to configure first. A web console, metrics and a schema registry are in the
 same program.
 
-It is an early preview that keeps messages in memory. Use it for development
-and tests, not for data you need to keep. [Status](#status) lists the limits.
+It is an early preview. Use it for development and tests, not for data you
+can't afford to lose. [Status](#status) lists the limits.
 
 ## Capabilities
 
@@ -78,17 +78,17 @@ To ask clients for a login, start it with
 
 ## What tailbird is not
 
-Not a cluster: it runs as one server with one copy of the data. Not durable
-storage yet. Not safe on an open network: there is no TLS and the HTTP side
+Not a cluster: it runs as one server with one copy of the data. Not safe on an open network: there is no TLS and the HTTP side
 has no login. No Kafka Connect and no Kafka Streams server parts.
 
 ## Status
 
 v0.1 is a preview. Known limits:
 
-- **By default nothing is saved.** A restart starts empty.
-- **`--durable` is new.** It syncs each write to `journal.log` in the data folder before confirming it. A restart brings back topics, messages, offsets, transactions, logins and access rules, but not schemas or the progress of share groups. If a write to disk fails, the server stops.
-- **`journal.log` only grows.** Deleting messages doesn't make it smaller, and a start reads all of it.
+- **By default a restart starts empty.** Messages are kept in files in the data folder, which the system deletes when the server stops.
+- **`--durable` is new.** It syncs each message to disk before confirming it. A restart brings back topics, messages, offsets, transactions, logins and access rules, but not schemas or the progress of share groups. If a write to disk fails, the server stops.
+- **`--durable` uses more CPU.** While a sync runs, the server's threads check for its end instead of sleeping, for up to 3 ms at a time.
+- **With `--durable`, `journal.log` only grows.** Deleting messages doesn't make it smaller, and a start reads all of it.
 - **Raft and object storage are written but not connected.** The server uses Raft with itself as the only member.
 
 The full tests run on macOS with Apple silicon. Linux builds start and work with

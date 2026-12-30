@@ -380,7 +380,10 @@ pub fn skip_tagged_fields(mut r: WireReader) -> () fails { ProtoError } {
 }
 
 pub struct WireWriter {
-    b: std.bytes.Bytes
+    pub b: std.bytes.Bytes
+    /// Bytes that belong in the message but are sent from elsewhere: before which byte of `b`, and
+    /// how many.
+    pub gaps: Vec<(u64, u64)> = []
 }
 
 pub fn WireWriter.new() -> WireWriter {
@@ -569,6 +572,12 @@ pub fn WireWriter.write_compact_nullable_bytes(mut w: WireWriter, data: Option<V
     } else {
         w.b.push_byte(0)
     }
+}
+
+/// The length of `len` bytes, and a gap for the bytes themselves.
+pub fn WireWriter.write_gap(mut w: WireWriter, len: u64, compact: bool) {
+    if compact { wire_push_uvarint32(mut w, (len + 1).to_u32()) } else { w.write_i32(len.to_i32()) }
+    w.gaps.push((w.b.len(), len))
 }
 
 @inline

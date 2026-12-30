@@ -2,6 +2,7 @@ Package {
     name: "tailbird_server"
     version: "0.1.0"
     entry: "tailbird_server.main"
+    ffi: .Some { value: Ffi { symbols: ["sched_yield"] } }
     deps: [
         Dep { name: "tailbird_types", source: .Path { path: "../tailbird_types" } }
         Dep { name: "tailbird_proto", source: .Path { path: "../tailbird_proto" } }

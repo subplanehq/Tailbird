@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Compares tailbird, Kafka and Redpanda in containers, in turns, and writes the medians to bench/results.json.
 Needs Docker with 6 cores and 6 GB, Go, and a Linux build of tailbird for the same processor. Takes about 6 minutes.
-Usage: bench/run.py TAILBIRD [ROUNDS]"""
+Usage: bench/run.py TAILBIRD [ROUNDS [SYSTEM...]]   with SYSTEMs, such as tailbird, only those run and nothing is written"""
 import collections, json, os, pathlib, statistics, subprocess, sys, tempfile, time
 
 here = pathlib.Path(__file__).resolve().parent
 binary, rounds = pathlib.Path(sys.argv[1]).resolve(), int(sys.argv[2]) if len(sys.argv) > 2 else 3
+only = sys.argv[3:]
 KAFKA, REDPANDA, BASE = "apache/kafka:4.4.0", "redpandadata/redpanda:v26.2.2", "debian:trixie-slim"
 IP, NET, SERVER, LOAD = "10.213.7.2", "tailbird-bench", "tailbird-bench-server", "tailbird-bench-load"
 LIMITS = ["--cpuset-cpus", "0,1", "--memory", "4g"]
@@ -72,6 +73,8 @@ try:
            "-v", f"{tmp.name}/loadgen:/loadgen:ro", BASE, "sleep", "infinity")
     for r in range(rounds):
         for system, (args, acks, messages) in SYSTEMS.items():
+            if only and system[1] not in only:
+                continue
             put = lambda key, value: runs[system, key].append(value)
             waiting = subprocess.Popen(["docker", "exec", LOAD, "/loadgen", "-broker", f"{IP}:9092", "wait"], stdout=subprocess.DEVNULL)
             time.sleep(0.3)
@@ -95,5 +98,5 @@ results = {"date": time.strftime("%Y-%m-%d"), "rounds": rounds, "kafka": KAFKA, 
 for ((group, system), key), v in runs.items():
     results[group].setdefault(system, {})[key] = float(f"{statistics.median(v):.4g}")
     print(f"{group:7} {system:9} {key:18}" + "".join(f"{x:14,.2f}" for x in v))
-if rounds > 1:
+if rounds > 1 and not only:
     (here / "results.json").write_text(json.dumps(results, indent=2) + "\n")

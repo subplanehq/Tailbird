@@ -564,6 +564,8 @@ pub struct FetchPartitionResponse {
     pub aborted_transactions: Option<Vec<FetchAbortedTransaction>> = .None
     pub preferred_read_replica: i32 = -1
     pub records: Option<Vec<u8>> = .None
+    /// If this isn't 0, the records are this many bytes that are sent from elsewhere.
+    pub gap: u64 = 0
 }
 
 @derive(Eq, Show)
@@ -662,7 +664,7 @@ pub fn FetchResponse.encode(resp: FetchResponse, mut w: WireWriter, version: i16
                 }
             }
             if version >= 11 { w.write_i32(p.preferred_read_replica) }
-            codec_write_nullable_bytes(mut w, p.records, flex)
+            if p.gap > 0 { w.write_gap(p.gap, flex) } else { codec_write_nullable_bytes(mut w, p.records, flex) }
             codec_write_tags(mut w, flex)
         }
         codec_write_tags(mut w, flex)
