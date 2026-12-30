@@ -80,14 +80,39 @@ priv fn take_writer(shared: std.sync.Shared<std.sync.Mutex<ServerState>>) -> Log
     std.sync.Shared.with_mutex(shared, { mut st => std.mem.take(mut st.log_writer) }) ?? LogWriter { journal: .None, saved: 0 }
 }
 
+/// Returns once everything queued so far is saved, in a cluster on most servers. False means that
+/// this server no longer leads, so nobody knows whether it will be.
+priv fn wait_saved(
+    shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    writer: std.sync.Shared<std.sync.Mutex<LogWriter>>,
+    board: std.sync.Shared<std.sync.Mutex<SaveBoard>>,
+) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let need = std.sync.Shared.with_mutex(shared, { mut st => (st.log.queued, st.log.lead, st.cluster is .Some(_)) })
+    if !need.2 {
+        let _ = save_up_to(shared, writer, need.0)
+        return true
+    }
+    if need.1 == 0 { return true }
+    while true {
+        let now = std.sync.Shared.with_mutex(board, { mut b => (b.saved, b.term) })
+        if now.1 != need.1 { return false }
+        if now.0 >= need.0 { return true }
+        let slept = try { std.tasks.sleep(std.time.millis(1))?; true } catch { std.tasks.Cancelled { .. } => false }
+        if !slept { return false }
+    }
+    false
+}
+
 pub fn handle_http_connection(
     move shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
     move writer: std.sync.Shared<std.sync.Mutex<LogWriter>>,
+    move board: std.sync.Shared<std.sync.Mutex<SaveBoard>>,
     raw_fd: i32,
     handshake: u64,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     let secure = Secure.new(handshake)
     defer std.sync.Shared.release_mutex(move writer)
+    defer std.sync.Shared.release_mutex(move board)
     let fd = std.os.from_raw(raw_fd)
     defer std.sync.Shared.release_mutex(move shared)
     defer std.sync.Shared.with_mutex(shared, { mut st => if st.admin.metrics.active_connections > 0 { st.admin.metrics.active_connections -= 1 } })
@@ -155,7 +180,7 @@ pub fn handle_http_connection(
             close_conn = true
         }
         if tx.len() > 0 {
-            save_up_to(shared, writer, std.sync.Shared.with_mutex(shared, { st => st.log.queued }))
+            if !wait_saved(shared, writer, board) { break }
             if !send_bytes(fd, mut secure, tx.view_of()) {
                 close_conn = true
             }
@@ -227,6 +252,7 @@ priv fn begin_secure(server: std.sync.Shared<std.sync.Mutex<Option<tls.TlsServer
 fn http_accept_loop(
     move shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
     move writer: std.sync.Shared<std.sync.Mutex<LogWriter>>,
+    move board: std.sync.Shared<std.sync.Mutex<SaveBoard>>,
     raw_listener: i32,
     move server: std.sync.Shared<std.sync.Mutex<Option<tls.TlsServer>>>,
 ) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
@@ -234,6 +260,7 @@ fn http_accept_loop(
     defer release_tls(move server)
     defer std.sync.Shared.release_mutex(move shared)
     defer std.sync.Shared.release_mutex(move writer)
+    defer std.sync.Shared.release_mutex(move board)
     defer std.sys.Net.close_quiet(move listener)
     let pending = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
     scope {
@@ -242,7 +269,7 @@ fn http_accept_loop(
             if raw < 0 { break }
             pending = reap_finished_tasks(move pending)
             let .Some(handshake) = begin_secure(server, raw) else { continue }
-            pending.push_linear(fork { handle_http_connection(shared.share(), writer.share(), raw, handshake) })
+            pending.push_linear(fork { handle_http_connection(shared.share(), writer.share(), board.share(), raw, handshake) })
         }
         pending.drain_with({ move t => std.tasks.Task.cancel(move t) })
     }
@@ -286,7 +313,8 @@ priv fn run_worker(n: u64, move links: Links, wakers: Vec<std.sys.Waker>) needs 
     }
 }
 
-pub fn serve_state(config: tailbird_types.ClusterConfig, move state: ServerState, server: std.sync.Shared<std.sync.Mutex<Option<tls.TlsServer>>>) -> () needs { Cpu, std.sys.Random, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+/// Serves for good. `config` says where to listen, and `cluster` is this server's part of one.
+pub fn serve_state(config: tailbird_types.ClusterConfig, move state: ServerState, move cluster: Option<Cluster>, server: std.sync.Shared<std.sync.Mutex<Option<tls.TlsServer>>>) -> () needs { Cpu, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     let options = std.sys.ListenOptions {}
     let kaddr = parse_bind_addr(config.host, config.kafka_port)?
     let haddr = parse_bind_addr(config.host, config.http_port)?
@@ -294,6 +322,20 @@ pub fn serve_state(config: tailbird_types.ClusterConfig, move state: ServerState
     errdefer std.sys.Net.close_quiet(move klistener)
     let hlistener = std.sys.Net.listen(haddr, options)?
     errdefer std.sys.Net.close_quiet(move hlistener)
+    let others: Vec<ClusterNode> = []
+    let craw: i32 = -1
+    if cluster is .Some(c) {
+        for n in c.nodes() {
+            if n.id != config.node_id {
+                others.push(n.clone())
+                continue
+            }
+            let clistener = std.sys.Net.listen(parse_bind_addr(config.host, n.cluster_port)?, options)?
+            errdefer std.sys.Net.close_quiet(move clistener)
+            std.sys.Net.set_nonblocking(clistener, true)?
+            craw = std.os.into_raw(move clistener)
+        }
+    }
     let require_auth = state.require_auth
     let count = std.num.clamp(std.tasks.Tasks.width(), 2, 16)
     let workers: Vec<Option<Worker>> = Vec.with_capacity(count)
@@ -315,23 +357,33 @@ pub fn serve_state(config: tailbird_types.ClusterConfig, move state: ServerState
     defer std.sync.Shared.release_mutex(move shared)
     let writer = std.sync.Shared.new_mutex(take_writer(shared))
     defer std.sync.Shared.release_mutex(move writer)
-    let inboxes = std.sync.Shared.new_mutex(Inboxes { waiting: waiting, workers: workers, saver: .Some(move save_poller) })
+    let inboxes = std.sync.Shared.new_mutex(Inboxes { waiting: waiting, workers: workers, saver: .Some(move save_poller), cluster: move cluster })
     defer std.sync.Shared.release_mutex(move inboxes)
     let board = std.sync.Shared.new_mutex(SaveBoard.new(count))
     defer std.sync.Shared.release_mutex(move board)
+    let dials = std.sync.Shared.new_mutex(Dials.new(others.len()))
+    defer std.sync.Shared.release_mutex(move dials)
     let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
     scope {
+        for n in 0..others.len() {
+            tasks.push_linear(fork { run_dialer(dials.share(), n, others[n].host, others[n].cluster_port, wakers) })
+        }
         for n in 0..count {
             tasks.push_linear(fork {
                 run_worker(n, Links { shared: shared.share(), writer: writer.share(), inboxes: inboxes.share(), board: board.share() }, wakers)
             })
         }
-        if durable { tasks.push_linear(fork {
+        if craw >= 0 { tasks.push_linear(fork {
+            let part = std.sync.Shared.with_mutex(inboxes, { mut b => (std.mem.take(mut b.cluster), std.mem.take(mut b.saver)) })
+            if part.0 is .Some(c) && part.1 is .Some(poller) {
+                run_cluster(move c, ClusterLinks { shared: shared.share(), board: board.share(), dials: dials.share() }, move poller, craw, wakers)
+            }
+        }) } else if durable { tasks.push_linear(fork {
             if std.sync.Shared.with_mutex(inboxes, { mut b => std.mem.take(mut b.saver) }) is .Some(poller) {
                 run_saver(shared.share(), writer.share(), board.share(), move poller, wakers)
             }
         }) }
-        tasks.push_linear(fork { http_accept_loop(shared.share(), writer.share(), hraw, server.share()) })
+        tasks.push_linear(fork { http_accept_loop(shared.share(), writer.share(), board.share(), hraw, server.share()) })
         kafka_accept_loop(shared, inboxes, wakers, kraw, server)
         tasks.drain_with({ move t => std.tasks.Task.cancel(move t) })
     }

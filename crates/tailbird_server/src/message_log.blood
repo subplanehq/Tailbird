@@ -18,6 +18,8 @@ pub struct MessageLog {
     at: u64
     /// How many entries were ever queued.
     pub queued: u64
+    /// In a cluster, the term in which this server leads and serves clients, or 0.
+    pub lead: u64 = 0
     pending: Vec<QueuedEntry>
 }
 

@@ -19,9 +19,11 @@ pub struct SaveBoard {
     busy: bool
     /// How many entries each worker needs saved for all its answers to go out, 0 if none waits.
     parked: Vec<u64>
+    /// In a cluster, the term in which this server leads. What it queued in another one may be gone.
+    term: u64 = 0
 }
 
-pub enum SaveTurn { Saved, Wait { wake: bool } }
+pub enum SaveTurn { Saved, Wait { wake: bool }, Lost }
 
 pub fn SaveBoard.new(workers: u64) -> SaveBoard {
     let parked: Vec<u64> = Vec.with_capacity(workers)
@@ -29,8 +31,9 @@ pub fn SaveBoard.new(workers: u64) -> SaveBoard {
     SaveBoard { saved: 0, waiting: 0, crowd: 0, sync_ns: 0, busy: false, parked: parked }
 }
 
-/// What a worker does with `count` answers that need the first `target` entries saved.
-fn SaveBoard.ask(mut b: SaveBoard, worker: u64, target: u64, count: u64) -> SaveTurn {
+/// What a worker does with `count` answers that need the first `target` entries of `term` saved.
+fn SaveBoard.ask(mut b: SaveBoard, worker: u64, target: u64, term: u64, count: u64) -> SaveTurn {
+    if target > 0 && term != b.term { return .Lost }
     if b.saved >= target { return .Saved }
     let first = b.waiting == 0
     b.waiting += count
@@ -40,16 +43,22 @@ fn SaveBoard.ask(mut b: SaveBoard, worker: u64, target: u64, count: u64) -> Save
 
 /// Notes that a sync for `count` answers is over, and returns the workers to wake.
 fn SaveBoard.done(mut b: SaveBoard, saved: u64, count: u64, took: u64) -> Vec<u64> {
-    b.saved = std.num.max(b.saved, saved)
     b.sync_ns = took
     b.crowd = count + b.waiting
     b.busy = false
+    b.release(saved, false)
+}
+
+/// Notes that the first `saved` entries are safe, or that whoever waits does so for nothing. Returns
+/// the workers to wake.
+fn SaveBoard.release(mut b: SaveBoard, saved: u64, all: bool) -> Vec<u64> {
+    b.saved = std.num.max(b.saved, saved)
     let out: Vec<u64> = []
     for i in 0..b.parked.len() {
         if b.parked[i] > 0 {
             out.push(i)
             // what came too late for this sync needs another wake after the next
-            if b.parked[i] <= b.saved { b.parked[i] = 0 }
+            if all || b.parked[i] <= b.saved { b.parked[i] = 0 }
         }
     }
     out
@@ -100,23 +109,37 @@ fn run_saver(
 
 test "a save board counts who waits, wakes the saver once, and wakes the workers that wait" {
     let b = SaveBoard.new(2)
-    assert match b.ask(0, 5, 3) { .Wait { wake } => wake, _ => false }
+    assert match b.ask(0, 5, 0, 3) { .Wait { wake } => wake, _ => false }
     // the saver knows already, and nobody else is expected
     b.crowd = 9
-    assert match b.ask(1, 6, 1) { .Wait { wake } => !wake, _ => false }
+    assert match b.ask(1, 6, 0, 1) { .Wait { wake } => !wake, _ => false }
     assert b.waiting == 4 && b.gather_ns() == MIN_GATHER_NS
     // the last one expected ends the wait
-    assert match b.ask(1, 7, 5) { .Wait { wake } => wake, _ => false }
+    assert match b.ask(1, 7, 0, 5) { .Wait { wake } => wake, _ => false }
     assert b.gather_ns() == 0
     b.busy = true
     b.waiting = 0
     // this one came too late for the sync that runs, so it waits for the next
-    assert match b.ask(0, 8, 2) { .Wait { wake } => !wake, _ => false }
+    assert match b.ask(0, 8, 0, 2) { .Wait { wake } => !wake, _ => false }
     assert b.done(7, 9, 400000) == [0, 1]
     assert b.waiting == 2 && b.crowd == 11 && b.gather_ns() == 200000
     // worker 0 still waits for entry 8, so the next sync has to wake it
     assert b.done(8, 2, 400000) == [0]
     assert b.done(9, 0, 400000) == []
-    assert match b.ask(0, 7, 1) { .Saved => true, _ => false }
-    assert match b.ask(0, 10, 1) { .Wait { .. } => true, _ => false }
+    assert match b.ask(0, 7, 0, 1) { .Saved => true, _ => false }
+    assert match b.ask(0, 10, 0, 1) { .Wait { .. } => true, _ => false }
+}
+
+test "answers from a term that is over are lost, and what needs nothing saved never is" {
+    let b = SaveBoard.new(2)
+    b.term = 4
+    assert match b.ask(1, 5, 4, 1) { .Wait { wake } => wake, _ => false }
+    b.term = 0
+    assert b.release(3, true) == [1]
+    b.term = 6
+    b.saved = 9
+    // entry 5 is safe now, but it may be another one than the leader of term 4 wrote
+    assert b.ask(1, 5, 4, 1) is .Lost
+    assert b.ask(1, 5, 6, 1) is .Saved
+    assert b.ask(1, 0, 0, 1) is .Saved
 }

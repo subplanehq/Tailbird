@@ -15,12 +15,16 @@ pub linear struct JournalReader {
     priv size: u64
     /// The end of the last entry read.
     pub end: JournalEnd
+    /// The term of the last entry read.
+    pub term: u64
 }
 
 /// One entry to save, in two parts, so that a message is not copied just to be put after its header.
 pub struct JournalEntry {
     pub head: Vec<u8>
     pub body: Vec<u8>
+    /// With several servers, the term of the leader that made it.
+    pub term: u64 = 1
 }
 
 /// Adds entries to the end of a journal. The file stays open until the process ends.
@@ -64,7 +68,7 @@ priv fn journal_put(fd: std.os.Fd, path: str, end: JournalEnd, mut zeroed: Zeroe
     let index = end.count
     for e in entries {
         let crc = crc32c_from(crc32c(e.head), e.body)
-        put_header(mut b, e.head.len() + e.body.len(), crc, 1, 1, index, at + b.len(), end.lsn)
+        put_header(mut b, e.head.len() + e.body.len(), crc, 1, e.term, index, at + b.len(), end.lsn)
         b.push_bytes(e.head)
         index += 1
         if e.body.len() < DIRECT_WRITE {
@@ -118,6 +122,16 @@ pub fn JournalWriter.save(mut w: JournalWriter, entries: Vec<JournalEntry>) need
     w.end = journal_put(fd, w.path, w.end, mut w.zeroed, entries)?
 }
 
+/// Cuts off everything after `end`, the end of an entry. Returns once that is safely on disk.
+pub fn JournalWriter.cut(mut w: JournalWriter, end: JournalEnd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(w.fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    std.sys.Fs.truncate(fd, end.lsn)?
+    std.sys.Fs.sync(fd, .Stable)?
+    w.zeroed = Zeroed { end: end.lsn, step: MIN_ZEROS }
+    w.end = JournalEnd { lsn: end.lsn, count: end.count }
+}
+
 /// Makes the journal in `dir` with these first entries. It is there complete or not at all.
 pub fn journal_create(dir: str, entries: Vec<JournalEntry>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = std.path.join(dir, JOURNAL_FILE)
@@ -134,11 +148,11 @@ pub fn JournalReader.open(path: str) -> JournalReader needs { std.sys.Fs } fails
     let fd = std.sys.Fs.open(path, .ReadWrite)?
     errdefer std.sys.Fs.close_quiet(move fd)
     let size = std.sys.Fs.size(fd)?
-    JournalReader { fd, path: path.clone(), size, end: JournalEnd { lsn: 0, count: 0 } }
+    JournalReader { fd, path: path.clone(), size, end: JournalEnd { lsn: 0, count: 0 }, term: 0 }
 }
 
 pub fn JournalReader.close(move r: JournalReader) needs { std.sys.Fs } {
-    let JournalReader { fd, path: _, size: _, end: _ } = move r
+    let JournalReader { fd, path: _, size: _, end: _, term: _ } = move r
     std.sys.Fs.close_quiet(move fd)
 }
 
@@ -167,6 +181,7 @@ pub fn JournalReader.next(mut r: JournalReader) -> Option<Vec<u8>> needs { std.s
             let body = journal_read(r, pos + HDR_LEN, len)?
             if crc32c(body.view_of()) == std.bytes.load_u32_le(h.view_of(), 8) {
                 r.end = JournalEnd { lsn: pos + HDR_LEN + len, count: r.end.count + 1 }
+                r.term = std.bytes.load_u64_le(h.view_of(), 16)
                 return .Some(std.bytes.Bytes.into_vec(move body))
             }
         }
@@ -307,5 +322,30 @@ test "journal refuses damage to confirmed entries and leaves the file alone" {
         }
         assert refused
         assert std.bytes.eq(std.sys.Fs.read(path)?, bad)
+    }
+}
+
+test "journal keeps terms and goes on after a cut" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tailbirdjournalcut")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), JOURNAL_FILE)
+        journal_create(td.path(), [])?
+        let r = JournalReader.open(path)?
+        defer JournalReader.close(move r)
+        assert r.next()? is .None
+        let w = JournalWriter.after(r)?
+        defer std.sys.Fs.close_quiet(std.os.from_raw(w.fd))
+        w.save([JournalEntry { head: b"kept", body: [], term: 3 }])?
+        let kept = JournalEnd { lsn: w.end.lsn, count: w.end.count }
+        w.save([JournalEntry { head: b"cut", body: t_fill(1, 100000), term: 3 }, JournalEntry { head: b"cut too", body: [], term: 4 }])?
+        w.cut(kept)?
+        assert w.end() == kept.lsn
+        w.save([JournalEntry { head: b"new", body: [], term: 7 }])?
+        let again = JournalReader.open(path)?
+        defer JournalReader.close(move again)
+        assert std.bytes.eq(again.next()? ?? [], b"kept") && again.term == 3
+        assert std.bytes.eq(again.next()? ?? [], b"new") && again.term == 7
+        assert again.next()? is .None
     }
 }

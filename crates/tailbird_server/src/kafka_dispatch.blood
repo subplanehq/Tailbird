@@ -81,6 +81,18 @@ pub struct PreparedKafkaFrame {
     pub fast: FastPreparedFrame
 }
 
+const ERR_LEADER_NOT_AVAILABLE: i16 = 5
+const ERR_COORDINATOR_NOT_AVAILABLE: i16 = 15
+
+/// Whether a server that doesn't lead can answer this too.
+fn any_server_answers(p: PreparedKafkaFrame) -> bool {
+    if p.fallback is .Some(_) { return true }
+    let .Some(req) = p.request else { return false }
+    let key = req.header.api_key
+    key == tailbird_proto.API_API_VERSIONS || key == tailbird_proto.API_SASL_HANDSHAKE || key == tailbird_proto.API_SASL_AUTHENTICATE
+        || key == tailbird_proto.API_METADATA || key == tailbird_proto.API_FIND_COORDINATOR || key == tailbird_proto.API_DESCRIBE_CLUSTER
+}
+
 struct AclContext {
     enabled: bool
     principal: str
@@ -658,12 +670,12 @@ fn metadata_partitions(state: ServerState, desc: tailbird_broker.TopicDescriptio
     let parts: Vec<tailbird_proto.MetadataResponsePartition> = Vec.with_capacity(desc.partitions.len())
     for p in desc.partitions {
         parts.push(tailbird_proto.MetadataResponsePartition {
-            error_code: tailbird_types.ERR_NONE
+            error_code: if state.leader_id() < 0 { ERR_LEADER_NOT_AVAILABLE } else { tailbird_types.ERR_NONE }
             partition_index: p.partition
-            leader_id: state.config.node_id
+            leader_id: state.leader_id()
             leader_epoch: 0
-            replica_nodes: [state.config.node_id]
-            isr_nodes: [state.config.node_id]
+            replica_nodes: state.server_ids()
+            isr_nodes: state.server_ids()
             offline_replicas: []
         })
     }
@@ -709,7 +721,14 @@ fn handle_metadata(mut state: ServerState, mreq: tailbird_proto.MetadataRequest)
                     && state.config.auto_create_topics
                     && !name.trim().is_empty()
                 {
-                    desc = metadata_auto_create_topic(mut state, name)
+                    if state.serves() {
+                        desc = metadata_auto_create_topic(mut state, name)
+                    } else {
+                        state.want_topic(name)
+                        desc.error_code = ERR_LEADER_NOT_AVAILABLE
+                    }
+                } else if desc.error_code == tailbird_types.ERR_UNKNOWN_TOPIC_OR_PARTITION && !state.up_to_date() {
+                    desc.error_code = ERR_LEADER_NOT_AVAILABLE
                 }
                 topics.push(tailbird_proto.MetadataResponseTopic {
                     error_code: desc.error_code
@@ -732,19 +751,15 @@ fn handle_metadata(mut state: ServerState, mreq: tailbird_proto.MetadataRequest)
             }
         }
     }
-    let brokers: Vec<tailbird_proto.MetadataResponseBroker> = [
-        tailbird_proto.MetadataResponseBroker {
-            node_id: state.config.node_id
-            host: state.config.host.clone()
-            port: state.config.kafka_port
-            rack: broker_rack(state.config)
-        }
-    ]
+    let brokers: Vec<tailbird_proto.MetadataResponseBroker> = []
+    for n in state.servers() {
+        brokers.push(tailbird_proto.MetadataResponseBroker { node_id: n.id, host: n.host.clone(), port: n.kafka_port, rack: broker_rack(state.config) })
+    }
     tailbird_proto.MetadataResponse {
         throttle_time_ms: 0
         brokers: brokers
         cluster_id: .Some(state.config.cluster_id.clone())
-        controller_id: state.config.node_id
+        controller_id: state.leader_id()
         topics: topics
         cluster_authorized_operations: UNKNOWN_AUTHORIZED_OPS
     }
@@ -1655,24 +1670,27 @@ fn handle_offset_fetch(mut state: ServerState, freq: tailbird_proto.OffsetFetchR
 }
 
 fn handle_find_coordinator(state: ServerState, freq: tailbird_proto.FindCoordinatorRequest) -> tailbird_proto.FindCoordinatorResponse {
+    let leader = ClusterNode { id: -1, host: "", kafka_port: -1, cluster_port: 0 }
+    for n in state.servers() { if n.id == state.leader_id() { leader = n.clone() } }
+    let error: i16 = if leader.id < 0 { ERR_COORDINATOR_NOT_AVAILABLE } else { tailbird_types.ERR_NONE }
     let coordinators: Vec<tailbird_proto.Coordinator> = []
     for k in freq.coordinator_keys {
         coordinators.push(tailbird_proto.Coordinator {
             key: k.clone()
-            node_id: state.config.node_id
-            host: state.config.host.clone()
-            port: state.config.kafka_port
-            error_code: tailbird_types.ERR_NONE
+            node_id: leader.id
+            host: leader.host.clone()
+            port: leader.kafka_port
+            error_code: error
             error_message: .None
         })
     }
     tailbird_proto.FindCoordinatorResponse {
         throttle_time_ms: 0
-        error_code: tailbird_types.ERR_NONE
+        error_code: error
         error_message: .None
-        node_id: state.config.node_id
-        host: state.config.host.clone()
-        port: state.config.kafka_port
+        node_id: leader.id
+        host: leader.host.clone()
+        port: leader.kafka_port
         coordinators: coordinators
     }
 }
@@ -3009,21 +3027,17 @@ fn handle_describe_cluster(
     state: ServerState,
     dreq: tailbird_proto.DescribeClusterRequest,
 ) -> tailbird_proto.DescribeClusterResponse {
-    let brokers: Vec<tailbird_proto.DescribeClusterBroker> = [
-        tailbird_proto.DescribeClusterBroker {
-            broker_id: state.config.node_id
-            host: state.config.host.clone()
-            port: state.config.kafka_port
-            rack: broker_rack(state.config)
-        }
-    ]
+    let brokers: Vec<tailbird_proto.DescribeClusterBroker> = []
+    for n in state.servers() {
+        brokers.push(tailbird_proto.DescribeClusterBroker { broker_id: n.id, host: n.host.clone(), port: n.kafka_port, rack: broker_rack(state.config) })
+    }
     tailbird_proto.DescribeClusterResponse {
         throttle_time_ms: 0
         error_code: tailbird_types.ERR_NONE
         error_message: .None
         endpoint_type: dreq.endpoint_type
         cluster_id: state.config.cluster_id.clone()
-        controller_id: state.config.node_id
+        controller_id: state.leader_id()
         brokers: brokers
         cluster_authorized_operations: UNKNOWN_AUTHORIZED_OPS
     }
@@ -3324,10 +3338,10 @@ fn describe_topic_partitions_topics(
             parts.push(tailbird_proto.DescribeTopicPartitionsPartitionResponse {
                 error_code: tailbird_types.ERR_NONE
                 partition_index: p.partition
-                leader_id: state.config.node_id
+                leader_id: state.leader_id()
                 leader_epoch: 0
-                replica_nodes: [state.config.node_id]
-                isr_nodes: [state.config.node_id]
+                replica_nodes: state.server_ids()
+                isr_nodes: state.server_ids()
                 eligible_leader_replicas: .Some([])
                 last_known_elr: .Some([])
                 offline_replicas: []
@@ -3485,7 +3499,7 @@ fn describe_quorum_topic(
     node_id: i32,
     leader_epoch: i32,
     high_watermark: i64,
-    voter: tailbird_proto.ReplicaState,
+    voters: Vec<tailbird_proto.ReplicaState>,
     t: tailbird_proto.DescribeQuorumRequestTopic,
 ) -> tailbird_proto.DescribeQuorumResponseTopic {
     let partitions: Vec<tailbird_proto.DescribeQuorumResponsePartition> = Vec.with_capacity(t.partitions.len())
@@ -3497,7 +3511,7 @@ fn describe_quorum_topic(
             leader_id: node_id
             leader_epoch: leader_epoch
             high_watermark: high_watermark
-            current_voters: [voter]
+            current_voters: voters.clone()
             observers: []
         })
     }
@@ -3512,42 +3526,39 @@ fn handle_describe_quorum(
     qreq: tailbird_proto.DescribeQuorumRequest,
 ) -> tailbird_proto.DescribeQuorumResponse {
     let node_id: i32 = state.config.node_id
-    let term_u64: u64 = state.raft.current_term_of(0) ?? 1
+    let term_u64: u64 = if state.cluster is .Some(v) { v.term } else { state.raft.current_term_of(0) ?? 1 }
     let leader_epoch: i32 = if term_u64 > 2147483647u64 {
         2147483647
     } else {
         term_u64.to_i32()
     }
-    let high_watermark: i64 = if state.raft.groups.get_view(0) is .Some(node) {
+    let high_watermark: i64 = if state.cluster is .Some(_) {
+        state.log.queued.to_i64()
+    } else if state.raft.groups.get_view(0) is .Some(node) {
         node.commit_index.to_i64()
     } else {
         0
     }
-    let last_index_u64: u64 = state.raft.last_index_of(0) ?? 0
-    let voter = tailbird_proto.ReplicaState {
-        replica_id: node_id
+    let last_index_u64: u64 = if state.cluster is .Some(_) { state.log.queued } else { state.raft.last_index_of(0) ?? 0 }
+    let voters: Vec<tailbird_proto.ReplicaState> = []
+    for id in state.server_ids() { voters.push(tailbird_proto.ReplicaState {
+        replica_id: id
         replica_directory_id: tailbird_proto.Uuid.zero()
         log_end_offset: last_index_u64.to_i64()
         last_fetch_timestamp: -1
         last_caught_up_timestamp: -1
-    }
+    }) }
     let topics: Vec<tailbird_proto.DescribeQuorumResponseTopic> = Vec.with_capacity(qreq.topics.len())
     for t in qreq.topics {
-        topics.push(describe_quorum_topic(node_id, leader_epoch, high_watermark, voter, t))
+        topics.push(describe_quorum_topic(node_id, leader_epoch, high_watermark, voters, t))
     }
-    let listeners: Vec<tailbird_proto.DescribeQuorumListener> = [
-        tailbird_proto.DescribeQuorumListener {
-            name: "PLAINTEXT"
-            host: state.config.host.clone()
-            port: state.config.kafka_port.to_u32()
-        }
-    ]
-    let nodes: Vec<tailbird_proto.DescribeQuorumNode> = [
-        tailbird_proto.DescribeQuorumNode {
-            node_id: node_id
-            listeners: listeners
-        }
-    ]
+    let nodes: Vec<tailbird_proto.DescribeQuorumNode> = []
+    for n in state.servers() {
+        nodes.push(tailbird_proto.DescribeQuorumNode {
+            node_id: n.id
+            listeners: [tailbird_proto.DescribeQuorumListener { name: "PLAINTEXT", host: n.host.clone(), port: n.kafka_port.to_u32() }]
+        })
+    }
     tailbird_proto.DescribeQuorumResponse {
         error_code: tailbird_types.ERR_NONE
         error_message: .None
@@ -4369,7 +4380,8 @@ fn handle_add_raft_voter(
     mut state: ServerState,
     rreq: tailbird_proto.AddRaftVoterRequest,
 ) -> tailbird_proto.AddRaftVoterResponse {
-    let err_code: i16 = tailbird_types.ERR_NONE
+    // the servers of a cluster are fixed when it starts
+    let err_code: i16 = if state.cluster is .Some(_) { tailbird_types.ERR_INVALID_REQUEST } else { tailbird_types.ERR_NONE }
     if rreq.cluster_id is .Some(cid) {
         if cid != state.config.cluster_id {
             err_code = ERR_INCONSISTENT_CLUSTER_ID
@@ -4400,7 +4412,8 @@ fn handle_remove_raft_voter(
     mut state: ServerState,
     rreq: tailbird_proto.RemoveRaftVoterRequest,
 ) -> tailbird_proto.RemoveRaftVoterResponse {
-    let err_code: i16 = tailbird_types.ERR_NONE
+    // the servers of a cluster are fixed when it starts
+    let err_code: i16 = if state.cluster is .Some(_) { tailbird_types.ERR_INVALID_REQUEST } else { tailbird_types.ERR_NONE }
     if rreq.cluster_id is .Some(cid) {
         if cid != state.config.cluster_id {
             err_code = ERR_INCONSISTENT_CLUSTER_ID
