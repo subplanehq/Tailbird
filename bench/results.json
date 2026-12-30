@@ -1,0 +1,33 @@
+{
+  "date": "2026-12-30",
+  "rounds": 3,
+  "system": "Darwin arm64",
+  "cores": 10,
+  "program_mb": 2.13,
+  "memory": {
+    "ready_ms": 4.407,
+    "idle_mb": 2.884,
+    "single-1_per_s": 20050.0,
+    "single-1_p50_ms": 0.045,
+    "single-1_p99_ms": 0.1,
+    "single-64_per_s": 84090.0,
+    "single-64_p50_ms": 0.673,
+    "single-64_p99_ms": 2.898,
+    "batched_per_s": 775700.0,
+    "read_per_s": 1684000.0,
+    "loaded_mb": 154.9
+  },
+  "durable": {
+    "ready_ms": 75.01,
+    "idle_mb": 5.226,
+    "single-1_per_s": 140.5,
+    "single-1_p50_ms": 6.959,
+    "single-1_p99_ms": 12.07,
+    "single-64_per_s": 165.9,
+    "single-64_p50_ms": 18.87,
+    "single-64_p99_ms": 2824.0,
+    "batched_per_s": 15850.0,
+    "read_per_s": 823200.0,
+    "loaded_mb": 160.6
+  }
+}

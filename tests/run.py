@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Runs the tests that need a server against ./tailbird, side by side, each on its own server and empty folder."""
+import concurrent.futures, pathlib, socket, subprocess, sys, tempfile, time
+
+here = pathlib.Path(__file__).resolve().parent
+TESTS = {  # name: server flags, script, its flags
+    "clients, in memory": ([], "e2e_kafka_test.py", ["--kafka-port", "{kafka}", "--http-port", "{http}"]),
+    "clients, durable": (["--durable"], "e2e_kafka_test.py", ["--kafka-port", "{kafka}", "--http-port", "{http}"]),
+    "HTTP fuzzing": ([], "http_fuzz_bench.py", ["--port", "{http}", "--mode", "fuzz"]),
+    "Kafka fuzzing": ([], "kafka_fuzz_bench.py", ["--port", "{kafka}", "--mode", "fuzz"]),
+    "compression and admin": ([], "kafka_fuzz_bench.py", ["--port", "{kafka}", "--mode", "interop"]),
+}
+
+
+def free_ports(n):
+    socks = [socket.socket() for _ in range(n)]
+    for s in socks:
+        s.bind(("127.0.0.1", 0))
+    ports = [s.getsockname()[1] for s in socks]
+    for s in socks:
+        s.close()
+    return ports
+
+
+def answers(port):
+    try:
+        socket.create_connection(("127.0.0.1", port), 1).close()
+        return True
+    except OSError:
+        return False
+
+
+def run(test, kafka, http, folder):
+    flags, script, args = test
+    log = folder / "server.log"
+    with log.open("w") as out:
+        server = subprocess.Popen([here.parent / "tailbird", "start", "--port", str(kafka), "--http-port", str(http),
+                                   "--data-dir", folder / "data", *flags], stdout=out, stderr=out)
+    try:
+        for _ in range(200):
+            if server.poll() is not None or (answers(kafka) and answers(http)):
+                break
+            time.sleep(0.05)
+        args = [a.format(kafka=kafka, http=http) for a in args]
+        r = subprocess.run([sys.executable, "-B", here / script, *args], capture_output=True, text=True, timeout=300)
+        alive = server.poll() is None
+        return r.returncode == 0 and alive, r.stdout + r.stderr + ("" if alive else "\nthe server stopped:\n" + log.read_text())
+    finally:
+        server.kill()
+        server.wait()
+
+
+with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor() as pool:
+    ports, jobs = free_ports(2 * len(TESTS)), {}
+    for i, (name, test) in enumerate(TESTS.items()):
+        folder = pathlib.Path(tmp, str(i))
+        folder.mkdir()
+        jobs[name] = pool.submit(run, test, *ports[2 * i:2 * i + 2], folder)
+    failed = False
+    for name, job in jobs.items():
+        ok, output = job.result()
+        print(f"{'ok' if ok else 'FAILED'}: {name}" + ("" if ok else "\n" + output))
+        failed |= not ok
+sys.exit(failed)
