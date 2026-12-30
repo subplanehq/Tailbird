@@ -7,6 +7,7 @@ class Bucket:
     def __init__(self, port=0):
         self.objects, self.lock, self.log = {}, threading.Lock(), []
         self.delay = 0  # seconds that every request takes
+        self.rate = 0  # bytes per second that one connection gets, 0 for no limit
         self.down = False  # answer 503 to everything
         self.lose = 0  # how many of the next writes go through without their answer
         store = self
@@ -41,6 +42,8 @@ class Bucket:
                 store.log.append((self.command, key, len(body)))
                 if store.delay:
                     time.sleep(store.delay)
+                if store.rate:
+                    time.sleep(len(body) / store.rate)
                 if store.down:
                     return self.refuse(503, "SlowDown")
                 if "AWS4-HMAC-SHA256 Credential=test/" not in self.headers.get("Authorization", ""):
@@ -66,9 +69,10 @@ class Bucket:
                 if data is None:
                     return self.refuse(404, "NoSuchKey")
                 span = re.fullmatch(r"bytes=(\d+)-(\d+)", self.headers.get("Range", ""))
-                if span:
-                    return self.answer(206, data[int(span[1]):int(span[2]) + 1])
-                self.answer(200, data)
+                part = data[int(span[1]):int(span[2]) + 1] if span else data
+                if store.rate:
+                    time.sleep(len(part) / store.rate)
+                self.answer(206 if span else 200, part)
 
             do_GET = do_PUT = do_DELETE = do_HEAD = handle_one
 

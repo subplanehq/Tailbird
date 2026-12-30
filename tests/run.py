@@ -25,9 +25,10 @@ TESTS = {  # name: server flags (None: the script starts its own), script, its f
     "one bucket, many servers": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], [
         "every_server_takes_everything", "partitions_are_spread_over_the_servers", "answers_keep_their_order", "the_web_side_is_the_same_everywhere",
         "many_start_at_once_and_one_leads", "logins_and_rights_hold_on_every_server", "strangers_get_nothing", "two_servers_with_one_number_are_refused",
-        "the_client_suite_passes_through_a_follower", "followers_outlive_clean_ups"]),
+        "the_client_suite_passes_through_a_follower", "followers_outlive_clean_ups", "large_sends_go_out_in_parts"]),
     "one bucket, takeovers": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], ["the_leader_dies_under_load", "a_silent_leader_is_replaced_and_follows"]),
-    "one bucket, outages": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], ["an_outage_of_the_store_passes"]),
+    "one bucket, outages": (None, "many_servers_test.py", ["{kafka}", "{http}", "{folder}"], ["an_outage_of_the_store_passes", "a_server_waits_for_a_store_that_is_not_ready"]),
+    "one bucket, crashes at random": (None, "chaos.py", ["8", "3", "{folder}", str(here.parent / "tailbird")]),
     "several servers": (None, "cluster_test.py", ["{kafka}", "{http}", "{folder}"]),
 }
 

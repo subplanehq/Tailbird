@@ -3342,6 +3342,7 @@ fn describe_topic_partitions_page(
 @inline(never)
 fn describe_topic_partitions_topics(
     state: ServerState,
+    zone: str,
     page_topics: Vec<tailbird_broker.TopicDescription>,
 ) -> Vec<tailbird_proto.DescribeTopicPartitionsTopicResponse> {
     let topics: Vec<tailbird_proto.DescribeTopicPartitionsTopicResponse> = Vec.with_capacity(page_topics.len())
@@ -3352,7 +3353,7 @@ fn describe_topic_partitions_topics(
             parts.push(tailbird_proto.DescribeTopicPartitionsPartitionResponse {
                 error_code: tailbird_types.ERR_NONE
                 partition_index: p.partition
-                leader_id: state.leader_id()
+                leader_id: state.partition_home(name, p.partition, zone)
                 leader_epoch: 0
                 replica_nodes: state.server_ids()
                 isr_nodes: state.server_ids()
@@ -3376,6 +3377,7 @@ fn describe_topic_partitions_topics(
 fn handle_describe_topic_partitions(
     state: ServerState,
     dreq: tailbird_proto.DescribeTopicPartitionsRequest,
+    zone: str,
 ) -> tailbird_proto.DescribeTopicPartitionsResponse {
     let names: Vec<str> = Vec.with_capacity(dreq.topics.len())
     for t in dreq.topics {
@@ -3389,7 +3391,7 @@ fn handle_describe_topic_partitions(
         cursor_partition = cursor.partition_index
     }
     let page = describe_topic_partitions_page(state, names, limit, cursor_topic, cursor_partition)
-    let topics = describe_topic_partitions_topics(state, page.topics)
+    let topics = describe_topic_partitions_topics(state, zone, page.topics)
     let next_cursor: Option<tailbird_proto.TopicPartitionCursor> = .None
     if page.next_cursor_topic is .Some(nt) {
         next_cursor = .Some(tailbird_proto.TopicPartitionCursor {
@@ -5673,7 +5675,7 @@ fn execute_prepared_request_frame(
         .ShareGroupHeartbeat(sreq) => .ShareGroupHeartbeat(handle_share_group_heartbeat(mut state, client_id, host, sreq))
         .ShareFetch(sreq) => .ShareFetch(handle_share_fetch(mut state, sreq))
         .ShareAcknowledge(areq) => .ShareAcknowledge(handle_share_acknowledge(mut state, areq))
-        .DescribeTopicPartitions(dreq) => .DescribeTopicPartitions(handle_describe_topic_partitions(state, dreq))
+        .DescribeTopicPartitions(dreq) => .DescribeTopicPartitions(handle_describe_topic_partitions(state, dreq, client_zone(client_id)))
         .DescribeQuorum(qreq) => .DescribeQuorum(handle_describe_quorum(state, qreq))
         .ConsumerGroupDescribe(creq) => .ConsumerGroupDescribe(handle_consumer_group_describe(state, creq))
         .GetTelemetrySubscriptions(treq) => .GetTelemetrySubscriptions(handle_get_telemetry_subscriptions(state, treq))

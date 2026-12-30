@@ -23,14 +23,19 @@ pub struct BucketLinks {
     desk: std.sync.Shared<std.sync.Mutex<SnapshotDesk>>
     ready: std.sync.Shared<std.sync.Semaphore>
     switch: std.sync.Shared<std.sync.Mutex<Switchboard>>
+    /// Messages on their way to the bucket, many at once, and entries of the log, one after another.
+    parts: Uploads
+    entries: Uploads
 }
 
 priv fn BucketLinks.share(l: BucketLinks) -> BucketLinks {
-    BucketLinks { shared: l.shared.share(), board: l.board.share(), cache: l.cache.share(), desk: l.desk.share(), ready: l.ready.share(), switch: l.switch.share() }
+    BucketLinks { shared: l.shared.share(), board: l.board.share(), cache: l.cache.share(), desk: l.desk.share(), ready: l.ready.share(), switch: l.switch.share(), parts: l.parts.share(), entries: l.entries.share() }
 }
 
 priv fn bucket_links_release(move links: BucketLinks) {
-    let BucketLinks { shared, board, cache, desk, ready, switch } = move links
+    let BucketLinks { shared, board, cache, desk, ready, switch, parts, entries } = move links
+    uploads_release(move parts)
+    uploads_release(move entries)
     std.sync.Shared.release_mutex(move shared)
     std.sync.Shared.release_mutex(move board)
     std.sync.Shared.release_mutex(move cache)
@@ -72,6 +77,8 @@ fn run_bucket_threads(
         tasks.push_linear(fork {
             if std.sync.Shared.with_mutex(inboxes, { mut b => std.mem.take(mut b.feed) }) is .Some(p) { run_feeds(links.shared.share(), links.switch.share(), move p) }
         })
+        for _ in 0..UPLOADERS { tasks.push_linear(fork { run_uploads(links.parts.share(), links.switch.share(), place, wakers) }) }
+        tasks.push_linear(fork { run_uploads(links.entries.share(), links.switch.share(), place, wakers) })
         for _ in 0..CALLERS { tasks.push_linear(fork { run_caller(links.shared.share(), links.switch.share(), inboxes.share(), called.share(), wakers) }) }
         run_bucket(move log, links.share(), move poller, wakers, feed_waker)
         tasks.drain_with({ move t => std.tasks.Task.cancel(move t) })
@@ -107,9 +114,21 @@ priv fn BucketLog.settle(mut log: BucketLog, mut c: tailbird_storage.S3Client, l
 {
     // whether the last connection was good for nothing
     let mute = log.mute
+    // whose object was the last one when this server tried to reach its author
+    let called: Option<LogAuthor> = .None
+    // when a leader dies, the next one is there in a moment
+    let pause: i64 = 10
     while true {
-        // whoever writes is well, even if it can't be reached from here
-        if log.read_on(mut c, links, wakers) > 0 { log.heard_ns = std.perf.now_ns() }
+        // Up to the end of the log, or to the first object of another server. That one may write as fast as
+        // this one reads, so the rest has to wait until they are connected.
+        let more = true
+        while more {
+            more = log.read_on(mut c, links, log.next + 1, wakers) > 0
+            // whoever writes is well, even if it can't be reached from here
+            if more { log.heard_ns = std.perf.now_ns() }
+            if log.last != called { break }
+        }
+        called = log.last.clone()
         let free = true
         if log.last is .Some(a) {
             if a.nonce != log.author.nonce && !(a.host == me.host && a.cluster_port == me.cluster_port) {
@@ -136,14 +155,16 @@ priv fn BucketLog.settle(mut log: BucketLog, mut c: tailbird_storage.S3Client, l
                 free = (!silent || now - log.heard_ns >= SILENT_NS) && now - log.lost_ns >= log.hold_ns
             }
         }
+        if more { continue }
         if free && log.claim(mut c, links, me, wakers) { return .None }
-        let _ = try { std.tasks.sleep(std.time.millis(POLL_MS))?; true } catch { std.tasks.Cancelled { .. } => false }
+        let _ = try { std.tasks.sleep(std.time.millis(pause))?; true } catch { std.tasks.Cancelled { .. } => false }
+        pause = std.num.min(pause * 2, POLL_MS)
     }
     .None
 }
 
-/// Applies what is new in the log, and returns how many objects that were.
-priv fn BucketLog.read_on(mut log: BucketLog, mut c: tailbird_storage.S3Client, links: BucketLinks, wakers: Vec<std.sys.Waker>) -> u64
+/// Applies what is new in the log before object `end`, and returns how many objects that were.
+priv fn BucketLog.read_on(mut log: BucketLog, mut c: tailbird_storage.S3Client, links: BucketLinks, end: u64, wakers: Vec<std.sys.Waker>) -> u64
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
 {
     let from = log.next
@@ -151,7 +172,7 @@ priv fn BucketLog.read_on(mut log: BucketLog, mut c: tailbird_storage.S3Client, 
     let now_ns = std.perf.now_ns()
     let now = std.time.wall_ns()
     let whole = try {
-        while c.get(log_key(log.next), 0, 0, mut body)? { log.take_object(links, log.next, body.view_of(), wakers) }
+        while log.next < end && c.get(log_key(log.next), 0, 0, mut body)? { log.take_object(links, log.next, body.view_of(), wakers) }
         // after a long time, the next object may have been here and be deleted again
         !log.is_stale() || log_ends_at(mut c, log.next)?
     } catch { _ => { return log.next - from } }
@@ -169,7 +190,7 @@ priv fn BucketLog.take_object(mut log: BucketLog, links: BucketLinks, number: u6
     let ok = false
     if decode_log_object(number, data) is .Some(o) {
         // who reads along gets the messages from memory
-        if o.segment is .Some(s) && s.key.is_empty() { std.sync.Shared.with_mutex(links.cache, { mut c => c.add_segment(s.id, data[o.body_at..]) }) }
+        for s in o.segments { if s.key.is_empty() { std.sync.Shared.with_mutex(links.cache, { mut c => c.add_segment(s.id, data[o.body_at..]) }) } }
         ok = std.sync.Shared.with_mutex(links.shared, {
             mut st => {
                 let known = st.apply_log_object(o)
@@ -203,7 +224,7 @@ priv fn BucketLog.claim(mut log: BucketLog, mut c: tailbird_storage.S3Client, li
     let now_ns = std.perf.now_ns()
     let now = std.time.wall_ns()
     let turn: u8 = try {
-        let done = c.put(f.object_key(), f.object, [], true)? is .Done || wrote(mut c, number, log.author)?
+        let done = c.put(log_key(number), f.object, [], true)? is .Done || wrote(mut c, number, log.author)?
         if done { if log_ends_at(mut c, number)? { 1 } else { 2 } } else { 0 }
     } catch {
         e => {
@@ -344,13 +365,13 @@ priv fn BucketLog.follow(mut log: BucketLog, mut c: tailbird_storage.S3Client, l
                 last = std.perf.now_ns()
                 match move word {
                     .Some(.Object { number, data }) => {
-                        if number > log.next { let _ = log.read_on(mut c, links, wakers) }
+                        if number > log.next { let _ = log.read_on(mut c, links, number, wakers) }
                         if number == log.next { log.take_object(links, number, data, wakers) }
                         log.proven_ns = last
                         log.proven_at = std.time.wall_ns()
                     }
                     .Some(.Beat { number, nodes }) => {
-                        if number >= log.next + FAR_BEHIND { log.start_over(links, wakers) } else if number >= log.next { let _ = log.read_on(mut c, links, wakers) }
+                        if number >= log.next + FAR_BEHIND { log.start_over(links, wakers) } else if number >= log.next { let _ = log.read_on(mut c, links, number + 1, wakers) }
                         // the leader has written it, so it is gone if it isn't there
                         if number >= log.next && log.is_stale() { log.start_over(links, wakers) }
                         if number < log.next {

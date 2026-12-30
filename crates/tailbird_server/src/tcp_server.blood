@@ -442,7 +442,7 @@ pub fn serve_state(config: tailbird_types.ClusterConfig, move state: ServerState
             tasks.push_linear(fork { run_loader(shared.share(), cache.share(), asked.share(), places[n], wakers) })
         }
         if in_bucket {
-            tasks.push_linear(fork { run_bucket_threads(BucketLinks { shared: shared.share(), board: board.share(), cache: cache.share(), desk: desk.share(), ready: ready.share(), switch: switch.share() }, inboxes.share(), called.share(), writer.share(), wakers) })
+            tasks.push_linear(fork { run_bucket_threads(BucketLinks { shared: shared.share(), board: board.share(), cache: cache.share(), desk: desk.share(), ready: ready.share(), switch: switch.share(), parts: Uploads.new(), entries: Uploads.new() }, inboxes.share(), called.share(), writer.share(), wakers) })
         }
         if craw >= 0 { tasks.push_linear(fork {
             let part = std.sync.Shared.with_mutex(inboxes, { mut b => (std.mem.take(mut b.cluster), std.mem.take(mut b.saver)) })

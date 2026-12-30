@@ -366,6 +366,64 @@ def an_outage_of_the_store_passes():
     stop(nodes)
 
 
+def a_server_waits_for_a_store_that_is_not_ready():
+    store = Bucket()
+    store.down = True
+    node = Node(store, "w1", wait=False)
+    wait_for(lambda: "waiting for the bucket" in node.log.read_text(), "it doesn't say that it waits")
+    assert node.process.poll() is None
+    store.down = False
+    node.wait()
+    stop([node])
+
+
+def large_sends_go_out_in_parts():
+    """Many large messages at once make several objects for one entry of the log, and some of these writes fail."""
+    store = Bucket()
+    store.delay = 0.02
+    nodes = group(store, "p1", "p2", flush=50)
+    nodes[0].ask(API_CREATE_TOPICS, 5, encode_create_topics_request([("t", 4, 1)]), parse_create_topics_response)
+    confirmed = [{} for _ in range(4)]
+    large = [b"%d " % n + bytes([n]) * 900_000 for n in range(16)]
+    batches = [build_record_batch([(None, v)]) for v in large]  # Python takes long for these
+
+    def send(n):
+        c = KafkaClient("127.0.0.1", nodes[n % 2].port, 20)
+        c.connect()
+        for _ in range(12):
+            (part,) = parse_produce_response(c.request(API_PRODUCE, 9, encode_produce_request("t", n % 4, batches[n])))[0]
+            assert part["error_code"] == 0, part
+            assert part["base_offset"] not in confirmed[n % 4], "one offset for two messages"
+            confirmed[n % 4][part["base_offset"]] = large[n]
+        c.close()
+
+    threads = [threading.Thread(target=send, args=(n,)) for n in range(16)]
+    for t in threads:
+        t.start()
+    for _ in range(5):
+        time.sleep(0.1)
+        store.lose = 3
+        store.down = True
+        time.sleep(0.05)
+        store.down = False
+    for t in threads:
+        t.join()
+    assert sum(map(len, confirmed)) == 16 * 12, "not everything was confirmed"
+    parts = [size for method, key, size in store.log if method == "PUT" and key.startswith("here/data/")]
+    assert len(parts) > 12 and max(parts) < 16 << 20, f"{len(parts)} parts of up to {max(parts)} bytes"
+    nodes[0].process.kill()  # the other one has only seen where the messages are
+    wait_for(nodes[1].leads, "nobody took over")
+    for p in range(4):
+        got = {}
+        while len(got) < len(confirmed[p]):
+            (part,) = nodes[1].ask(API_FETCH, 12, encode_fetch_request("t", p, len(got), max_wait_ms=0, max_bytes=16 << 20, partition_max_bytes=16 << 20), parse_fetch_response)["responses"][0]["partitions"]
+            new = {o: v for o, _, v in decode_record_batches(part["records"] or b"") if o >= len(got)}
+            assert part["error_code"] == 0 and new, (part["error_code"], len(got))
+            got.update(new)
+        assert got == confirmed[p], "messages are lost or changed"
+    stop(nodes[1:])
+
+
 def followers_outlive_clean_ups():
     """Objects are put together and deleted while others read, and one of them misses all of it."""
     store = Bucket()
@@ -406,7 +464,7 @@ def the_client_suite_passes_through_a_follower():
 if __name__ == "__main__":
     failed = run_tests(every_server_takes_everything, partitions_are_spread_over_the_servers, answers_keep_their_order, the_leader_dies_under_load,
                        a_silent_leader_is_replaced_and_follows, many_start_at_once_and_one_leads, logins_and_rights_hold_on_every_server,
-                       strangers_get_nothing, the_web_side_is_the_same_everywhere, two_servers_with_one_number_are_refused, an_outage_of_the_store_passes, followers_outlive_clean_ups,
+                       strangers_get_nothing, the_web_side_is_the_same_everywhere, two_servers_with_one_number_are_refused, an_outage_of_the_store_passes, a_server_waits_for_a_store_that_is_not_ready, large_sends_go_out_in_parts, followers_outlive_clean_ups,
                        the_client_suite_passes_through_a_follower)
     for process in started:
         if process.poll() is None:

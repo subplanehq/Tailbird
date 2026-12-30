@@ -353,13 +353,17 @@ test "messages that are not saved yet stay where they are" {
     assert a.plan_merge().pieces.len() == 0 && a.log.segments.len() == MERGE_COUNT + 9
 }
 
-test "a large segment is copied once most of it is forgotten" {
+test "large segments are copied once most of them is forgotten" {
     let a = t_bucket_state()
-    for n in 0i64..40 { assert t_fill(mut a, "x", 1000000, 1, 1) == n }
+    for n in 0i64..40 {
+        assert t_fill(mut a, "x", 800000, 1, 1) == n
+        assert t_fill(mut a, "y", 200000, 1, 1) == n
+    }
     let _ = t_flight(mut a, 1)
     assert a.plan_merge().pieces.len() == 0
     let _ = a.broker.delete_records("x", 0, 3)
     assert a.plan_merge().pieces.len() == 0
-    let _ = a.broker.delete_records("x", 0, 39)
-    assert a.plan_merge().pieces.len() == 1
+    // now there are 32 MB that nobody needs, and 8 MB to copy
+    let _ = a.broker.delete_records("x", 0, 40)
+    assert a.plan_merge().pieces.len() == 40
 }

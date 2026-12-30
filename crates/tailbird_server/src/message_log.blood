@@ -26,6 +26,8 @@ pub struct MessageLog {
     /// The segment that the next messages go to, and `at` is the offset in it.
     segment: u32 = 0
     segments: Map<u32, SegmentHome> = Map.new()
+    /// How many bytes of messages are queued.
+    unwritten: u64 = 0
     /// How many segments were made by copying others together.
     merged: u32 = 0
     /// The log up to this object is in the bucket, and with it all segments before this one.
@@ -123,10 +125,18 @@ fn MessageLog.next_place(log: MessageLog, head_len: u64, len: u64) -> tailbird_t
 
 fn MessageLog.queue(mut log: MessageLog, move head: Vec<u8>, move body: Vec<u8>) {
     let len = body.len() + if log.durable && !log.in_bucket { tailbird_wal.HDR_LEN + head.len() } else { 0 }
-    let fd = if log.in_bucket { -1 } else { log.fds[log.fds.len() - 1] }
+    let fd = if log.in_bucket { log.segment.to_i32() } else { log.fds[log.fds.len() - 1] }
     log.pending.push(QueuedEntry { fd: fd, at: log.at, entry: tailbird_wal.JournalEntry { head: move head, body: move body } })
     log.at += len
     log.queued += 1
+    if log.in_bucket {
+        log.unwritten += len
+        // parts of this size are uploaded side by side
+        if log.at >= PART_BYTES {
+            log.segment += 1
+            log.at = 0
+        }
+    }
 }
 
 /// Takes what is queued. If the last file is full, this also starts a new one, and empties those
