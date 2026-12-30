@@ -1337,6 +1337,26 @@ priv fn on_msg(mut s: RaftNode, from: u32, move msg: RaftMsg, mut out: Vec<RaftA
     }
 }
 
+/// Sends `peer` what it lacks, or a heartbeat. For a caller that has only one such message on its way
+/// to each peer and held back the others.
+pub fn RaftNode.append_to(mut s: RaftNode, peer: u32, mut out: Vec<RaftAction>) {
+    if s.role != .Leader { return }
+    if s.member_pos(peer) is .Some(pos) { send_append_entries(mut s, peer, pos, mut out) }
+}
+
+/// The node as it was when it had saved `log`, which starts with entry 1, and these votes.
+pub fn RaftNode.restored(config: RaftConfig, term: u64, voted_for: Option<u32>, move log: Vec<RaftLogEntry>) -> RaftNode {
+    let s = RaftNode.new(config)
+    s.current_term = term
+    s.voted_for = voted_for
+    s.durable_term = term
+    s.last_persist_term = term
+    s.log_change_term = term
+    s.durable_index = log.len()
+    s.log = log
+    s
+}
+
 @inline(always)
 pub fn RaftNode.step_into(mut s: RaftNode, move ev: RaftEvent, mut out: Vec<RaftAction>) {
     match move ev {

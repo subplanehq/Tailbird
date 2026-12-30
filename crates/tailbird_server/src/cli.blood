@@ -10,7 +10,7 @@ fn say(s: str) -> () needs { std.sys.Stdio } {
 }
 
 pub fn usage_text() -> str {
-    "tailbird - Blood Kafka-compatible broker\n\nusage:\n  tailbird start [--host HOST] [--port 9092] [--http-port 8080] [--data-dir DIR] [--node-id 1] [--durable] [--sasl-user USER:PASS] [--require-auth] [--tls-cert FILE --tls-key FILE]\n  tailbird storage check [--dir DIR]\n  tailbird storage move --from DIR --to DIR\n  tailbird sim [--seeds 100] [--ops 200] [--bug none|ack-before-flush|commit-old-term|drop-idempotence|premature-object-delete|allow-split-brain-commit]\n  tailbird version\n  tailbird help | --help | -h\n\nflags:\n  --sasl-user     a login for Kafka clients, and for the console and its API; repeat it for more\n  --require-auth  refuse Kafka clients and HTTP requests without a login\n  --tls-cert      certificate chain in PEM; with it, both ports accept only TLS 1.3\n  --tls-key       the key of the certificate in PEM, without a password\n"
+    "tailbird - Blood Kafka-compatible broker\n\nusage:\n  tailbird start [--host HOST] [--port 9092] [--http-port 8080] [--data-dir DIR] [--node-id 1] [--durable] [--sasl-user USER:PASS] [--require-auth] [--tls-cert FILE --tls-key FILE] [--cluster NODES --cluster-secret-file FILE]\n  tailbird storage check [--dir DIR]\n  tailbird storage move --from DIR --to DIR\n  tailbird sim [--seeds 100] [--ops 200] [--bug none|ack-before-flush|commit-old-term|drop-idempotence|premature-object-delete|allow-split-brain-commit]\n  tailbird version\n  tailbird help | --help | -h\n\nflags:\n  --sasl-user     a login for Kafka clients, and for the console and its API; repeat it for more\n  --require-auth  refuse Kafka clients and HTTP requests without a login\n  --tls-cert      certificate chain in PEM; with it, both ports accept only TLS 1.3\n  --tls-key       the key of the certificate in PEM, without a password\n  --cluster       every server as ID=HOST:PORT:CLUSTER_PORT, with commas between them: the servers\n                  keep one log together, and clients and servers reach them at these places\n  --cluster-secret-file\n                  a file with the same secret on every server, at least 16 characters\n"
 }
 
 fn flag_present(args: Vec<str>, start: u64, flag: str) -> bool {
@@ -90,16 +90,79 @@ fn parse_bug(name: str) -> tailbird_sim.PlantedBug {
     .None
 }
 
-fn cmd_start(args: Vec<str>) -> u8 needs { Cpu, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+/// Reads `1=host:9092:9192,2=…`.
+fn parse_cluster(spec: str) -> Option<Vec<ClusterNode>> {
+    let out: Vec<ClusterNode> = []
+    for part in spec.split(",") {
+        let node: Option<ClusterNode> = try {
+            let eq = part.find("=")?
+            let rest = part[eq + 1..part.len()].clone()
+            let last = rest.rfind(":")?
+            let before = rest[0..last].clone()
+            let first = before.rfind(":")?
+            .Some(ClusterNode {
+                id: std.num.parse_u64(part[0..eq])?.to_i32()
+                host: before[0..first].clone()
+                kafka_port: std.num.parse_u64(before[first + 1..before.len()])?.to_i32()
+                cluster_port: std.num.parse_u64(rest[last + 1..rest.len()])?.to_i32()
+            })
+        } catch { _ => .None }
+        let .Some(n) = node else { return .None }
+        if n.host.is_empty() || n.kafka_port < 1 || n.kafka_port > 65535 || n.cluster_port < 1 || n.cluster_port > 65535 { return .None }
+        for o in out { if o.id == n.id { return .None } }
+        out.push(n)
+    }
+    if out.len() < 2 { .None } else { .Some(out) }
+}
+
+test "the list of servers is read, and a wrong one is refused" {
+    let got = parse_cluster("1=a.example:9092:9192,2=10.0.0.2:9093:9193") ?? []
+    assert got.len() == 2 && got[0].id == 1 && got[0].host == "a.example" && got[0].kafka_port == 9092 && got[0].cluster_port == 9192
+    assert got[1].id == 2 && got[1].host == "10.0.0.2" && got[1].cluster_port == 9193
+    for bad in ["", "1=a:1:2", "1=a:1:2,1=b:1:2", "1=a:1:2,2=b:1", "1=a:1:2,2=:1:2", "1=a:1:2,x=b:1:2", "1=a:1:2,2=b:1:70000", "1=a:1:2,"] {
+        assert parse_cluster(bad) is .None
+    }
+}
+
+fn cmd_start(args: Vec<str>) -> u8 needs { Cpu, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     if flag_present(args, 1, "--help") || flag_present(args, 1, "-h") {
         say(usage_text())
         return 0
     }
     let host = flag_str(args, 1, "--host", "", "127.0.0.1")
-    let kafka_port = flag_u64(args, 1, "--port", "--kafka-port", 9092).to_i32()
     let http_port = flag_u64(args, 1, "--http-port", "", 8080).to_i32()
     let data_dir = flag_str(args, 1, "--data-dir", "", "/tmp/tailbird-data")
     let node_id = flag_u64(args, 1, "--node-id", "", 1).to_i32()
+    let cluster_spec = flag_str(args, 1, "--cluster", "", "")
+    let own_port: i32 = 9092
+    let advertised = host.clone()
+    let nodes: Vec<ClusterNode> = []
+    if !cluster_spec.is_empty() {
+        let listed = false
+        nodes = parse_cluster(cluster_spec) ?? []
+        for n in nodes {
+            if n.id == node_id {
+                listed = true
+                own_port = n.kafka_port
+                advertised = n.host.clone()
+            }
+        }
+        if !listed {
+            say("tailbird server failed: --cluster needs at least two servers as ID=HOST:PORT:CLUSTER_PORT, and --node-id has to be one of them\n")
+            return 2
+        }
+    }
+    let kafka_port = flag_u64(args, 1, "--port", "--kafka-port", own_port.to_u64()).to_i32()
+    let secret: Vec<u8> = []
+    if nodes.len() > 0 {
+        let path = flag_str(args, 1, "--cluster-secret-file", "", "")
+        let text: str = try { std.text.from_utf8(std.sys.Fs.read(path)?)? } catch { _ => "" }
+        secret = std.slice.to_vec(std.bytes.of_str(text.trim()))
+        if secret.len() < 16 {
+            say("tailbird server failed: --cluster-secret-file needs a file with at least 16 characters, the same on every server\n")
+            return 2
+        }
+    }
     let durable = flag_present(args, 1, "--durable")
     let require_auth = flag_present(args, 1, "--require-auth")
     let sasl_users = parse_sasl_users(args, 1)
@@ -133,7 +196,15 @@ fn cmd_start(args: Vec<str>) -> u8 needs { Cpu, std.sys.Stdio, std.sys.Fs, std.s
         say("warning: without --tls-cert, others on the network can read the passwords\n")
     }
     let ok: bool = try {
-        let state = if durable {
+        let part: Option<Cluster> = .None
+        let state = if nodes.len() > 0 {
+            let known = config.clone()
+            known.host = advertised
+            known.kafka_port = own_port
+            let opened = open_cluster(known, ClusterOptions { nodes: nodes, secret: secret })?
+            part = .Some(move opened.1)
+            move opened.0
+        } else if durable {
             ServerState.open_durable(config)?
         } else {
             let fresh = ServerState.new(config)
@@ -145,10 +216,15 @@ fn cmd_start(args: Vec<str>) -> u8 needs { Cpu, std.sys.Stdio, std.sys.Fs, std.s
         for entry in sasl_users {
             if register_sasl_user(mut state, entry.0, entry.1) { state.http_users.push(entry.0.clone()) }
         }
-        serve_state(config, move state, server)?
+        if std.mem.take(mut part) is .Some(c) {
+            c.keep_users(state)
+            part = .Some(move c)
+        }
+        serve_state(config, move state, move part, server)?
         true
     } catch {
         std.sys.IoError { kind: .Invalid, path } => { say("tailbird server failed: $path is damaged or was overwritten, so it was left as it is\n"); false }
+        std.sys.IoError { kind: .Exists, path } => { say("tailbird server failed: $path belongs to a cluster, so this server can't use the folder alone, or the other way round\n"); false }
         std.sys.IoError { kind, path } => { say("tailbird server failed: $path: ${kind}\n"); false }
         std.Malformed => { say("tailbird server failed: --host needs an IP address\n"); false }
         std.os.Errno { .. } => { say("tailbird server failed: the system gave no random bytes\n"); false }
@@ -223,7 +299,7 @@ fn cmd_sim(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     if report.violations > 0 || report.failed > 0 { 1 } else { 0 }
 }
 
-pub fn cli_main() -> u8 needs { Cpu, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+pub fn cli_main() -> u8 needs { Cpu, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     let args = std.os.args()
     if args.len() < 1 {
         say(usage_text())

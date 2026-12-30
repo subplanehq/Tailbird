@@ -98,6 +98,7 @@ priv struct Answer {
 /// Answers that may go out once the first `target` entries are saved.
 priv struct Parked {
     target: u64
+    term: u64
     answers: Vec<Answer>
 }
 
@@ -116,6 +117,8 @@ pub struct Inboxes {
     pub workers: Vec<Option<Worker>>
     /// The same for the saver's queue.
     pub saver: Option<std.sys.Poller>
+    /// And this server's part of a cluster.
+    pub cluster: Option<Cluster> = .None
 }
 
 /// A new connection, and its TLS handshake or 0.
@@ -318,8 +321,13 @@ priv fn run_jobs(mut st: ServerState, mut w: Worker, move jobs: Vec<Job>, now: u
     for job in move jobs {
         let i = job.conn
         // an earlier request of this connection has to wait, so this one is read again later
-        if !(w.conns[i].phase is .Ready) { continue }
+        if !(w.conns[i].phase is .Ready) || w.conns[i].closing { continue }
         w.conns[i].pos = job.end
+        if !st.serves() && !any_server_answers(job.prepared) {
+            // clients then ask another server who leads
+            w.conns[i].closing = true
+            continue
+        }
         let resp = execute_prepared_kafka_frame_with_auth(mut st, move job.prepared, w.conns[i].user, "127.0.0.1")
         if resp.fetch_retry_wait_ms > 0 && resp.retry_max_attempts > 0 && !job.retry {
             w.conns[i].phase = .FetchWait
@@ -560,6 +568,7 @@ priv fn Worker.answer_saved(
     links: Links,
     wakers: Vec<std.sys.Waker>,
     target: u64,
+    term: u64,
     move answers: Vec<Answer>,
 ) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     if w.parked.len() == 0 && target <= w.saved {
@@ -572,7 +581,11 @@ priv fn Worker.answer_saved(
         return
     }
     let count = answers.len()
-    let turn = std.sync.Shared.with_mutex(links.board, { mut b => b.ask(w.number, target, count) })
+    let turn = std.sync.Shared.with_mutex(links.board, { mut b => b.ask(w.number, target, term, count) })
+    if turn is .Lost {
+        w.give_up(answers)
+        return
+    }
     if turn is .Wait { wake: true } {
         wakers[wakers.len() - 1].wake()
     } else if turn is .Saved {
@@ -583,17 +596,28 @@ priv fn Worker.answer_saved(
         return
     }
     for a in answers { w.conns[a.conn].unsaved += 1 }
-    w.parked.push(Parked { target: target, answers: move answers })
+    w.parked.push(Parked { target: target, term: term, answers: move answers })
+}
+
+/// Ends the connections that wait for these answers: this server no longer leads, so it can't tell
+/// whether what they say will last.
+priv fn Worker.give_up(mut w: Worker, answers: Vec<Answer>) {
+    for a in answers {
+        if a.resp.reads.len() > 0 { w.unpin += 1 }
+        w.conns[a.conn].closing = true
+    }
 }
 
 /// Sends the parked answers whose entries are saved by now.
 priv fn Worker.release_parked(mut w: Worker, links: Links) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
-    w.saved = std.num.max(w.saved, std.sync.Shared.with_mutex(links.board, { mut b => b.saved }))
-    if w.parked[0].target > w.saved { return }
+    let now = std.sync.Shared.with_mutex(links.board, { mut b => (b.saved, b.term) })
+    w.saved = std.num.max(w.saved, now.0)
+    if w.parked[0].target > w.saved && w.parked[0].term == now.1 { return }
     let rest: Vec<Parked> = []
     let touched: Vec<u64> = []
     for p in move std.mem.take(mut w.parked) {
-        if p.target > w.saved {
+        let lost = p.target > 0 && p.term != now.1
+        if !lost && (p.target > w.saved || rest.len() > 0) {
             rest.push(move p)
             continue
         }
@@ -601,7 +625,7 @@ priv fn Worker.release_parked(mut w: Worker, links: Links) needs { std.sys.Net, 
             w.conns[a.conn].unsaved -= 1
             touched.push(a.conn)
         }
-        w.answer(move p.answers)
+        if lost { w.give_up(p.answers) } else { w.answer(move p.answers) }
     }
     w.parked = rest
     for i in touched { w.settle(i, links.shared) }
@@ -637,15 +661,21 @@ priv fn Worker.round(mut w: Worker, links: Links, wakers: Vec<std.sys.Waker>) ne
             mut st => {
                 answers = run_jobs(mut st, mut w, move jobs, now)
                 for i in joins {
+                    if !st.serves() {
+                        w.conns[i].phase = .Ready
+                        w.conns[i].closing = true
+                        w.waiting -= 1
+                        continue
+                    }
                     if poll_join(mut st, mut w.conns[i], now) is .Some(resp) {
                         w.waiting -= 1
                         answers.push(Answer { conn: i, resp: resp })
                     }
                 }
-                st.log.queued
+                (if st.serves() { st.log.queued } else { 0 }, st.log.lead)
             }
         })
-        w.answer_saved(links, wakers, target, move answers)
+        w.answer_saved(links, wakers, target.0, target.1, move answers)
     }
     for i in work { w.settle(i, links.shared) }
 }

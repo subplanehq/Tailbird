@@ -553,6 +553,10 @@ pub fn handle_http_bytes_into(
             return false
         }
     }
+    if !state.serves() && !is_get && !is_head {
+        write_error_into(mut tx, 503u16, b"{\"error_code\":503,\"message\":\"Another server of the cluster leads\"}", false)
+        return false
+    }
     if is_get || is_head {
         if target_matches_path(raw_req, scan, "/metrics") {
             sync_admin(mut state)

@@ -12,6 +12,8 @@ pub struct ServerState {
     pub raft: tailbird_raft.MultiRaft
     pub log: MessageLog
     pub log_writer: Option<LogWriter>
+    /// Nothing for a server on its own.
+    pub cluster: Option<ClusterView> = .None
     /// What the answer being made still needs from disk.
     pub reads: Vec<DiskRead>
     pub admin: tailbird_features.AdminApi
@@ -692,6 +694,7 @@ priv fn read_ring_log(dir: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std
 
 pub fn ServerState.open_durable(config: tailbird_types.ClusterConfig) -> ServerState needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
     let path = std.path.join(config.data_dir, tailbird_wal.JOURNAL_FILE)
+    if std.sys.Fs.exists(std.path.join(config.data_dir, STATE_FILE))? { fail std.sys.io(.Exists, std.path.join(config.data_dir, STATE_FILE)) }
     if !std.sys.Fs.exists(path)? {
         std.sys.Fs.make_dir_all(config.data_dir)?
         let entries: Vec<tailbird_wal.JournalEntry> = [tailbird_wal.JournalEntry { head: journal_token_secret_payload(std.sys.Random.bytes(32)?), body: [] }]

@@ -1,0 +1,1086 @@
+namespace tailbird_server
+
+// Several servers with one log. Raft decides who leads and what is confirmed, and its log is the
+// journal: memory holds only where each entry is. One thread per server does all of it. The leader
+// alone serves clients. It runs their requests at once, and answers when most servers have saved them.
+
+/// A server of the cluster, and where clients and the other servers reach it.
+pub struct ClusterNode {
+    pub id: i32
+    pub host: str
+    pub kafka_port: i32
+    pub cluster_port: i32
+}
+
+pub struct ClusterOptions {
+    /// All of them, this one too.
+    pub nodes: Vec<ClusterNode>
+    pub secret: Vec<u8>
+}
+
+/// What requests need to know about the cluster.
+pub struct ClusterView {
+    pub nodes: Vec<ClusterNode>
+    pub leader: Option<i32>
+    pub term: u64
+    /// Whether this server knows a leader and has caught up with what is confirmed.
+    pub ready: bool
+    /// Topics that clients asked for here and that the leader should make.
+    pub wanted: Vec<str>
+}
+
+/// Whether this server answers everything itself, being alone or the leader.
+@inline
+pub fn ServerState.serves(state: ServerState) -> bool { state.cluster is .None || state.log.lead != 0 }
+
+/// Whether this server knows everything that was confirmed before the last word from the leader.
+fn ServerState.up_to_date(state: ServerState) -> bool { if state.cluster is .Some(v) { state.log.lead != 0 || v.ready } else { true } }
+
+/// The number of the server that leads, or -1.
+pub fn ServerState.leader_id(state: ServerState) -> i32 {
+    if state.serves() { return state.config.node_id }
+    if state.cluster is .Some(v) && v.leader is .Some(id) && id != state.config.node_id { id } else { -1 }
+}
+
+/// Every server and where clients reach it.
+pub fn ServerState.servers(state: ServerState) -> Vec<ClusterNode> {
+    if state.cluster is .Some(v) { return v.nodes.clone() }
+    [ClusterNode { id: state.config.node_id, host: state.config.host.clone(), kafka_port: state.config.kafka_port, cluster_port: 0 }]
+}
+
+pub fn ServerState.server_ids(state: ServerState) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for n in state.servers() { out.push(n.id) }
+    out
+}
+
+const MAX_WANTED: u64 = 1000
+
+/// Asks the leader for a topic that a client wants from this server.
+fn ServerState.want_topic(mut state: ServerState, name: str) {
+    if state.cluster is .Some(v) && v.wanted.len() < MAX_WANTED && !v.wanted.contains(name) {
+        let view = v.clone()
+        view.wanted.push(name.clone())
+        state.cluster = .Some(view)
+    }
+}
+
+pub fn Cluster.nodes(c: Cluster) -> Vec<ClusterNode> { c.options.nodes.clone() }
+
+const STATE_FILE: str = "cluster.state"
+const STATE_MAGIC: [u8; 4] = b"TBC1"
+const TICK_NS: u64 = 50000000
+const ELECTION_TICKS: u64 = 15
+const HEARTBEAT_TICKS: u64 = 3
+/// After this long without an answer, a server gets a heartbeat although its answer is still due.
+const ANSWER_DUE_NS: u64 = 300000000
+/// One message has at most about this much of the log, or one entry.
+const MAX_APPEND_BYTES: u64 = 4194304
+const MAX_FRAME: u64 = 67108864
+const MAX_UNSENT: u64 = 134217728
+/// How long the state may stay locked to catch up.
+const APPLY_NS: u64 = 20000000
+const HELLO_NS: u64 = 5000000000
+const MAX_CALLERS: u64 = 64
+/// The first byte of a message that asks the leader for a topic. Smaller ones are Raft's.
+const WANT_TOPIC: u8 = 7
+const CLUSTER_LISTENER: u64 = 1
+const FIRST_PEER: u64 = 2
+const FIRST_CALLER: u64 = 1024
+
+/// The connection this server made to another one. It only sends on it.
+priv struct Peer {
+    id: u32
+    /// -1 while there is none.
+    fd: i32
+    key: [u8; 32]
+    frames: u64
+    /// What it sent first, 32 random bytes that go into the key.
+    nonce: std.bytes.Bytes
+    greeted: bool
+    out: std.bytes.Bytes
+    sent: u64
+    watched: u8
+    /// When the part of the log was sent that it hasn't answered yet, or 0.
+    busy_since: u64
+    /// Whether there was more to send meanwhile.
+    again: bool
+}
+
+/// A connection that another server made to this one.
+priv struct Caller {
+    fd: i32
+    rx: std.bytes.Bytes
+    nonce: [u8; 32]
+    key: [u8; 32]
+    keyed: bool
+    frames: u64
+    id: Option<u32>
+    since: u64
+}
+
+/// How the threads that connect to other servers hand over the connections.
+pub struct Dials {
+    wanted: Vec<bool>
+    fds: Vec<i32>
+}
+
+pub struct Cluster {
+    options: ClusterOptions
+    config: tailbird_types.ClusterConfig
+    node: tailbird_raft.RaftNode
+    journal: tailbird_wal.JournalWriter
+    /// The term and the vote that are on disk.
+    saved_term: u64
+    saved_vote: Option<u32>
+    /// The last entry in the journal.
+    written: u64
+    /// The last entry that is in the state, while another server leads.
+    applied: u64
+    /// How much is confirmed, as far as any leader has told this server.
+    known: u64
+    /// The term in which this server serves clients, or 0.
+    lead: u64
+    /// The last term this server won, and whether its first entry is still to be written.
+    won: u64
+    open_term: bool
+    peers: Vec<Peer>
+    callers: Vec<Caller>
+    /// The logins from the command line.
+    users: tailbird_broker.SaslAuth
+    http_users: Vec<str>
+    require_auth: bool
+}
+
+/// What the thread shares with others.
+pub struct ClusterLinks {
+    shared: std.sync.Shared<std.sync.Mutex<ServerState>>
+    board: std.sync.Shared<std.sync.Mutex<SaveBoard>>
+    dials: std.sync.Shared<std.sync.Mutex<Dials>>
+}
+
+pub fn Dials.new(count: u64) -> Dials {
+    let wanted: Vec<bool> = []
+    let fds: Vec<i32> = []
+    for _ in 0..count {
+        wanted.push(true)
+        fds.push(-1)
+    }
+    Dials { wanted: wanted, fds: fds }
+}
+
+priv fn put_place(at: u64, len: u64) -> Vec<u8> {
+    let w = tailbird_proto.WireWriter.with_capacity(16)
+    w.write_u64(at)
+    w.write_u64(len)
+    w.into_vec()
+}
+
+/// Where the content of entry `index` is in the journal, and how long it is.
+priv fn Cluster.place(c: Cluster, index: u64) -> (u64, u64) {
+    let p = c.node.log[index - 1].payload.view_of()
+    (std.bytes.load_u64_be(p, 0), std.bytes.load_u64_be(p, 8))
+}
+
+/// The end of entry `index` in the journal.
+priv fn Cluster.end_of(c: Cluster, index: u64) -> tailbird_wal.JournalEnd {
+    if index == 0 { return tailbird_wal.JournalEnd { lsn: 0, count: 0 } }
+    let p = c.place(index)
+    tailbird_wal.JournalEnd { lsn: p.0 + p.1, count: index }
+}
+
+priv fn save_votes(dir: str, node_id: u32, term: u64, vote: Option<u32>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let w = tailbird_proto.WireWriter.with_capacity(32)
+    w.write_raw(STATE_MAGIC)
+    w.write_u32(node_id)
+    w.write_u64(term)
+    w.write_bool(vote is .Some(_))
+    w.write_u32(vote ?? 0)
+    let bytes = w.into_vec()
+    let sum = std.hash.crc32c(bytes)
+    let path = std.path.join(dir, STATE_FILE)
+    let part = "$path.new"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .ReadWriteCreateTrunc, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.Fs.write_all(fd, [(sum >> 24).to_u8(), ((sum >> 16) & 255).to_u8(), ((sum >> 8) & 255).to_u8(), (sum & 255).to_u8()])?
+    std.sys.Fs.sync(fd, .Stable)?
+    std.sys.Fs.rename(part, path)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
+/// The server's number, its term and its vote.
+priv fn load_votes(path: str) -> (u32, u64, Option<u32>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.len() != 25 || std.bytes.load_u32_be(bytes, 21) != std.hash.crc32c(bytes[0..21]) || !std.bytes.eq(bytes[0..4], STATE_MAGIC) {
+        fail std.sys.io(.Invalid, path)
+    }
+    let vote: Option<u32> = if bytes[16] != 0 { .Some(std.bytes.load_u32_be(bytes, 17)) } else { .None }
+    (std.bytes.load_u32_be(bytes, 4), std.bytes.load_u64_be(bytes, 8), vote)
+}
+
+/// Whether a server that is on its own, or one of a cluster, made the journal in `dir`.
+pub fn journal_kind(dir: str) -> (bool, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    (std.sys.Fs.exists(std.path.join(dir, tailbird_wal.JOURNAL_FILE))?, std.sys.Fs.exists(std.path.join(dir, STATE_FILE))?)
+}
+
+/// Opens this server's part of a cluster. Its state stays empty until it hears what is confirmed.
+/// Refuses the folder of a server on its own.
+pub fn open_cluster(config: tailbird_types.ClusterConfig, move options: ClusterOptions) -> (ServerState, Cluster) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = config.data_dir.clone()
+    let path = std.path.join(dir, tailbird_wal.JOURNAL_FILE)
+    let state_path = std.path.join(dir, STATE_FILE)
+    let me = config.node_id.to_u32()
+    let kind = journal_kind(dir)?
+    if !kind.1 {
+        if kind.0 { fail std.sys.io(.Exists, path) }
+        std.sys.Fs.make_dir_all(dir)?
+        save_votes(dir, me, 0, .None)?
+    }
+    let votes = load_votes(state_path)?
+    if votes.0 != me { fail std.sys.io(.Invalid, state_path) }
+    if !kind.0 {
+        // without its journal, a server that once voted would forget what it confirmed
+        if votes.1 != 0 { fail std.sys.io(.NotFound, path) }
+        tailbird_wal.journal_create(dir, [])?
+    }
+    let reader = tailbird_wal.JournalReader.open(path)?
+    defer tailbird_wal.JournalReader.close(move reader)
+    let log: Vec<tailbird_raft.RaftLogEntry> = []
+    while reader.next()? is .Some(payload) {
+        if reader.term > votes.1 { fail std.sys.io(.Invalid, state_path) }
+        log.push(tailbird_raft.RaftLogEntry { index: log.len() + 1, term: reader.term, payload: put_place(reader.end.lsn - payload.len(), payload.len()) })
+    }
+    let journal = tailbird_wal.JournalWriter.after(reader)?
+    let ids: Vec<u32> = []
+    let peers: Vec<Peer> = []
+    for n in options.nodes {
+        if n.id == config.node_id { continue }
+        ids.push(n.id.to_u32())
+        peers.push(Peer {
+            id: n.id.to_u32(), fd: -1, key: [0; 32], frames: 0, nonce: std.bytes.Bytes.with_capacity(32), greeted: false
+            out: std.bytes.Bytes.with_capacity(0), sent: 0, watched: 0, busy_since: 0, again: false
+        })
+    }
+    let written = log.len()
+    let node = tailbird_raft.RaftNode.restored(tailbird_raft.RaftConfig {
+        node_id: me
+        peers: ids
+        election_timeout_ticks: ELECTION_TICKS
+        heartbeat_interval_ticks: HEARTBEAT_TICKS
+        max_uncommitted: std.u64.MAX
+        max_entries_per_append: 1024
+    }, votes.1, votes.2, move log)
+    let state = ServerState.new(config)
+    state.log = MessageLog.open(true, dir, journal.fd(), journal.end())
+    state.cluster = .Some(ClusterView { nodes: options.nodes.clone(), leader: .None, term: 0, ready: false, wanted: [] })
+    state.admin.ready = false
+    (move state, Cluster {
+        options: options, config: config.clone(), node: node, journal: journal, saved_term: votes.1, saved_vote: votes.2, written: written, applied: 0, known: 0
+        lead: 0, won: 0, open_term: false, peers: peers, callers: [], users: tailbird_broker.SaslAuth.new(), http_users: [], require_auth: false
+    })
+}
+
+/// Notes the logins from the command line, which every new state starts with.
+pub fn Cluster.keep_users(mut c: Cluster, state: ServerState) {
+    c.users = state.broker.sasl.clone()
+    c.http_users = state.http_users.clone()
+    c.require_auth = state.require_auth
+}
+
+/// Goes on without what this server ran as the leader but others didn't confirm, by starting the
+/// state afresh. `apply_some` then fills it from the journal.
+priv fn Cluster.start_afresh(c: Cluster, mut st: ServerState) {
+    let fresh = ServerState.new(c.config)
+    fresh.log = std.mem.replace(mut st.log, MessageLog.off())
+    fresh.cluster = std.mem.take(mut st.cluster)
+    fresh.admin.metrics = std.mem.replace(mut st.admin.metrics, tailbird_features.MetricsRegistry.new())
+    fresh.admin.ready = false
+    fresh.broker.sasl = c.users.clone()
+    fresh.http_users = c.http_users.clone()
+    fresh.require_auth = c.require_auth
+    st = move fresh
+}
+
+/// Another server leads now, or none. Answers that wait are never sent, since nobody knows whether
+/// what they say will be confirmed: their clients lose the connection and ask the next leader.
+priv fn Cluster.step_down(mut c: Cluster, links: ClusterLinks, wakers: Vec<std.sys.Waker>) {
+    c.lead = 0
+    let commit = c.node.commit_index
+    c.applied = std.sync.Shared.with_mutex(links.shared, {
+        mut st => {
+            st.log.lead = 0
+            st.log.pending.clear()
+            if st.cluster is .Some(v) {
+                let view = v.clone()
+                view.ready = false
+                view.leader = .None
+                st.cluster = .Some(view)
+            }
+            if st.log.queued > commit {
+                c.start_afresh(mut st)
+                0
+            } else {
+                st.log.queued
+            }
+        }
+    })
+    let waiting = std.sync.Shared.with_mutex(links.board, {
+        mut b => {
+            b.term = 0
+            b.waiting = 0
+            b.release(b.saved, true)
+        }
+    })
+    for i in waiting { wakers[i].wake() }
+}
+
+priv fn Cluster.persist(mut c: Cluster, term: u64, vote: Option<u32>, move entries: Vec<tailbird_raft.RaftLogEntry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if term != c.saved_term || vote != c.saved_vote {
+        save_votes(c.config.data_dir, c.config.node_id.to_u32(), term, vote)?
+        c.saved_term = term
+        c.saved_vote = vote
+    }
+    if entries.len() == 0 { return }
+    let first = entries[0].index
+    if first <= c.written {
+        // this server had entries from a leader that lost its place before most servers had them
+        c.journal.cut(c.end_of(first - 1))?
+        c.written = first - 1
+    }
+    let at = c.journal.end()
+    let frames: Vec<tailbird_wal.JournalEntry> = Vec.with_capacity(entries.len())
+    for e in move entries {
+        at += tailbird_wal.HDR_LEN
+        c.node.log[e.index - 1].payload = put_place(at, e.payload.len())
+        at += e.payload.len()
+        c.written = e.index
+        frames.push(tailbird_wal.JournalEntry { head: e.payload, body: [], term: e.term })
+    }
+    c.journal.save(frames)?
+}
+
+priv fn Cluster.step(mut c: Cluster, links: ClusterLinks, wakers: Vec<std.sys.Waker>, move ev: tailbird_raft.RaftEvent) needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    let out: Vec<tailbird_raft.RaftAction> = []
+    c.node.step_into(move ev, mut out)
+    c.carry_out(links, wakers, move out)?
+}
+
+/// Does what Raft asks for, in order.
+priv fn Cluster.carry_out(mut c: Cluster, links: ClusterLinks, wakers: Vec<std.sys.Waker>, move actions: Vec<tailbird_raft.RaftAction>) needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    let leads = c.node.role == .Leader
+    if c.lead != 0 && (!leads || c.node.current_term != c.lead) { c.step_down(links, wakers) }
+    if !leads && c.applied > c.node.commit_index {
+        // it had read all of its log to lead, but lost its place before that
+        std.sync.Shared.with_mutex(links.shared, { mut st => c.start_afresh(mut st) })
+        c.applied = 0
+    }
+    if leads && c.won != c.node.current_term {
+        c.won = c.node.current_term
+        c.open_term = true
+    }
+    for a in move actions {
+        match move a {
+            .Persist { term, voted_for, entries } => {
+                c.persist(term, voted_for, move entries)?
+                let more: Vec<tailbird_raft.RaftAction> = []
+                c.node.step_into(.Flushed { term: term, last_index: c.written }, mut more)
+                c.carry_out(links, wakers, move more)?
+            }
+            .Send { to, msg } => c.send(to, move msg)?
+            .Commit { entries } => c.node.recycle_entries(move entries)
+            .ReadReady { .. } | .InstallSnapshot { .. } => {}
+        }
+    }
+}
+
+/// Adds entries as the leader: saves them, then sends them to the others.
+priv fn Cluster.propose(mut c: Cluster, links: ClusterLinks, wakers: Vec<std.sys.Waker>, move entries: Vec<QueuedEntry>) needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    let at = c.journal.end()
+    let term = c.node.current_term
+    let ignored: Vec<tailbird_raft.RaftAction> = []
+    let frames: Vec<tailbird_wal.JournalEntry> = Vec.with_capacity(entries.len())
+    for q in move entries {
+        // the state already refers to this place
+        if q.at != at { fail std.sys.io(.Invalid, tailbird_wal.JOURNAL_FILE) }
+        let len = q.entry.head.len() + q.entry.body.len()
+        c.node.step_into(.Propose { payload: put_place(at + tailbird_wal.HDR_LEN, len) }, mut ignored)
+        at += tailbird_wal.HDR_LEN + len
+        let frame = move q.entry
+        frame.term = term
+        frames.push(move frame)
+    }
+    c.journal.save(frames)?
+    c.written = c.node.last_index()
+    c.step(links, wakers, .Flushed { term: term, last_index: c.written })?
+}
+
+/// Brings the state closer to what is confirmed, or as the leader-to-be to the end of the log.
+priv fn Cluster.apply_some(mut c: Cluster, links: ClusterLinks) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if c.lead != 0 { return false }
+    let goal = if c.node.role == .Leader { c.written } else { c.node.commit_index }
+    let give_up = std.perf.now_ns() + APPLY_NS
+    let bytes = std.bytes.Bytes.with_capacity(0)
+    while c.applied < goal && std.perf.now_ns() < give_up {
+        let first = c.applied + 1
+        let start = c.place(first).0
+        let last = first
+        while last < goal && c.end_of(last + 1).lsn - start <= READ_SPAN { last += 1 }
+        c.read_log(start, c.end_of(last).lsn - start, mut bytes)?
+        std.sync.Shared.with_mutex(links.shared, {
+            mut st => {
+                for i in first..last + 1 {
+                    let p = c.place(i)
+                    let _ = try {
+                        replay_journal_payload(mut st, bytes.view_range(p.0 - start, p.0 - start + p.1), p.0)?
+                    } catch { tailbird_proto.ProtoError { .. } => false }
+                }
+            }
+        })
+        c.applied = last
+    }
+    c.applied < goal
+}
+
+priv fn Cluster.read_log(c: Cluster, at: u64, len: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    out.clear()
+    let fd = std.os.from_raw(c.journal.fd())
+    defer { let _ = std.os.into_raw(move fd) }
+    if std.sys.Fs.read_at(fd, at, len, mut out)? != len { fail std.sys.io(.UnexpectedEof, tailbird_wal.JOURNAL_FILE) }
+}
+
+/// Starts to serve clients, once the state has everything in the log.
+priv fn Cluster.start_leading(mut c: Cluster, links: ClusterLinks) needs { std.sys.Random } {
+    c.lead = c.node.current_term
+    std.sync.Shared.with_mutex(links.board, {
+        mut b => {
+            b.saved = c.node.commit_index
+            b.term = c.lead
+        }
+    })
+    let secret: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => [] }
+    std.sync.Shared.with_mutex(links.shared, {
+        mut st => {
+            st.log.at = c.journal.end()
+            st.log.queued = c.written
+            st.log.lead = c.lead
+            if st.broker.token_secret.len() == 0 && secret.len() == 32 {
+                journal_persist(mut st, journal_token_secret_payload(secret))
+                st.broker.token_secret = secret.clone()
+            }
+            sync_admin(mut st)
+        }
+    })
+}
+
+/// Tells the threads that serve clients who leads.
+priv fn Cluster.show(c: Cluster, links: ClusterLinks, mut shown: (i32, u64, bool)) {
+    let leader: i32 = if c.node.leader_id is .Some(id) { id.to_i32() } else { -1 }
+    let term = c.node.current_term
+    let ready = c.lead != 0 || (leader >= 0 && c.node.role != .Leader && c.known > 0 && c.applied >= c.known)
+    if shown.0 == leader && shown.1 == term && shown.2 == ready { return }
+    shown = (leader, term, ready)
+    std.sync.Shared.with_mutex(links.shared, {
+        mut st => {
+            st.admin.ready = ready
+            if std.mem.take(mut st.cluster) is .Some(view) {
+                view.leader = if leader >= 0 { .Some(leader) } else { .None }
+                view.term = term
+                view.ready = ready
+                st.cluster = .Some(view)
+            }
+        }
+    })
+}
+
+priv fn session_key(secret: [u8], a: [u8], b: [u8]) -> [u8; 32] {
+    let w = tailbird_proto.WireWriter.with_capacity(96)
+    w.write_raw(b"tailbird cluster 1")
+    w.write_raw(a)
+    w.write_raw(b)
+    std.crypto.hmac_sha256(secret, w.into_vec())
+}
+
+priv fn frame_nonce(n: u64) -> [u8; 12] {
+    let out: [u8; 12] = [0; 12]
+    for i in 0u64..8u64 { out[4 + i] = ((n >> (56 - i * 8)) & 255).to_u8() }
+    out
+}
+
+/// Appends `plain` as a frame: its length, then the content, encrypted and with a proof that a holder
+/// of the key made it for this connection and this place in it.
+priv fn seal_frame(key: [u8; 32], n: u64, plain: [u8], mut out: std.bytes.Bytes) -> bool {
+    let len = plain.len() + 16
+    let head: [u8; 4] = [((len >> 24) & 255).to_u8(), ((len >> 16) & 255).to_u8(), ((len >> 8) & 255).to_u8(), (len & 255).to_u8()]
+    out.push_bytes(head)
+    try {
+        std.crypto.chacha20_poly1305_seal(key, frame_nonce(n), head, plain, mut out)?
+        true
+    } catch { _ => false }
+}
+
+priv fn open_frame(key: [u8; 32], n: u64, frame: [u8]) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.with_capacity(frame.len())
+    let ok = try {
+        std.crypto.chacha20_poly1305_open(key, frame_nonce(n), frame[0..4], frame[4..frame.len()], mut out)?
+        true
+    } catch { _ => false }
+    if ok { .Some(std.bytes.Bytes.into_vec(move out)) } else { .None }
+}
+
+/// Writes `msg`. The parts of the log in it are read from the journal.
+priv fn Cluster.encode(c: Cluster, move msg: tailbird_raft.RaftMsg) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let w = tailbird_proto.WireWriter.with_capacity(64)
+    match move msg {
+        .PreVoteReq { term, candidate_id, last_log_index, last_log_term } => {
+            w.write_u8(1)
+            w.write_u64(term)
+            w.write_u32(candidate_id)
+            w.write_u64(last_log_index)
+            w.write_u64(last_log_term)
+        }
+        .PreVoteResp { term, vote_granted } => {
+            w.write_u8(2)
+            w.write_u64(term)
+            w.write_bool(vote_granted)
+        }
+        .RequestVoteReq { term, candidate_id, last_log_index, last_log_term } => {
+            w.write_u8(3)
+            w.write_u64(term)
+            w.write_u32(candidate_id)
+            w.write_u64(last_log_index)
+            w.write_u64(last_log_term)
+        }
+        .RequestVoteResp { term, vote_granted } => {
+            w.write_u8(4)
+            w.write_u64(term)
+            w.write_bool(vote_granted)
+        }
+        .AppendEntriesReq { term, leader_id, prev_log_index, prev_log_term, leader_commit, entries } => {
+            let count: u64 = 0
+            let size: u64 = 0
+            for e in entries {
+                let len = std.bytes.load_u64_be(e.payload, 8)
+                if count > 0 && size + len > MAX_APPEND_BYTES { break }
+                size += len
+                count += 1
+            }
+            w = tailbird_proto.WireWriter.with_capacity(64 + size + count * 12)
+            w.write_u8(5)
+            w.write_u64(term)
+            w.write_u32(leader_id)
+            w.write_u64(prev_log_index)
+            w.write_u64(prev_log_term)
+            w.write_u64(leader_commit)
+            w.write_u32(count.to_u32())
+            if count > 0 {
+                let start = std.bytes.load_u64_be(entries[0].payload, 0)
+                let last = entries[count - 1].payload.view_of()
+                let bytes = std.bytes.Bytes.with_capacity(0)
+                c.read_log(start, std.bytes.load_u64_be(last, 0) + std.bytes.load_u64_be(last, 8) - start, mut bytes)?
+                for i in 0..count {
+                    let at = std.bytes.load_u64_be(entries[i].payload, 0) - start
+                    let len = std.bytes.load_u64_be(entries[i].payload, 8)
+                    w.write_u64(entries[i].term)
+                    w.write_u32(len.to_u32())
+                    w.write_raw(bytes.view_range(at, at + len))
+                }
+            }
+        }
+        .AppendEntriesResp { term, success, match_index } => {
+            w.write_u8(6)
+            w.write_u64(term)
+            w.write_bool(success)
+            w.write_u64(match_index)
+        }
+        // the log is never shortened from the front, so nobody needs a snapshot
+        .InstallSnapshotReq { .. } | .InstallSnapshotResp { .. } => {}
+    }
+    w.into_vec()
+}
+
+priv fn decode_message(body: [u8]) -> Option<tailbird_raft.RaftMsg> fails { tailbird_proto.ProtoError } {
+    let r = tailbird_proto.WireReader.new(body)
+    let tag = r.read_u8()?
+    let term = r.read_u64()?
+    if tag == 1 || tag == 3 {
+        let candidate_id = r.read_u32()?
+        let last_log_index = r.read_u64()?
+        let last_log_term = r.read_u64()?
+        return .Some(if tag == 1 {
+            .PreVoteReq { term, candidate_id, last_log_index, last_log_term }
+        } else {
+            .RequestVoteReq { term, candidate_id, last_log_index, last_log_term }
+        })
+    }
+    if tag == 2 { return .Some(.PreVoteResp { term, vote_granted: r.read_bool()? }) }
+    if tag == 4 { return .Some(.RequestVoteResp { term, vote_granted: r.read_bool()? }) }
+    if tag == 6 {
+        let success = r.read_bool()?
+        return .Some(.AppendEntriesResp { term, success, match_index: r.read_u64()? })
+    }
+    if tag != 5 { return .None }
+    let leader_id = r.read_u32()?
+    let prev_log_index = r.read_u64()?
+    let prev_log_term = r.read_u64()?
+    let leader_commit = r.read_u64()?
+    let count = r.read_u32()?.to_u64()
+    let entries: Vec<tailbird_raft.RaftLogEntry> = []
+    for i in 0..count {
+        let entry_term = r.read_u64()?
+        let len = r.read_u32()?.to_u64()
+        entries.push(tailbird_raft.RaftLogEntry { index: prev_log_index + 1 + i, term: entry_term, payload: r.read_raw_vec(len)? })
+    }
+    .Some(.AppendEntriesReq { term, leader_id, prev_log_index, prev_log_term, leader_commit, entries })
+}
+
+priv fn Cluster.peer(c: Cluster, id: u32) -> Option<u64> {
+    for i in 0..c.peers.len() { if c.peers[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Sends `msg`, or drops it if there is no connection: Raft repeats what matters.
+priv fn Cluster.send(mut c: Cluster, to: u32, move msg: tailbird_raft.RaftMsg) needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    let .Some(n) = c.peer(to) else { return }
+    let unsent = c.peers[n].out.len() - c.peers[n].sent
+    if !c.peers[n].greeted || unsent > MAX_UNSENT { return }
+    let body = match move msg {
+        .AppendEntriesReq { term, leader_id, prev_log_index, prev_log_term, leader_commit, entries } => {
+            let now = std.perf.now_ns()
+            if c.peers[n].busy_since != 0 {
+                // the answer decides what comes next, so sending it all again would only cost time
+                c.peers[n].again = true
+                if unsent > 0 || now - c.peers[n].busy_since < ANSWER_DUE_NS { return }
+                entries.clear()
+            }
+            c.peers[n].busy_since = now
+            c.encode(.AppendEntriesReq { term, leader_id, prev_log_index, prev_log_term, leader_commit, entries })?
+        }
+        other => c.encode(move other)?
+    }
+    c.send_body(n, body)
+}
+
+priv fn Cluster.send_body(mut c: Cluster, n: u64, body: [u8]) needs { std.sys.Net } {
+    let frames = c.peers[n].frames
+    let key = c.peers[n].key
+    c.peers[n].frames += 1
+    if !seal_frame(key, frames, body, mut c.peers[n].out) { c.peers[n].greeted = false }
+    peer_flush(mut c.peers[n])
+}
+
+priv fn peer_flush(mut p: Peer) needs { std.sys.Net } {
+    if p.fd < 0 { return }
+    let fd = std.os.from_raw(p.fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    while p.sent < p.out.len() {
+        let n: Option<u64> = try { .Some(std.sys.Net.send_from(fd, p.out, p.sent)?) } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None
+            std.sys.IoError { .. } => {
+                p.greeted = false
+                .None
+            }
+        }
+        let .Some(took) = n else { return }
+        p.sent += took
+    }
+    p.out.clear()
+    p.sent = 0
+    if p.out.cap() > 1048576 { p.out = std.bytes.Bytes.with_capacity(0) }
+}
+
+/// Watches a peer's connection: for its first bytes and its end, and for room while something is unsent.
+priv fn Cluster.watch_peer(mut c: Cluster, n: u64, mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    if c.peers[n].fd < 0 { return }
+    let want: u8 = if c.peers[n].out.len() > c.peers[n].sent { 2 } else { 1 }
+    if want == c.peers[n].watched { return }
+    let token = std.sys.Token { raw: FIRST_PEER + n }
+    let interest = std.sys.Interest.of(if want == 2 { .Writable } else { .Readable })
+    let _ = try {
+        if c.peers[n].watched == 0 {
+            std.sys.Poll.register(mut poller, c.peers[n].fd, token, interest)?
+        } else {
+            std.sys.Poll.modify(mut poller, c.peers[n].fd, token, interest)?
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    c.peers[n].watched = want
+}
+
+priv fn Cluster.drop_peer(mut c: Cluster, n: u64, links: ClusterLinks, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    if c.peers[n].fd < 0 { return }
+    if c.peers[n].watched != 0 {
+        let _ = try { std.sys.Poll.deregister(mut poller, c.peers[n].fd)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    std.sys.Net.close_quiet(std.os.from_raw(c.peers[n].fd))
+    c.peers[n].fd = -1
+    c.peers[n].greeted = false
+    c.peers[n].watched = 0
+    c.peers[n].out.clear()
+    c.peers[n].sent = 0
+    std.sync.Shared.with_mutex(links.dials, { mut d => { d.wanted[n] = true } })
+}
+
+/// Takes over connections that were just made.
+priv fn Cluster.take_dials(mut c: Cluster, links: ClusterLinks, mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    for n in 0..c.peers.len() {
+        if c.peers[n].fd >= 0 { continue }
+        let fd = std.sync.Shared.with_mutex(links.dials, { mut d => std.mem.replace(mut d.fds[n], -1) })
+        if fd < 0 { continue }
+        c.peers[n].fd = fd
+        c.peers[n].frames = 0
+        c.peers[n].nonce.clear()
+        c.peers[n].busy_since = 0
+        c.peers[n].again = false
+        c.watch_peer(n, mut poller)
+    }
+}
+
+/// Reads the random bytes a server sends first, and introduces this one.
+priv fn Cluster.greet(mut c: Cluster, n: u64) -> bool needs { std.sys.Net, std.sys.Random } {
+    if c.peers[n].greeted {
+        // nothing else ever comes this way, so this is the end
+        return false
+    }
+    let fd = std.os.from_raw(c.peers[n].fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut c.peers[n].nonce, 32 - c.peers[n].nonce.len())?) } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => { return true }
+        std.sys.IoError { .. } => .None
+    }
+    if (got ?? 0) == 0 { return false }
+    if c.peers[n].nonce.len() < 32 { return true }
+    let mine: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => { return false } }
+    c.peers[n].key = session_key(c.options.secret, c.peers[n].nonce.view_of(), mine)
+    c.peers[n].out.clear()
+    c.peers[n].out.push_bytes(mine)
+    let w = tailbird_proto.WireWriter.with_capacity(8)
+    w.write_u32(c.config.node_id.to_u32())
+    w.write_u32(c.peers[n].id)
+    let key = c.peers[n].key
+    let ok = seal_frame(key, 0, w.into_vec(), mut c.peers[n].out)
+    c.peers[n].frames = 1
+    c.peers[n].greeted = ok
+    peer_flush(mut c.peers[n])
+    c.peers[n].greeted
+}
+
+priv fn Cluster.accept_callers(mut c: Cluster, listener: i32, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let l = std.os.from_raw(listener)
+    defer { let _ = std.os.into_raw(move l) }
+    while true {
+        let fd: Option<i32> = try { .Some(std.os.into_raw(std.sys.Net.accept_nonblocking(l)?)) } catch { std.sys.IoError { .. } => .None }
+        let .Some(raw) = fd else { return }
+        let nonce: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => [] }
+        let slot = c.callers.len()
+        for i in 0..c.callers.len() { if c.callers[i].fd < 0 { slot = i } }
+        let sock = std.os.from_raw(raw)
+        let ok = nonce.len() == 32 && slot < MAX_CALLERS && (try {
+            std.sys.Net.send(sock, nonce)?
+            std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: FIRST_CALLER + slot }, std.sys.Interest.of(.Readable))?
+            true
+        } catch { std.sys.IoError { .. } => false })
+        if !ok {
+            std.sys.Net.close_quiet(move sock)
+            continue
+        }
+        let _ = std.os.into_raw(move sock)
+        let caller = Caller { fd: raw, rx: std.bytes.Bytes.with_capacity(0), nonce: [0; 32], key: [0; 32], keyed: false, frames: 0, id: .None, since: std.perf.now_ns() }
+        for i in 0..32 { caller.nonce[i] = nonce[i] }
+        if slot == c.callers.len() { c.callers.push(caller) } else { c.callers[slot] = caller }
+    }
+}
+
+priv fn Cluster.drop_caller(mut c: Cluster, i: u64, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    if c.callers[i].fd < 0 { return }
+    let _ = try { std.sys.Poll.deregister(mut poller, c.callers[i].fd)?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Net.close_quiet(std.os.from_raw(c.callers[i].fd))
+    c.callers[i].fd = -1
+    c.callers[i].rx = std.bytes.Bytes.with_capacity(0)
+}
+
+/// Reads what a caller sent. False means that the connection is over, or not from a server of this cluster.
+priv fn caller_read(secret: [u8], me: u32, ids: Vec<u32>, mut p: Caller, mut messages: Vec<(u32, tailbird_raft.RaftMsg)>, mut wishes: Vec<Vec<u8>>) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(p.fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    let total: u64 = 0
+    let ended = false
+    while total < MAX_APPEND_BYTES * 2 {
+        let want: u64 = if p.id is .Some(_) { 262144 } else { 256 }
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut p.rx, want)?) } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None
+            std.sys.IoError { .. } => { return false }
+        }
+        let .Some(n) = got else { break }
+        if n == 0 {
+            ended = true
+            break
+        }
+        total += n
+        if n < want || p.id is .None { break }
+    }
+    let at: u64 = 0
+    if !p.keyed {
+        if p.rx.len() < 32 { return !ended }
+        p.key = session_key(secret, p.nonce, p.rx.view_range(0, 32))
+        p.keyed = true
+        at = 32
+    }
+    while p.rx.len() - at >= 4 {
+        let len = std.bytes.load_u32_be(p.rx.view_of(), at).to_u64()
+        // until it has proved that it has the key, only an introduction fits
+        if len < 16 || len > (if p.id is .Some(_) { MAX_FRAME } else { 24 }) { return false }
+        if p.rx.len() - at < 4 + len { break }
+        let .Some(body) = open_frame(p.key, p.frames, p.rx.view_range(at, at + 4 + len)) else { return false }
+        p.frames += 1
+        at += 4 + len
+        if p.id is .Some(id) {
+            if body.len() > 0 && body[0] == WANT_TOPIC {
+                wishes.push(move body)
+                continue
+            }
+            let msg: Option<tailbird_raft.RaftMsg> = try { decode_message(body)? } catch { tailbird_proto.ProtoError { .. } => .None }
+            if msg is .Some(m) { messages.push((id, move m)) } else { return false }
+            continue
+        }
+        if body.len() != 8 || std.bytes.load_u32_be(body, 4) != me || !ids.contains(std.bytes.load_u32_be(body, 0)) { return false }
+        p.id = .Some(std.bytes.load_u32_be(body, 0))
+    }
+    p.rx.consume(at)
+    if p.rx.len() == 0 && p.rx.cap() > 1048576 { p.rx = std.bytes.Bytes.with_capacity(0) }
+    !ended
+}
+
+priv fn Cluster.hear(mut c: Cluster, links: ClusterLinks, wakers: Vec<std.sys.Waker>, i: u64, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError } {
+    if i >= c.callers.len() || c.callers[i].fd < 0 { return }
+    let ids: Vec<u32> = []
+    for p in c.peers { ids.push(p.id) }
+    let known = c.callers[i].id is .Some(_)
+    let messages: Vec<(u32, tailbird_raft.RaftMsg)> = []
+    let wishes: Vec<Vec<u8>> = []
+    if !caller_read(c.options.secret, c.config.node_id.to_u32(), ids, mut c.callers[i], mut messages, mut wishes) { c.drop_caller(i, mut poller) }
+    if !known && c.callers[i].fd >= 0 && c.callers[i].id is .Some(id) {
+        // a server that calls again has given up its last connection
+        for j in 0..c.callers.len() {
+            if j != i && c.callers[j].fd >= 0 && c.callers[j].id == .Some(id) { c.drop_caller(j, mut poller) }
+        }
+    }
+    for body in wishes { let _ = c.grant_topic(links, body) }
+    for m in move messages {
+        let from = m.0
+        if m.1 is .AppendEntriesReq { leader_commit, .. } { c.known = std.num.max(c.known, leader_commit) }
+        let answers = m.1 is .AppendEntriesResp { .. }
+        if answers { if c.peer(from) is .Some(n) { c.peers[n].busy_since = 0 } }
+        c.step(links, wakers, .Message { from: from, msg: move m.1 })?
+        if answers { if c.peer(from) is .Some(n) {
+            if c.peers[n].busy_since == 0 && c.peers[n].again {
+                c.peers[n].again = false
+                c.append_to(links, wakers, from)?
+            }
+        } }
+    }
+}
+
+/// Sends the leader the names of topics that clients asked this server for.
+priv fn Cluster.pass_on_wishes(mut c: Cluster, links: ClusterLinks) needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    if c.lead != 0 { return }
+    let .Some(leader) = c.node.leader_id else { return }
+    let .Some(n) = c.peer(leader) else { return }
+    if !c.peers[n].greeted { return }
+    let names: Vec<str> = std.sync.Shared.with_mutex(links.shared, {
+        mut st => {
+            let out: Vec<str> = []
+            if std.mem.take(mut st.cluster) is .Some(view) {
+                out = std.mem.take(mut view.wanted)
+                st.cluster = .Some(view)
+            }
+            out
+        }
+    })
+    for name in names {
+        let w = tailbird_proto.WireWriter.with_capacity(16 + name.len())
+        w.write_u8(WANT_TOPIC)
+        w.write_string(name)
+        c.send_body(n, w.into_vec())
+    }
+}
+
+/// Makes a topic that a client asked another server for.
+priv fn Cluster.grant_topic(c: Cluster, links: ClusterLinks, body: [u8]) -> bool {
+    let name: Option<str> = try {
+        let r = tailbird_proto.WireReader.new(body)
+        r.skip(1)?
+        .Some(r.read_string()?)
+    } catch { tailbird_proto.ProtoError { .. } => .None }
+    let .Some(topic) = name else { return false }
+    if c.lead == 0 { return true }
+    std.sync.Shared.with_mutex(links.shared, {
+        mut st => {
+            let known = st.broker.describe_topic(topic).error_code == tailbird_types.ERR_NONE
+            if !known && st.config.auto_create_topics { let _ = metadata_auto_create_topic(mut st, topic) }
+        }
+    })
+    true
+}
+
+priv fn Cluster.append_to(mut c: Cluster, links: ClusterLinks, wakers: Vec<std.sys.Waker>, id: u32) needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    let out: Vec<tailbird_raft.RaftAction> = []
+    c.node.append_to(id, mut out)
+    c.carry_out(links, wakers, move out)?
+}
+
+/// Connects to a server whenever its connection is gone.
+fn run_dialer(move dials: std.sync.Shared<std.sync.Mutex<Dials>>, n: u64, host: str, port: i32, wakers: Vec<std.sys.Waker>) needs { std.sys.Net, std.sys.Dns, std.tasks.Tasks } {
+    defer std.sync.Shared.release_mutex(move dials)
+    let going = true
+    while going {
+        let wanted = std.sync.Shared.with_mutex(dials, { mut d => d.wanted[n] })
+        let fd: Option<i32> = if !wanted { .None } else { try { .Some(dial(host, port)?) } catch { _ => .None } }
+        if fd is .Some(raw) {
+            std.sync.Shared.with_mutex(dials, {
+                mut d => {
+                    d.wanted[n] = false
+                    d.fds[n] = raw
+                }
+            })
+            wakers[wakers.len() - 1].wake()
+        }
+        going = try { std.tasks.sleep(std.time.millis(100))?; true } catch { std.tasks.Cancelled { .. } => false }
+    }
+}
+
+priv fn dial(host: str, port: i32) -> i32 needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError, std.sys.DnsError, std.Malformed } {
+    let addrs = std.sys.Dns.resolve(host)?
+    if addrs.len() == 0 { fail std.sys.io(.NotFound, host) }
+    let addr = std.sys.SocketAddr.parse_ip(addrs[0], port.to_u16())?
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.os.into_raw(move fd)
+}
+
+/// Runs this server's part of the cluster for good. If its disk fails, the process ends.
+fn run_cluster(move c: Cluster, move links: ClusterLinks, move poller: std.sys.Poller, listener: i32, wakers: Vec<std.sys.Waker>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process } {
+    try { c.run(links, mut poller, listener, wakers)? } catch {
+        err => {
+            std.sys.Stdio.eprintln("tailbird stopped: it could not save to disk: ${err}")
+            std.sys.Process.exit(1)
+        }
+    }
+    let ClusterLinks { shared, board, dials } = move links
+    std.sync.Shared.release_mutex(move shared)
+    std.sync.Shared.release_mutex(move board)
+    std.sync.Shared.release_mutex(move dials)
+}
+
+priv fn Cluster.run(mut c: Cluster, links: ClusterLinks, mut poller: std.sys.Poller, listener: i32, wakers: Vec<std.sys.Waker>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
+    std.sys.Poll.register(mut poller, listener, std.sys.Token { raw: CLUSTER_LISTENER }, std.sys.Interest.of(.Readable))?
+    let shown: (i32, u64, bool) = (-1, 0, false)
+    let tick_ns = TICK_NS
+    let next_tick = std.perf.now_ns() + tick_ns
+    let confirmed: u64 = 0
+    while true {
+        let now = std.perf.now_ns()
+        if now >= next_tick {
+            c.step(links, wakers, .Tick)?
+            // servers that all wait equally long would also all stand for election at once
+            if c.node.role == .Leader {
+                tick_ns = TICK_NS
+            } else if c.node.election_elapsed == 0 {
+                let r: Vec<u8> = try { std.sys.Random.bytes(1)? } catch { std.os.Errno { .. } => [128] }
+                tick_ns = TICK_NS + TICK_NS * r[0].to_u64() / 256
+            }
+            next_tick = std.perf.now_ns() + tick_ns
+            for i in 0..c.callers.len() {
+                if c.callers[i].fd >= 0 && c.callers[i].id is .None && now - c.callers[i].since > HELLO_NS { c.drop_caller(i, mut poller) }
+            }
+        }
+        if c.open_term && c.node.role == .Leader {
+            // Raft confirms what earlier leaders left only along with an entry of this one
+            c.open_term = false
+            c.propose(links, wakers, [QueuedEntry { fd: c.journal.fd(), at: c.journal.end(), entry: tailbird_wal.JournalEntry { head: journal_header(0, 5).into_vec(), body: [] } }])?
+        }
+        let behind = c.apply_some(links)?
+        if c.lead == 0 && c.node.role == .Leader && !behind && !c.open_term { c.start_leading(links) }
+        std.sync.Shared.with_mutex(links.board, {
+            mut b => {
+                b.busy = true
+                b.waiting = 0
+            }
+        })
+        if c.lead != 0 {
+            let entries = std.sync.Shared.with_mutex(links.shared, { mut st => std.mem.take(mut st.log.pending) })
+            if entries.len() > 0 { c.propose(links, wakers, move entries)? }
+        }
+        if c.lead != 0 && c.node.commit_index != confirmed {
+            confirmed = c.node.commit_index
+            for i in std.sync.Shared.with_mutex(links.board, { mut b => b.release(confirmed, false) }) { wakers[i].wake() }
+        }
+        c.show(links, mut shown)
+        for n in 0..c.peers.len() {
+            if c.peers[n].fd >= 0 && !c.peers[n].greeted && c.peers[n].nonce.len() == 32 { c.drop_peer(n, links, mut poller) }
+            c.watch_peer(n, mut poller)
+        }
+        let more = std.sync.Shared.with_mutex(links.board, { mut b => { b.busy = false; b.waiting > 0 } })
+        c.pass_on_wishes(links)?
+        let left = if more || behind || c.open_term { 0 } else { next_tick.saturating_sub(std.perf.now_ns()) }
+        let polled = try { std.sys.Poll.wait(mut poller, mut events, .Some(left))?; true } catch { std.sys.IoError { .. } => false }
+        if !polled { events.clear() }
+        for e in events {
+            let t = e.token.raw
+            if t == WAKE_TOKEN {
+                c.take_dials(links, mut poller)
+            } else if t == CLUSTER_LISTENER {
+                c.accept_callers(listener, mut poller)
+            } else if t >= FIRST_CALLER {
+                c.hear(links, wakers, t - FIRST_CALLER, mut poller)?
+            } else {
+                let n = t - FIRST_PEER
+                if c.peers[n].fd < 0 { continue }
+                if c.peers[n].watched == 2 {
+                    peer_flush(mut c.peers[n])
+                } else if !c.greet(n) {
+                    c.drop_peer(n, links, mut poller)
+                } else if c.peers[n].greeted {
+                    c.append_to(links, wakers, c.peers[n].id)?
+                }
+            }
+        }
+    }
+}
+
+test "messages between servers survive the trip, and frames open only once and in order" {
+    let key = session_key(b"secret", [1, 2], [3])
+    assert key != session_key(b"secret", [1, 2], [4]) && key != session_key(b"other", [1, 2], [3])
+    let out = std.bytes.Bytes.with_capacity(0)
+    assert seal_frame(key, 0, b"first", mut out)
+    let one = out.len()
+    assert seal_frame(key, 1, b"second", mut out)
+    assert open_frame(key, 0, out.view_range(0, one)) == .Some(std.slice.to_vec(b"first"))
+    assert open_frame(key, 1, out.view_range(one, out.len())) == .Some(std.slice.to_vec(b"second"))
+    assert open_frame(key, 1, out.view_range(0, one)) is .None
+    let bad = std.slice.to_vec(out.view_range(0, one))
+    for i in 0..bad.len() {
+        bad[i] = bad[i] ^ 1
+        assert open_frame(key, 0, bad) is .None
+        bad[i] = bad[i] ^ 1
+    }
+}
+
+test "votes are kept, and damage to them is noticed" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tailbirdvotes")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), STATE_FILE)
+        for vote in [Option.None<u32>, .Some(0u32), .Some(7u32)] {
+            save_votes(td.path(), 3, 1u64 << 40, vote)?
+            let got = load_votes(path)?
+            assert got.0 == 3 && got.1 == 1u64 << 40 && got.2 == vote
+        }
+        let bytes = std.sys.Fs.read(path)?
+        bytes[10] = bytes[10] ^ 1
+        std.sys.Fs.write(path, bytes)?
+        assert try { let _ = load_votes(path)?; false } catch { std.sys.IoError { kind: .Invalid, .. } => true, err => { fail err } }
+    }
+}
